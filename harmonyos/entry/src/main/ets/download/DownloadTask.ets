@@ -7,7 +7,7 @@ import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
 import { downloadBlock, DownloadOffer, downloadPairing, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
-const preferenceName = 'lan-file-transfer-download';
+const preferenceName = 'hongchuang-link-download';
 const draftKey = 'active-download-v1';
 const streamSliceSize = 1024 * 1024;
 const flushChunkInterval = 4;

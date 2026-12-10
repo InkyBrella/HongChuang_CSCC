@@ -37,7 +37,7 @@ interface StoredRecordsEnvelope {
   records: PairedComputerRecord[];
 }
 
-const preferenceName = 'lan-file-transfer-discovery';
+const preferenceName = 'hongchuang-link-discovery';
 const autoScanKey = 'auto-scan-enabled-v1';
 const autoConnectKey = 'auto-connect-mode-v1';
 const pairedComputersKey = 'paired-computers-json-v1';

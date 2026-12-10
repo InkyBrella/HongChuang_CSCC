@@ -131,7 +131,7 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
           const length = Math.min(status.chunkSize, draft.metadata.size - offset);
           const chunk = await readUploadChunk(file.fd, offset, length);
           if (traceChunks) {
-            hilog.info(0x0000, 'LanUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
+            hilog.info(0x0000, 'HclUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
               draft.uploadId, offset.toString(), chunk.byteLength);
           }
           let attempt = 0;

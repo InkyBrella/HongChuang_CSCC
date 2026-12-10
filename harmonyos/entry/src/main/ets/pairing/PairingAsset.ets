@@ -20,8 +20,8 @@ interface CompactSecret {
   privateKey?: string;
 }
 
-const defaultAliasText = 'lan-file-transfer-windows-pairing-v1';
-const deviceAliasPrefix = 'lan-file-transfer-win-dev-';
+const defaultAliasText = 'hongchuang-link-windows-pairing-v1';
+const deviceAliasPrefix = 'hongchuang-link-win-dev-';
 const pairingMetaDirName = 'pairing-meta';
 const maxAssetSecretBytes = 1024;
 
