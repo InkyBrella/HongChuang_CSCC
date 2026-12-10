@@ -2,5 +2,7 @@
   "name": "entry",
   "version": "1.0.0",
   "description": "HongChuang-Link HarmonyOS entry module",
-  "dependencies": {}
+  "dependencies": {
+    "libhcl_screen_spike.so": "file:./src/main/cpp/types/libhcl_screen_spike"
+  }
 }
