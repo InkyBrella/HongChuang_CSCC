@@ -16,6 +16,7 @@ import { localPhoneDisplayName } from '../discovery/PairRequestClient';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { UploadPanel } from '../upload/UploadPanel';
 import { DownloadPanel } from '../download/DownloadPanel';
+import { P1SpikePanel } from './P1SpikePanel';
 
 interface HealthResponse {
   status: string;
@@ -395,7 +396,7 @@ export struct DiagnosticsView {
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
             UploadPanel({ deviceId: this.savedPairing.deviceId, pairingBusy: this.isPairing || this.isDownloading,
-              working: $isUploading })
+              working: this.isUploading })
           }
           .width('100%')
           .padding(16)
@@ -408,7 +409,7 @@ export struct DiagnosticsView {
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
             DownloadPanel({ deviceId: this.savedPairing.deviceId, blocked: this.isPairing || this.isUploading,
-              working: $isDownloading })
+              working: this.isDownloading })
           }
           .width('100%')
           .padding(16)
@@ -429,6 +430,7 @@ export struct DiagnosticsView {
         }
         if (!this.pairingOnly) {
           this.ProbeFields()
+          P1SpikePanel()
         }
       }
       .width('100%')
