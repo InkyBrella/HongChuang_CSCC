@@ -13,11 +13,28 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace HongChuangLink.Host;
+
+/// <summary>
+/// Counts underlying TCP connections and HTTP requests so a spike can observe connection reuse.
+/// </summary>
+public sealed class ProbeConnectionTracker
+{
+    private long _tcpConnections;
+    private long _httpRequests;
+
+    public long TcpConnections => Interlocked.Read(ref _tcpConnections);
+    public long HttpRequests => Interlocked.Read(ref _httpRequests);
+
+    public void IncrementTcp() => Interlocked.Increment(ref _tcpConnections);
+    public void IncrementHttp() => Interlocked.Increment(ref _httpRequests);
+    public void ResetHttp() => Interlocked.Exchange(ref _httpRequests, 0);
+}
 
 /// <summary>
 /// Aggregates the collaborators required by a persistent, multi-device pairing host.
@@ -627,6 +644,75 @@ public static class ProbeHost
                 size = status.Size
             });
         };
+
+        return app;
+    }
+
+    /// <summary>
+    /// Builds a minimal TLS 1.3 probe used by the trust-matrix spike. A connection middleware placed before
+    /// the HTTPS handshake counts every TCP connection, so a client reusing one socket is distinguishable
+    /// from one that opens a new socket, and counters are exposed over the plain /v1/probe routes.
+    /// </summary>
+    public static WebApplication BuildTrustMatrixProbe(IPAddress address, int port,
+        X509Certificate2 serverCertificate, string serverPin, ProbeConnectionTracker tracker,
+        Action? onControlProbeReceived = null)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork ||
+            address.GetAddressBytes()[0] is 0 or >= 224)
+        {
+            throw new ArgumentException("Choose a unicast IPv4 address.", nameof(address));
+        }
+
+        ArgumentNullException.ThrowIfNull(tracker);
+
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(server =>
+            server.Listen(address, port, listener =>
+            {
+                listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
+                listener.Use(next => async connectionContext =>
+                {
+                    tracker.IncrementTcp();
+                    await next(connectionContext);
+                });
+                listener.UseHttps(options =>
+                {
+                    options.ServerCertificate = serverCertificate;
+                    options.SslProtocols = SslProtocols.Tls13;
+                });
+            }));
+        builder.Services.AddSingleton<HostDisposables>();
+        var app = builder.Build();
+        _ = app.Services.GetRequiredService<HostDisposables>();
+        app.UseWebSockets();
+        app.MapGet("/v1/health", () => Results.Json(new { status = "ok", protocolVersion = 1 }));
+        app.MapGet("/v1/probe/conn-stats", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            tracker.IncrementHttp();
+            return Results.Json(new
+            {
+                status = "ok",
+                protocolVersion = 1,
+                tcpConnections = tracker.TcpConnections,
+                httpRequests = tracker.HttpRequests,
+                serverPin
+            }, UploadJson);
+        });
+        app.MapPost("/v1/probe/reset-stats", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            tracker.ResetHttp();
+            return Results.Json(new
+            {
+                status = "ok",
+                tcpConnections = tracker.TcpConnections,
+                httpRequests = tracker.HttpRequests
+            }, UploadJson);
+        });
+        app.MapGet("/m0/control-probe", context =>
+            EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
 
         return app;
     }

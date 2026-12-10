@@ -1,13 +1,25 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
+using HongChuangLink.Media;
 using Microsoft.Extensions.Hosting;
 
 if (args is ["--help"])
 {
     PrintUsage();
     return 0;
+}
+
+if (args.Length > 0 && args[0] == "--inspect-h264")
+{
+    return await RunInspectAsync(args);
+}
+
+if (args.Length > 0 && args[0] == "--trust-matrix-host")
+{
+    return await RunTrustMatrixHostAsync(args);
 }
 
 if (args.Length is not (4 or 6) ||
@@ -56,8 +68,142 @@ catch (IOException error)
     return 1;
 }
 
+static async Task<int> RunInspectAsync(string[] args)
+{
+    string? file = null;
+    string? bmp = null;
+    string? jsonOut = null;
+    var maxFrames = 60;
+    for (var index = 1; index < args.Length; index++)
+    {
+        switch (args[index])
+        {
+            case "--max-frames" when index + 1 < args.Length && int.TryParse(args[index + 1], out var framesArg):
+                maxFrames = framesArg;
+                index++;
+                break;
+            case "--bmp" when index + 1 < args.Length:
+                bmp = args[index + 1];
+                index++;
+                break;
+            case "--json" when index + 1 < args.Length:
+                jsonOut = args[index + 1];
+                index++;
+                break;
+            case var value when !value.StartsWith("--", StringComparison.Ordinal) && file is null:
+                file = value;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized option: {args[index]}");
+                PrintUsage();
+                return 2;
+        }
+    }
+
+    if (file is null)
+    {
+        PrintUsage();
+        return 2;
+    }
+
+    if (!OperatingSystem.IsWindows())
+    {
+        Console.Error.WriteLine("Media Foundation requires Windows.");
+        return 2;
+    }
+
+    var annexB = await File.ReadAllBytesAsync(file);
+    var inspection = MediaFoundationH264.InspectAnnexBStream(annexB, maxFrames, bmp);
+    var json = JsonSerializer.Serialize(inspection, CreateJsonOptions());
+    Console.WriteLine(json);
+    if (!string.IsNullOrEmpty(jsonOut))
+    {
+        await File.WriteAllTextAsync(jsonOut, json);
+    }
+
+    return inspection.DecodedFrameCount > 0 ? 0 : 1;
+}
+
+static async Task<int> RunTrustMatrixHostAsync(string[] args)
+{
+    string? host = null;
+    string? matrixOut = null;
+    var port = 0;
+    for (var index = 1; index < args.Length; index++)
+    {
+        switch (args[index])
+        {
+            case "--host" when index + 1 < args.Length:
+                host = args[index + 1];
+                index++;
+                break;
+            case "--port" when index + 1 < args.Length && int.TryParse(args[index + 1], out var portArg):
+                port = portArg;
+                index++;
+                break;
+            case "--matrix-input-out" when index + 1 < args.Length:
+                matrixOut = args[index + 1];
+                index++;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized option: {args[index]}");
+                PrintUsage();
+                return 2;
+        }
+    }
+
+    if (host is null || !IPAddress.TryParse(host, out var address) || !IsUnicastIpv4(address) ||
+        port is < 0 or > 65535)
+    {
+        PrintUsage();
+        return 2;
+    }
+
+    try
+    {
+        using var identityA = ProbeIdentity.Create(address);
+        using var identityB = ProbeIdentity.Create(address);
+        var tracker = new ProbeConnectionTracker();
+        await using var app = ProbeHost.BuildTrustMatrixProbe(address, port, identityA.ServerCertificate,
+            identityA.ServerPublicKeyPin, tracker,
+            () => Console.WriteLine("Received HongChuang-Link M0 WSS probe"));
+        await app.StartAsync();
+        var actualPort = new Uri(app.Urls.Single()).Port;
+        var payload = new
+        {
+            baseUrl = $"https://{address}:{actualPort}",
+            address = address.ToString(),
+            port = actualPort,
+            caDerA = identityA.CaDerBase64,
+            pinA = identityA.ServerPublicKeyPin,
+            caDerB = identityB.CaDerBase64,
+            pinB = identityB.ServerPublicKeyPin
+        };
+        var json = JsonSerializer.Serialize(payload, CreateJsonOptions());
+        if (!string.IsNullOrEmpty(matrixOut))
+        {
+            await File.WriteAllTextAsync(matrixOut, json);
+        }
+
+        Console.WriteLine($"MATRIX_INPUT_JSON: {json}");
+        await app.WaitForShutdownAsync();
+        return 0;
+    }
+    catch (IOException error)
+    {
+        Console.Error.WriteLine($"Cannot listen at {address}:{port}. {error.Message}");
+        return 1;
+    }
+}
+
 static bool IsUnicastIpv4(IPAddress candidate) =>
     candidate.AddressFamily == AddressFamily.InterNetwork &&
     candidate.GetAddressBytes()[0] is > 0 and < 224;
 
-static void PrintUsage() => Console.WriteLine("Usage: HongChuangLink.Probe --host <unicast IPv4> --port <1-65535> [--certificate-ip <unicast IPv4>]");
+static void PrintUsage() => Console.WriteLine(
+    "Usage:\n" +
+    "  HongChuangLink.Probe --host <unicast IPv4> --port <1-65535> [--certificate-ip <unicast IPv4>]\n" +
+    "  HongChuangLink.Probe --inspect-h264 <file.h264> [--max-frames <n>] [--bmp <out.bmp>] [--json <out.json>]\n" +
+    "  HongChuangLink.Probe --trust-matrix-host --host <unicast IPv4> --port <0-65535> [--matrix-input-out <path.json>]");
+
+static JsonSerializerOptions CreateJsonOptions() => new(JsonSerializerDefaults.Web);
