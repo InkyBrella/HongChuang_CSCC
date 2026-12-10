@@ -12,6 +12,8 @@ internal static class H264DecoderTests
     private static readonly byte[] Blue = Convert.FromHexString(Header +
         "0000016588843A118A00023171C00043CA38000805C9C9C9D75D75D75D75D75D75E0");
 
+    internal static byte[] CombinedAnnexB() => [.. Red, .. Blue];
+
     [SupportedOSPlatform("windows")]
     public static void Run()
     {

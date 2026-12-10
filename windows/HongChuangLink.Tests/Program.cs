@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
+using HongChuangLink.Media;
 using Microsoft.AspNetCore.Builder;
 
 using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
@@ -139,6 +140,9 @@ Console.WriteLine("PASS: TLS 1.3 enforcement, zero leaked key containers, MOTW Z
 
 await RunBatch6TransferIoAndRecoveryTestsAsync(token);
 Console.WriteLine("PASS: Lock-free slow upload body reads, power-loss recovery fault points, orphan dir purge, inbox SHA-256 verification, 507/500 mapping, commit batching, and concurrent chunk shares.");
+
+await RunP1SpikeSupportTestsAsync(token);
+Console.WriteLine("PASS: Trust-matrix probe TCP/HTTP counters, connection reuse, untrusted-CA rejection, Annex B split, and stream inspection with BMP export.");
 
 if (OperatingSystem.IsWindows())
 {
@@ -2587,6 +2591,80 @@ static async Task RunBatch6TransferIoAndRecoveryTestsAsync(CancellationToken tok
     {
         Directory.Delete(p7Root, recursive: true);
     }
+}
+
+static async Task RunP1SpikeSupportTestsAsync(CancellationToken token)
+{
+    using var identityA = ProbeIdentity.Create(IPAddress.Loopback);
+    using var identityB = ProbeIdentity.Create(IPAddress.Loopback);
+    var tracker = new ProbeConnectionTracker();
+    await using var app = ProbeHost.BuildTrustMatrixProbe(IPAddress.Loopback, 0, identityA.ServerCertificate,
+        identityA.ServerPublicKeyPin, tracker);
+    await app.StartAsync(token);
+    var origin = new Uri(app.Urls.Single());
+
+    async Task<(long Tcp, long Http)> StatsAsync(HttpClient target)
+    {
+        using var document = JsonDocument.Parse(
+            await target.GetStringAsync(new Uri(origin, "/v1/probe/conn-stats"), token));
+        var root = document.RootElement;
+        Require(root.GetProperty("status").GetString() == "ok" &&
+            root.GetProperty("protocolVersion").GetInt32() == 1 &&
+            root.GetProperty("serverPin").GetString() == identityA.ServerPublicKeyPin, "conn-stats schema");
+        return (root.GetProperty("tcpConnections").GetInt64(), root.GetProperty("httpRequests").GetInt64());
+    }
+
+    using (var shared = new HttpClient(CreateHandler(identityA.Authority)))
+    {
+        var first = await StatsAsync(shared);
+        var second = await StatsAsync(shared);
+        var third = await StatsAsync(shared);
+        Require(second.Tcp == 1 && third.Tcp == 1, "one TCP connection is reused across sequential requests");
+        Require(first.Http == 1 && second.Http == 2 && third.Http == 3, "HTTP requests are counted per call");
+    }
+
+    using (var fresh = new HttpClient(CreateHandler(identityA.Authority)))
+    {
+        var afterFresh = await StatsAsync(fresh);
+        Require(afterFresh.Tcp == 2, "a second client handler opens a new TCP connection");
+    }
+
+    using (var untrusted = new HttpClient(CreateHandler(identityB.Authority)))
+    {
+        await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token),
+            "P1 trust matrix: client trusting a different CA is rejected");
+    }
+
+    var split = MediaFoundationH264.SplitAccessUnits(H264DecoderTests.CombinedAnnexB());
+    Require(split.Count >= 2 && split.All(unit => unit.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 0, 0, 1 })),
+        "Annex B stream splits into self-contained access units with start codes preserved");
+
+    if (OperatingSystem.IsWindows())
+    {
+        var bmpRoot = Directory.CreateTempSubdirectory("hcl-p1-bmp-").FullName;
+        try
+        {
+            var bmpPath = Path.Combine(bmpRoot, "first-frame.bmp");
+            var inspection = MediaFoundationH264.InspectAnnexBStream(H264DecoderTests.CombinedAnnexB(), 60, bmpPath);
+            Require(inspection.DecodedFrameCount >= 2 && inspection.SpsCount >= 1 && inspection.PpsCount >= 1 &&
+                inspection.IdrCount >= 1 && inspection.HasNonZeroLuma, "stream inspection summary");
+            Require(new FileInfo(bmpPath) is { Exists: true, Length: > 54 }, "exported BMP has a header and pixels");
+            await using var bmp = File.OpenRead(bmpPath);
+            var header = new byte[2];
+            Require(await bmp.ReadAsync(header, token) == 2 && header[0] == (byte)'B' && header[1] == (byte)'M',
+                "exported BMP starts with the BM signature");
+        }
+        finally
+        {
+            Directory.Delete(bmpRoot, recursive: true);
+        }
+    }
+    else
+    {
+        Console.WriteLine("SKIP: Media Foundation stream inspection requires Windows.");
+    }
+
+    await app.StopAsync(token);
 }
 
 static Task<(HttpStatusCode Status, string Body)> PutChunkAsync(HttpClient client, Uri origin, string bearer,
