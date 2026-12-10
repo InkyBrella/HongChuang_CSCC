@@ -1,0 +1,15 @@
+stages:
+  - build_and_test
+
+dotnet-core-host-tests:
+  stage: build_and_test
+  image: mcr.microsoft.com/dotnet/sdk:10.0
+  variables:
+    DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    DOTNET_NOLOGO: "1"
+  script:
+    - dotnet build windows/HongChuangLink.Core/HongChuangLink.Core.csproj -c Release -warnaserror
+    - dotnet build windows/HongChuangLink.Host/HongChuangLink.Host.csproj -c Release -warnaserror
+    - dotnet build windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -warnaserror
+    - dotnet build windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release -warnaserror
+    - dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build
