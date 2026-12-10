@@ -49,6 +49,7 @@ public sealed class HostContext
     public required ShareStore Shares { get; init; }
     public required string StorageRoot { get; init; }
     public DeviceSessionAuth Sessions { get; init; } = new();
+    public ProbeConnectionTracker ConnectionTracker { get; init; } = new();
     public TimeSpan ControlIdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
     public PairingSession? Pairing { get; init; }
 }
@@ -131,19 +132,25 @@ public static class ProbeHost
         // The persistent host can outlive one certificate, so each connection asks the identity for the
         // current one instead of binding the listener to the certificate issued at startup.
         var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null,
-            context.Identity.GetCurrentServerCertificate);
+            context.Identity.GetCurrentServerCertificate, context.ConnectionTracker);
         var devices = context.Devices;
         var pairs = context.PairRequests;
         var control = context.Control;
         var shares = context.Shares;
         var sessions = context.Sessions;
+        var uploadStore = new UploadStore(context.StorageRoot);
 
         devices.DeviceReplaced += replacedId =>
         {
             sessions.RevokeDevice(replacedId);
+            uploadStore.PurgeDeviceUploads(replacedId);
             _ = control.RevokeAsync(replacedId);
         };
-        devices.DeviceRevoked += revokedId => { sessions.RevokeDevice(revokedId); };
+        devices.DeviceRevoked += revokedId =>
+        {
+            sessions.RevokeDevice(revokedId);
+            uploadStore.PurgeDeviceUploads(revokedId);
+        };
 
         string? ResolveBearerDeviceId(string? token)
         {
@@ -200,7 +207,7 @@ public static class ProbeHost
             return deviceId;
         }
 
-        EnableUploads(app, new UploadStore(context.StorageRoot), Authorize);
+        EnableUploads(app, uploadStore, Authorize, ResolveBearerDeviceId);
         EnableOffers(app, shares, Authorize);
 
         app.MapPost("/v1/pair", async (HttpContext http) =>
@@ -234,7 +241,7 @@ public static class ProbeHost
             }
 
             var begun = context.Pairing?.BeginRedeem(request?.Token, request?.ClientName, request?.ClientInstanceId,
-                request?.ClientPublicKey, http.Connection.RemoteIpAddress?.ToString());
+                request?.ClientPublicKey, http.Connection.RemoteIpAddress?.ToString(), request?.ClientKeyTier);
             if (begun is null)
             {
                 return Results.Json(new { code = "invalid_invitation" }, statusCode: 403);
@@ -254,7 +261,8 @@ public static class ProbeHost
             }
 
             if (!devices.RecordDevice(begun.DeviceId, begun.Credential, request?.ClientName, "harmonyos",
-                    http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId, request?.ClientPublicKey))
+                    http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId, request?.ClientPublicKey,
+                    request?.ClientKeyTier))
             {
                 return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
             }
@@ -292,7 +300,8 @@ public static class ProbeHost
             platform = "windows",
             httpsPort = port,
             caDer = context.Identity.CaDerBase64,
-            spkiSha256 = context.Identity.ServerPublicKeyPin
+            spkiSha256 = context.Identity.ServerPublicKeyPin,
+            serverKeyTier = context.Identity.KeyStorageTier
         }, UploadJson));
 
         app.MapGet("/v1/devices/self", (HttpContext http) =>
@@ -309,7 +318,9 @@ public static class ProbeHost
             {
                 deviceId,
                 serverId = context.Identity.ServerId,
-                deviceName = context.DeviceName
+                deviceName = context.DeviceName,
+                serverKeyTier = context.Identity.KeyStorageTier,
+                clientKeyTier = devices.GetDevice(deviceId)?.KeyTier ?? DeviceStore.KeyTierSoftware
             }, UploadJson);
         });
 
@@ -339,7 +350,7 @@ public static class ProbeHost
 
             var remoteIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
             var (outcome, ticket) = pairs.Create(body?.ClientName, body?.Platform, remoteIp,
-                body?.ClientInstanceId, body?.Commit, body?.ClientPublicKey);
+                body?.ClientInstanceId, body?.Commit, body?.ClientPublicKey, body?.ClientKeyTier);
             switch (outcome)
             {
                 case PairCreateOutcome.InvalidCommit:
@@ -415,10 +426,11 @@ public static class ProbeHost
             var name = pairs.GetDeviceName(requestId);
             var clientInstanceId = pairs.GetClientInstanceId(requestId);
             var clientPublicKey = pairs.GetClientPublicKey(requestId);
+            var clientKeyTier = pairs.GetClientKeyTier(requestId);
             var (outcome, response) = pairs.Poll(requestId, pollToken, () =>
             {
                 var added = devices.AddDevice(name ?? "HarmonyOS 手机", "harmonyos",
-                    http.Connection.RemoteIpAddress?.ToString(), clientInstanceId, clientPublicKey)
+                    http.Connection.RemoteIpAddress?.ToString(), clientInstanceId, clientPublicKey, clientKeyTier)
                     ?? throw new InvalidOperationException("Device store is unavailable.");
                 return (added.DeviceId, string.IsNullOrEmpty(added.Credential) ? null : added.Credential);
             }, context.Identity.ServerId, context.DeviceName);
@@ -503,6 +515,7 @@ public static class ProbeHost
                 algorithm = result.ServerAlgorithm,
                 serverPublicKey = result.ServerPublicKey,
                 serverSignature = result.ServerSignature,
+                serverKeyTier = context.Identity.KeyStorageTier,
                 expiresInSeconds = result.ExpiresInSeconds
             }, UploadJson);
         });
@@ -632,6 +645,24 @@ public static class ProbeHost
 
         app.MapGet("/v1/control", async (HttpContext http) =>
             await HandleControlAsync(http, context, ResolveBearerDeviceId));
+
+        app.MapGet("/v1/diagnostics/conn-stats", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            if (AuthenticatedDeviceId(http.Request.Headers.Authorization) is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            return Results.Json(new
+            {
+                status = "ok",
+                protocolVersion = 1,
+                tcpConnections = context.ConnectionTracker.TcpConnections,
+                httpRequests = context.ConnectionTracker.HttpRequests,
+                serverKeyTier = context.Identity.KeyStorageTier
+            }, UploadJson);
+        });
 
         shares.Changed += status =>
         {
@@ -777,7 +808,8 @@ public static class ProbeHost
                 autoConnectMode = context.Devices.AutoConnectMode,
                 hasActiveOffer = string.Equals(context.Shares.GetStatus().State, "active", StringComparison.Ordinal),
                 serverPublicKey = helloServerPubKey,
-                serverProof = helloServerProof
+                serverProof = helloServerProof,
+                serverKeyTier = context.Identity.KeyStorageTier
             };
             await context.Control.SendOnAsync(deviceId, socket, hello, cts.Token);
 
@@ -903,7 +935,8 @@ public static class ProbeHost
     }
 
     private static WebApplication BuildDiagnostics(IPAddress address, int port, X509Certificate2 serverCertificate,
-        Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null)
+        Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null,
+        ProbeConnectionTracker? tracker = null)
     {
         if (address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224)
@@ -917,6 +950,15 @@ public static class ProbeHost
             server.Listen(address, port, listener =>
             {
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
+                if (tracker is not null)
+                {
+                    listener.Use(next => async connectionContext =>
+                    {
+                        tracker.IncrementTcp();
+                        await next(connectionContext);
+                    });
+                }
+
                 if (currentCertificate is null)
                 {
                     listener.UseHttps(options =>
@@ -941,6 +983,15 @@ public static class ProbeHost
         var app = builder.Build();
         _ = app.Services.GetRequiredService<HostDisposables>();
         app.UseWebSockets();
+        if (tracker is not null)
+        {
+            app.Use(async (_, next) =>
+            {
+                tracker.IncrementHttp();
+                await next();
+            });
+        }
+
         app.MapGet("/v1/health", () => Results.Json(new { status = "ok", protocolVersion = 1 }));
         app.MapGet("/m0/control-probe", context =>
             EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
@@ -1003,10 +1054,15 @@ public static class ProbeHost
         }
     }
 
-    private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize)
+    private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize,
+        Func<string, string?>? resolveDeviceId = null)
     {
         app.Services.GetRequiredService<HostDisposables>().Register(store);
         app.Lifetime.ApplicationStopped.Register(store.Dispose);
+
+        string? OwnerOf(HttpContext context) =>
+            resolveDeviceId?.Invoke(BearerToken(context.Request.Headers.Authorization) ?? string.Empty);
+
         app.MapPost("/v1/uploads", context =>
             HandleAsync(context, authorize, async () =>
             {
@@ -1027,7 +1083,7 @@ public static class ProbeHost
                 }
 
                 var result = await store.CreateAsync(request.RequestId, request.FileName, request.Size,
-                    request.Sha256, context.RequestAborted);
+                    request.Sha256, context.RequestAborted, OwnerOf(context));
                 return (result.Created ? StatusCodes.Status201Created : StatusCodes.Status200OK, result.Status);
             }));
 
@@ -1035,7 +1091,7 @@ public static class ProbeHost
             HandleAsync(context, authorize, async () =>
             {
                 var status = await store.GetAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted);
+                    context.RequestAborted, OwnerOf(context));
                 return (StatusCodes.Status200OK, status);
             }));
 
@@ -1051,7 +1107,9 @@ public static class ProbeHost
                 }
 
                 var status = await store.PutChunkAsync(uploadId, offset, context.Request.ContentLength,
-                    context.Request.Body, context.RequestAborted);
+                    context.Request.Body, context.RequestAborted,
+                    expectedChunkSha256: context.Request.Headers["X-Chunk-Sha256"].FirstOrDefault(),
+                    ownerDeviceId: OwnerOf(context));
                 return (StatusCodes.Status200OK, status);
             }));
 
@@ -1059,7 +1117,7 @@ public static class ProbeHost
             HandleAsync(context, authorize, async () =>
             {
                 var status = await store.CompleteAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted);
+                    context.RequestAborted, OwnerOf(context));
                 return (StatusCodes.Status200OK, status);
             }));
 
@@ -1067,9 +1125,20 @@ public static class ProbeHost
             HandleAsync(context, authorize, async () =>
             {
                 var status = await store.CancelAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted);
+                    context.RequestAborted, OwnerOf(context));
                 return (StatusCodes.Status200OK, status);
             }));
+    }
+
+    private static string? BearerToken(string? authorization)
+    {
+        if (authorization is null || authorization.Length <= 7 ||
+            !authorization.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        return authorization[7..];
     }
 
     private static void EnableOffers(WebApplication app, ShareStore store, Func<string, bool> authorize)
@@ -1187,9 +1256,9 @@ public static class ProbeHost
 
     private sealed record UploadError(string Code);
     private sealed record PairRequest(string? Token, string? ClientName, string? ClientInstanceId,
-        string? ClientPublicKey);
+        string? ClientPublicKey, string? ClientKeyTier);
     private sealed record PairRequestBody(string? ClientName, string? Platform, string? ClientInstanceId,
-        string? Commit, string? ClientPublicKey);
+        string? Commit, string? ClientPublicKey, string? ClientKeyTier);
 
     private sealed record PairRevealBody(string? Np);
     private sealed record AuthChallengeBody(string? DeviceId, string? ClientNonce);

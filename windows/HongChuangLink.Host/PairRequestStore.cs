@@ -74,7 +74,8 @@ public sealed class PairRequestStore
     }
 
     public (PairCreateOutcome Outcome, PairCreateTicket? Ticket) Create(string? clientName, string? platform,
-        string remoteIp, string? clientInstanceId, string? commitHex, string? clientPublicKeyBase64 = null)
+        string remoteIp, string? clientInstanceId, string? commitHex, string? clientPublicKeyBase64 = null,
+        string? clientKeyTier = null)
     {
         lock (_gate)
         {
@@ -151,6 +152,7 @@ public sealed class PairRequestStore
                 Platform = NormalizePlatform(platform),
                 ClientInstanceId = instanceId,
                 ClientPublicKeyBase64 = publicKey,
+                ClientKeyTier = clientKeyTier,
                 RemoteIp = remoteIp,
                 VerificationCode = string.Empty,
                 CommitBytes = commitBytes,
@@ -374,6 +376,14 @@ public sealed class PairRequestStore
         }
     }
 
+    public string? GetClientKeyTier(string? requestId)
+    {
+        lock (_gate)
+        {
+            return requestId is not null && _byId.TryGetValue(requestId, out var entry) ? entry.ClientKeyTier : null;
+        }
+    }
+
     private void PruneLocked()
     {
         var now = _clock.GetUtcNow();
@@ -469,6 +479,7 @@ public sealed class PairRequestStore
         public string Platform { get; init; } = "harmonyos";
         public string? ClientInstanceId { get; init; }
         public string? ClientPublicKeyBase64 { get; init; }
+        public string? ClientKeyTier { get; init; }
         public string RemoteIp { get; init; } = string.Empty;
         public string VerificationCode { get; set; } = string.Empty;
         public string PollToken { get; init; } = string.Empty;
