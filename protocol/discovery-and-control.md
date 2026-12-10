@@ -1,0 +1,116 @@
+# 局域网发现与生命周期控制通道契约
+
+本规范定义 UDP 45876 局域网设备发现、端点变更自愈、显式设备撤销，以及 `WSS /v1/control` 持久控制通道的帧协议与前后台生命周期策略。
+
+---
+
+## 1. UDP 局域网发现（端口 `45876`）
+
+### 1.1 网络边界与抗滥用约束
+- **单网卡子网绑定**：Windows 宿主 `LanDiscoveryService` 仅绑定用户在 WinUI 中选定的监听网卡 IPv4 地址，仅向该接口计算出的子网定向广播地址与持久设备表中的 `LastKnownIp:45876` 发送探测，**不向全局 `255.255.255.255` 或虚拟网卡/VPN 泛洪**。
+- **公用网络广播抑制**：Windows 端通过系统网络位置感知（NLA `INetworkListManager` COM 接口）检测所选网卡类别；当网络为 `Public`（公用网络）时默认抑制周期广播并在界面提示防火墙拦截风险，仅在用户手动扫描或单播响应时发包。
+- **容量、窗口与限流边界**：
+  - 双端统一采用 **30 秒过期窗口**；**不接受任何未认证的 `hcl_bye` 下线帧**，防止局域网伪造报文秒删合法设备。
+  - 发现缓存上限为 **32 条**（Windows 单源 IP 最多 4 条，HarmonyOS 单源 IP 最多 2 条），超出时淘汰最旧条目；对同一源 IP 的 `hcl_probe` 回复实施冷却限流，UI 刷新通知以 500ms 节流。
+- **手机端隐私与功耗保护**：
+  - HarmonyOS 端**不进行后台或主页周期广播**，且在 UDP 报文中仅使用每次启动随机生成的临时发现 ID（`hm-<hex>`），绝不广播长期设备标识符 `clientInstanceId`。
+  - 收到电脑 `hcl_beacon` 时仅缓存 `(ip, httpsPort, deviceName)`，**不自动并发请求 HTTPS 接口**；仅当用户主动点击某台候选电脑发起配对时，才单点请求 `GET /v1/discover/info`。
+
+### 1.2 UDP 帧格式（UTF-8 JSON，不含任何凭据）
+
+```json
+{ "type": "hcl_beacon", "version": 1, "instanceId": "<serverId 或临时 ID>", "deviceName": "我的电脑", "platform": "windows", "httpsPort": 8443 }
+{ "type": "hcl_probe", "version": 1 }
+{ "type": "hcl_connect", "version": 1, "serverId": "<电脑 serverId>", "deviceId": "<目标配对 deviceId>" }
+```
+
+- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 发送的单播唤醒提示：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）时严格忽略该唤醒帧，直至用户手动恢复连接。
+
+### 1.3 `GET /v1/discover/info`（未认证引导预览）
+
+返回 `200 OK`：
+
+```json
+{
+  "version": 1,
+  "serverId": "...",
+  "deviceName": "我的电脑",
+  "platform": "windows",
+  "httpsPort": 8443,
+  "caDer": "<Base64 根 CA DER>",
+  "spkiSha256": "<Base64 服务端叶公钥 SHA-256>"
+}
+```
+
+此端点仅作为免扫码配对前的候选参数预览，本身不建立信任，必须经 [Commit-Reveal 6 位 SAS 核验](pairing-and-auth.md#2-免扫码请求配对commit-reveal-6-位-sas-数字比较)双端确认后才可采信。
+
+---
+
+## 2. 身份自检、换地址自愈与双向撤销
+
+### 2.1 `GET /v1/devices/self` 与电脑换 IP/端口自愈
+携带 `Authorization: Bearer <sessionToken>` 请求，有效返回 `200 OK`：
+
+```json
+{ "deviceId": "...", "serverId": "...", "deviceName": "我的电脑" }
+```
+
+- **防误删保护**：当手机收到 `401 Unauthorized` 或控制通道的 `revoked` 帧时，仅将本地记录标记为 `needsRepairing = true` 并在卡片展示「需重新配对」原因提示，**绝不静默删除用户已配对电脑记录**。
+- **换地址安全自愈**：当电脑局域网 IP 或端口变更（由已配对 `serverId` 的 UDP 信标提示，或由用户在手机卡片点击「更新地址」手动输入）时，手机必须先使用**原配对保存的 `caDer` 与 `spkiSha256` PIN** 向新端点请求 `GET /v1/devices/self`，核验 TLS 1.3 钉扎通过且返回的 `serverId` 与本地完全一致后，才更新持久化的 `address:port`。
+
+### 2.2 `DELETE /v1/devices/{deviceId}`（显式撤销）
+携带 `Authorization: Bearer <sessionToken>` 请求。服务端强制校验调用者令牌所属设备 ID 与路径 `{deviceId}` 一致（**设备只能撤销自身**，跨设备调用返回 `403 {"code":"forbidden"}`；电脑端操作员可从本机界面撤销任意设备）。
+
+撤销立即执行以下原子清理：
+1. 从持久 `DeviceStore` 移除该设备记录；
+2. 立即作废该设备所有内存 `sessionToken` 与 `wsTicket`；
+3. 向其活跃 `/v1/control` 连接推送 `{"type":"revoked","deviceId":"..."}` 并在 1.5 秒上限内强制关闭底层套接字；
+4. 后续任何数据或控制请求均立即返回 `401`。
+
+---
+
+## 3. 持久控制通道 `WSS /v1/control`
+
+### 3.1 升级鉴权与首帧服务端钉扎证明
+- 强制 **TLS 1.3**。升级请求使用单次即焚、30 秒有效的查询票据 `wss://<IPv4>:<port>/v1/control?ticket=<wsTicket>`（兑换一次立即从服务端字典销毁，重放必返 `401`），或请求头 `Authorization: Bearer <sessionToken>`。
+- **禁止长凭据入 URL**：携带 `?token=` 查询参数的请求一律直接拒绝并返回 `401`。
+- 升级成功后，服务端发送携带服务端叶私钥签名的 `hello` 首帧：
+
+```json
+{
+  "type": "hello",
+  "version": 1,
+  "serverId": "...",
+  "deviceName": "我的电脑",
+  "deviceId": "...",
+  "autoConnectMode": "defaultOnly",
+  "hasActiveOffer": false,
+  "serverPublicKey": "<Base64 服务端 SPKI DER>",
+  "serverProof": "<Base64 服务端私钥对双向随机数的签名>"
+}
+```
+
+手机端核验 `SHA-256(serverPublicKey) === pairing.pin` 且 `serverProof` 验签通过后，才将该连接标记为 `authenticated = true` / `online = true`；校验不通过立即断开并标为需重新核验。
+
+### 3.2 控制帧规格
+
+控制帧严格作用于当前已认证连接自身的 `deviceId`（客户端忽略 `deviceId` 与当前连接不符的控制指令）：
+
+| 方向 | 帧负载示例 | 语义说明 |
+| --- | --- | --- |
+| 客户端 → 服务端 | `{"type":"hello","deviceName":"...","clientInstanceId":"..."}` | 同步手机显示名称与首次实例绑定 |
+| 客户端 → 服务端 | `{"type":"ping","ts":1733800000000}` | 应用层心跳探测 |
+| 服务端 → 客户端 | `{"type":"pong","ts":1733800000000}` | 心跳回显 |
+| 服务端 → 客户端 | `{"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576}` | 电脑发布或取消分享文件时实时推送（单连接 3 秒发送超时，并行扇出广播） |
+| 服务端 → 客户端 | `{"type":"preferences","autoScanEnabled":true,"autoConnectMode":"defaultOnly"}` | 同步三级自动连接策略（`never` \| `defaultOnly` \| `allPaired`） |
+| 服务端 → 客户端 | `{"type":"disconnect","deviceId":"..."}` | 手动断开控制连接，**保留配对关系**并置手动断开标志抑制自动重连 |
+| 服务端 → 客户端 | `{"type":"revoked","deviceId":"..."}` | 配对已被撤销，关闭连接并在客户端置 `needsRepairing = true` |
+
+### 3.3 保活超时、指数退避与鸿蒙前后台生命周期
+- **空闲检测**：服务端接收循环设 **45 秒空闲超时**，超时未收到任何帧即关闭连接并标记设备离线；HarmonyOS 客户端启用 WebSocket 原生心跳（`pingInterval: 20, pongTimeout: 15`）及 45 秒入站活性检查。
+- **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
+- **顺应后台冻结策略**：当应用退至后台（`onPageHide`）且当前无进行中的上传/下载传输任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台（`onPageShow`）后按自动连接策略即时恢复。
+
+---
+
+本文档采用 [CC BY-SA 4.0](../LICENSE-docs) 许可协议授权。
