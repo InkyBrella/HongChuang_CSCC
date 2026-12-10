@@ -7,6 +7,9 @@
 **/bin/
 **/obj/
 **/oh_modules/
+**/oh-package-lock.json5
+**/.cxx/
+**/.cache/
 **/node_modules/
 **/.vs/
 **/.preview/
