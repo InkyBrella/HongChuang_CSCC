@@ -28,6 +28,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public string EndpointText { get; private set; } = "未启动";
     public string CaDerBase64 { get; private set; } = string.Empty;
     public string ServerPublicKeyPin { get; private set; } = string.Empty;
+    public string ServerKeyTier { get; private set; } = string.Empty;
     public string StatusMessage { get; private set; } = "M0 诊断宿主未运行。可按需启动以供手机开发诊断页联调。";
     public PairingSession? Pairing { get; private set; }
 
@@ -158,7 +159,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     pairing.RequireOperatorApproval = true;
                     var isPublic = NetworkCategoryDetector.IsBoundInterfacePublic(address);
                     IsPublicNetwork = isPublic;
-                    identity = ProbeIdentity.CreateOrLoadPersistent(address, _stateDirectory);
+                    identity = ProbeIdentity.CreateOrLoadPersistent(address, _stateDirectory,
+                        preferHardwareRoot: true);
                     deviceStore = new DeviceStore(_stateDirectory);
                     pairRequests = new PairRequestStore();
                     control = new ControlChannelHub();
@@ -201,6 +203,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 EndpointText = $"https://{address}:{port}";
                 CaDerBase64 = identity.CaDerBase64;
                 ServerPublicKeyPin = identity.ServerPublicKeyPin;
+                ServerKeyTier = identity.KeyStorageTier;
                 StatusMessage = pairing is null ? $"Kestrel 诊断宿主监听中：{EndpointText}" :
                     HasAuthorizedPairedDevice
                         ? $"文件接收会话：{EndpointText}（已恢复已配对设备）"
@@ -314,7 +317,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             }
 
             _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos", info.RemoteIp,
-                info.ClientInstanceId, info.ClientPublicKey);
+                info.ClientInstanceId, info.ClientPublicKey, Pairing.GetRedemptionKeyTier(redemptionId));
             Pairing.ResetPairedForMultiDevice();
             LastApprovedQrDeviceNotice = $"已确认新增扫码设备：{info.ClientName}（{info.RemoteIp}）";
             StatusMessage = $"文件接收会话：{EndpointText}（{LastApprovedQrDeviceNotice}）";
@@ -668,6 +671,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         LastApprovedQrDeviceNotice = string.Empty;
         CaDerBase64 = string.Empty;
         ServerPublicKeyPin = string.Empty;
+        ServerKeyTier = string.Empty;
 
         if (control is not null)
         {

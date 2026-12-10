@@ -130,7 +130,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
     }
 
     public QrRedeemBeginResult? BeginRedeem(string? token, string? clientName, string? clientInstanceId,
-        string? clientPublicKey, string? remoteIp)
+        string? clientPublicKey, string? remoteIp, string? clientKeyTier = null)
     {
         if (token is not { Length: 22 })
         {
@@ -178,6 +178,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
                 ClientName = CleanName(clientName),
                 ClientInstanceId = clientInstanceId,
                 ClientPublicKey = normKey,
+                ClientKeyTier = clientKeyTier,
                 RemoteIp = remoteIp ?? "unknown",
                 ExpiresAtUtc = _clock.GetUtcNow() + ApprovalLifetime,
                 Status = StatusPending
@@ -256,6 +257,18 @@ public sealed class PairingSession(TimeProvider? clock = null)
         }
     }
 
+    public string? GetRedemptionKeyTier(string? redemptionId)
+    {
+        lock (_gate)
+        {
+            var entry = _pendingApproval;
+            return entry is not null &&
+                   string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal)
+                ? entry.ClientKeyTier
+                : null;
+        }
+    }
+
     public (int HttpStatus, string Status, string? DeviceId, string? Credential) PollRedemption(string? redemptionId,
         string? pollToken)
     {
@@ -301,6 +314,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
         public required string ClientName { get; init; }
         public required string? ClientInstanceId { get; init; }
         public required string? ClientPublicKey { get; init; }
+        public string? ClientKeyTier { get; init; }
         public required string RemoteIp { get; init; }
         public required DateTimeOffset ExpiresAtUtc { get; init; }
         public required string Status { get; set; }

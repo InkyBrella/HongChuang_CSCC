@@ -16,6 +16,22 @@ public sealed class DeviceStore : IDisposable
     public const string ModeDefaultOnly = "defaultOnly";
     public const string ModeAllPaired = "allPaired";
 
+    public const string KeyTierHuksTee = "huks_tee";
+    public const string KeyTierSoftware = "software";
+    public const string KeyTierSymmetric = "symmetric";
+
+    public static string NormalizeKeyTier(string? keyTier, bool hasPublicKey)
+    {
+        if (!hasPublicKey)
+        {
+            return KeyTierSymmetric;
+        }
+
+        return string.Equals(keyTier?.Trim(), KeyTierHuksTee, StringComparison.OrdinalIgnoreCase)
+            ? KeyTierHuksTee
+            : KeyTierSoftware;
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly object _gate = new();
     private readonly TimeProvider _clock;
@@ -173,7 +189,7 @@ public sealed class DeviceStore : IDisposable
     }
 
     public (string DeviceId, string Credential)? AddDevice(string deviceName, string platform, string? lastKnownIp,
-        string? clientInstanceId = null, string? publicKeySpki = null)
+        string? clientInstanceId = null, string? publicKeySpki = null, string? keyTier = null)
     {
         string? normalizedKey = null;
         if (!string.IsNullOrEmpty(publicKeySpki))
@@ -210,6 +226,8 @@ public sealed class DeviceStore : IDisposable
                 device.PublicKeySpki = normalizedKey;
                 device.CredentialHash = string.Empty;
             }
+
+            device.KeyTier = NormalizeKeyTier(keyTier, normalizedKey is not null);
 
             if (cleanClient is not null)
             {
@@ -248,7 +266,7 @@ public sealed class DeviceStore : IDisposable
     /// The credential is stored only as a hash.
     /// </summary>
     public bool RecordDevice(string deviceId, string? credential, string? deviceName, string? platform,
-        string? lastKnownIp, string? clientInstanceId = null, string? publicKeySpki = null)
+        string? lastKnownIp, string? clientInstanceId = null, string? publicKeySpki = null, string? keyTier = null)
     {
         string? normalizedKey = null;
         if (!string.IsNullOrEmpty(publicKeySpki))
@@ -297,6 +315,8 @@ public sealed class DeviceStore : IDisposable
                 device.PublicKeySpki = normalizedKey;
                 device.CredentialHash = string.Empty;
             }
+
+            device.KeyTier = NormalizeKeyTier(keyTier, normalizedKey is not null);
 
             if (cleanClient is not null)
             {
@@ -597,7 +617,8 @@ public sealed class DeviceStore : IDisposable
 
     private static PairedDeviceInfo ToInfoLocked(DeviceEntry device) =>
         new(device.DeviceId, device.DeviceName, device.Platform, device.LastKnownIp ?? string.Empty, device.IsDefault,
-            device.IsOnline, device.PairedAtUtc, device.LastSeenUtc);
+            device.IsOnline, device.PairedAtUtc, device.LastSeenUtc,
+            NormalizeKeyTier(device.KeyTier, !string.IsNullOrEmpty(device.PublicKeySpki)));
 
     private static string? NormalizeIp(string? ip)
     {
@@ -669,6 +690,8 @@ public sealed class DeviceStore : IDisposable
                             // A malformed hash would otherwise look like a real one; only asymmetric auth applies.
                             device.CredentialHash = string.Empty;
                         }
+
+                        device.KeyTier = NormalizeKeyTier(device.KeyTier, hasPublicKey);
 
                         device.Platform = NormalizePlatform(device.Platform);
                         device.DeviceName = CleanName(device.DeviceName, device.Platform);
@@ -828,6 +851,7 @@ public sealed class DeviceStore : IDisposable
         public string? ClientInstanceId { get; set; }
         public string CredentialHash { get; set; } = string.Empty;
         public string? PublicKeySpki { get; set; }
+        public string? KeyTier { get; set; }
         public string? LastKnownIp { get; set; }
         public bool IsDefault { get; set; }
         public DateTimeOffset PairedAtUtc { get; set; }

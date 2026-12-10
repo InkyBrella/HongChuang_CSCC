@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using HongChuangLink.App.Dialogs;
 using HongChuangLink.App.Services;
+using HongChuangLink.Core;
+using HongChuangLink.Host;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -182,7 +184,9 @@ public sealed partial class MainWindow : Window
         StopProbeButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
         StopSessionQuickButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
         CheckProbeHealthButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
-        ProbeStateBadgeText.Text = _diagnostics.IsRunning ? $"运行中 ({_diagnostics.EndpointText})" : "未运行";
+        ProbeStateBadgeText.Text = _diagnostics.IsRunning
+            ? $"运行中 ({_diagnostics.EndpointText}){DescribeServerKeyTier()}"
+            : "未运行";
 
         var pairedDevices = DiscoveryControlBridge.GetPairedDevices(_diagnostics);
         var onlineDevices = pairedDevices.Where(d => d.IsOnline).ToList();
@@ -223,6 +227,40 @@ public sealed partial class MainWindow : Window
 
         RefreshReverseShareUi();
         RefreshDiscoveryUi();
+    }
+
+    private string DescribeServerKeyTier()
+    {
+        return _diagnostics.ServerKeyTier switch
+        {
+            ProbeIdentity.TierTpm2 => " · TPM 2.0 信任根",
+            ProbeIdentity.TierDpapi => " · DPAPI 信任根",
+            _ => string.Empty
+        };
+    }
+
+    private string DescribeClientKeyTier(string? keyTier)
+    {
+        return keyTier switch
+        {
+            DeviceStore.KeyTierHuksTee => " · HUKS 硬件密钥",
+            DeviceStore.KeyTierSymmetric => " · 对称凭据",
+            _ => " · 软件非对称密钥"
+        };
+    }
+
+    private string? ResolveClientKeyTier(string deviceId)
+    {
+        try
+        {
+            return _diagnostics.GetPairedDevices()
+                .FirstOrDefault(item => string.Equals(item.DeviceId, deviceId, StringComparison.Ordinal))
+                ?.KeyTier;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     private bool HasAuthorizedPairedDevice()
@@ -635,7 +673,7 @@ public sealed partial class MainWindow : Window
 
             var platformText = string.IsNullOrWhiteSpace(device.Platform) ? "HarmonyOS" : device.Platform;
             var ipText = string.IsNullOrWhiteSpace(device.LastKnownIp) ? "上次地址未知" : device.LastKnownIp;
-            var endpointText = $"{platformText} · 上次连接 IP：{ipText}";
+            var endpointText = $"{platformText} · 上次连接 IP：{ipText}{DescribeClientKeyTier(ResolveClientKeyTier(device.DeviceId))}";
             if (refs.EndpointText.Text != endpointText)
             {
                 refs.EndpointText.Text = endpointText;
@@ -736,7 +774,7 @@ public sealed partial class MainWindow : Window
 
         refs.EndpointText = new TextBlock
         {
-            Text = $"{(string.IsNullOrWhiteSpace(device.Platform) ? "HarmonyOS" : device.Platform)} · 上次连接 IP：{(string.IsNullOrWhiteSpace(device.LastKnownIp) ? "上次地址未知" : device.LastKnownIp)}",
+            Text = $"{(string.IsNullOrWhiteSpace(device.Platform) ? "HarmonyOS" : device.Platform)} · 上次连接 IP：{(string.IsNullOrWhiteSpace(device.LastKnownIp) ? "上次地址未知" : device.LastKnownIp)}{DescribeClientKeyTier(ResolveClientKeyTier(device.DeviceId))}",
             FontSize = 12,
             Foreground = SecondaryTextBrush(),
         };

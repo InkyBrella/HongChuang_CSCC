@@ -7,17 +7,24 @@ namespace HongChuangLink.Core;
 
 public sealed class ProbeIdentity : IDisposable
 {
+    public const string TierTpm2 = "tpm2";
+    public const string TierDpapi = "dpapi";
+    public const string TierEphemeral = "ephemeral";
+
+    private const string PlatformCryptoProvider = "Microsoft Platform Crypto Provider";
+
     private readonly object _certificateGate = new();
     private readonly ECDsa? _serverKey;
     private readonly IPAddress? _address;
     private readonly TimeProvider _clock;
+    private readonly IDisposable? _authorityKey;
     private X509Certificate2 _serverCertificate;
     private X509Certificate2? _previousServerCertificate;
     private bool _disposed;
 
     private ProbeIdentity(X509Certificate2 authority, X509Certificate2 serverCertificate, string serverId,
         IReadOnlyList<string>? replacedIdentityFiles = null, ECDsa? serverKey = null, IPAddress? address = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, string keyStorageTier = TierEphemeral, IDisposable? authorityKey = null)
     {
         Authority = authority;
         _serverCertificate = serverCertificate;
@@ -26,6 +33,8 @@ public sealed class ProbeIdentity : IDisposable
         _serverKey = serverKey;
         _address = address;
         _clock = clock ?? TimeProvider.System;
+        KeyStorageTier = keyStorageTier;
+        _authorityKey = authorityKey;
     }
 
     /// <summary>
@@ -39,6 +48,12 @@ public sealed class ProbeIdentity : IDisposable
     public static TimeSpan ServerCertificateRenewalMargin { get; } = TimeSpan.FromHours(1);
 
     public X509Certificate2 Authority { get; }
+
+    /// <summary>
+    /// Where the root CA private key lives: <see cref="TierTpm2"/>, <see cref="TierDpapi"/>, or
+    /// <see cref="TierEphemeral"/> for the in-memory one-shot identities.
+    /// </summary>
+    public string KeyStorageTier { get; }
 
     /// <summary>
     /// The server certificate issued most recently. Hosts that stay up should present
@@ -158,7 +173,7 @@ public sealed class ProbeIdentity : IDisposable
     /// host runs; see <see cref="GetCurrentServerCertificate"/>. <paramref name="clock"/> is for tests.
     /// </summary>
     public static ProbeIdentity CreateOrLoadPersistent(IPAddress address, string stateDirectory,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, bool preferHardwareRoot = false)
     {
         if (string.IsNullOrWhiteSpace(stateDirectory))
         {
@@ -170,7 +185,7 @@ public sealed class ProbeIdentity : IDisposable
         Directory.CreateDirectory(identityRoot);
 
         var replaced = new List<string>();
-        var authority = LoadOrCreateAuthority(Path.Combine(identityRoot, "ca.pfx.enc"), replaced);
+        var (authority, tier, authorityKey) = LoadOrCreateAuthority(identityRoot, root, replaced, preferHardwareRoot);
         try
         {
             var serverId = LoadOrCreateServerId(Path.Combine(identityRoot, "server-id.txt"));
@@ -180,7 +195,8 @@ public sealed class ProbeIdentity : IDisposable
                 // The identity keeps the server key so it can sign the next certificate without a restart.
                 var time = clock ?? TimeProvider.System;
                 var server = IssueServerCertificate(authority, serverKey, address, time.GetUtcNow());
-                return new ProbeIdentity(authority, server, serverId, replaced, serverKey, address, time);
+                return new ProbeIdentity(authority, server, serverId, replaced, serverKey, address, time, tier,
+                    authorityKey);
             }
             catch
             {
@@ -191,7 +207,50 @@ public sealed class ProbeIdentity : IDisposable
         catch
         {
             authority.Dispose();
+            authorityKey?.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Deterministic CNG key container name for the TPM-backed root CA, scoped to the state directory so two
+    /// installations on one machine never share a key.
+    /// </summary>
+    public static string GetHardwareAuthorityKeyName(string stateDirectory)
+    {
+        var normalized = Path.GetFullPath(stateDirectory).ToUpperInvariant();
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return "HongChuangLink-RootCA-" + Convert.ToHexStringLower(digest)[..24];
+    }
+
+    /// <summary>
+    /// Removes the TPM-backed root CA key for <paramref name="stateDirectory"/> if one exists. Returns true when
+    /// a key was deleted. Intended for explicit teardown (uninstall or tests), never for normal shutdown.
+    /// </summary>
+    public static bool TryDeletePersistentHardwareKey(string stateDirectory)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(stateDirectory))
+        {
+            return false;
+        }
+
+        try
+        {
+            var keyName = GetHardwareAuthorityKeyName(stateDirectory);
+            var provider = new CngProvider(PlatformCryptoProvider);
+            if (!CngKey.Exists(keyName, provider))
+            {
+                return false;
+            }
+
+            using var key = CngKey.Open(keyName, provider);
+            key.Delete();
+            return true;
+        }
+        catch (Exception error) when (error is CryptographicException or PlatformNotSupportedException or
+            UnauthorizedAccessException)
+        {
+            return false;
         }
     }
 
@@ -246,33 +305,182 @@ public sealed class ProbeIdentity : IDisposable
         }
     }
 
-    private static X509Certificate2 LoadOrCreateAuthority(string path, List<string> replaced)
+    private static (X509Certificate2 Authority, string Tier, IDisposable? AuthorityKey) LoadOrCreateAuthority(
+        string identityRoot, string stateDirectory, List<string> replaced, bool preferHardwareRoot)
     {
-        if (File.Exists(path))
+        var caPfxPath = Path.Combine(identityRoot, "ca.pfx.enc");
+        var tpmCerPath = Path.Combine(identityRoot, "ca-tpm.cer");
+
+        // A DPAPI-protected PFX that is already on disk always wins, so devices paired before the hardware
+        // tier existed keep trusting this host.
+        if (File.Exists(caPfxPath))
+        {
+            var loaded = LoadDpapiAuthority(caPfxPath, replaced);
+            return (loaded, TierDpapi, null);
+        }
+
+        if (File.Exists(tpmCerPath) || (preferHardwareRoot && OperatingSystem.IsWindows()))
         {
             try
             {
-                var protectedBytes = File.ReadAllBytes(path);
-                var pfx = Dpapi.Unprotect(protectedBytes);
-                try
+                var tpm = LoadOrCreateTpmAuthority(tpmCerPath, stateDirectory, replaced);
+                if (tpm is { } authority)
                 {
-                    return X509CertificateLoader.LoadPkcs12(pfx, string.Empty,
-                        X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(pfx);
+                    return (authority.Certificate, TierTpm2, authority.Key);
                 }
             }
-            catch (Exception error) when (error is IOException or CryptographicException or UnauthorizedAccessException)
+            catch (Exception error) when (error is CryptographicException or PlatformNotSupportedException or
+                UnauthorizedAccessException or NotSupportedException)
             {
-                // The persisted authority is unusable. Keep the file for inspection and continue with a new
-                // authority; paired devices stop trusting this host, which the caller reports through
-                // ReplacedIdentityFiles.
-                replaced.Add(StateFile.SetAside(path) ?? path);
+                // No usable TPM provider: fall through to the DPAPI-backed authority.
             }
         }
 
+        var created = CreateDpapiAuthority(caPfxPath);
+        return (created, TierDpapi, null);
+    }
+
+    private static (X509Certificate2 Certificate, IDisposable Key)? LoadOrCreateTpmAuthority(string tpmCerPath,
+        string stateDirectory, List<string> replaced)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        var keyName = GetHardwareAuthorityKeyName(stateDirectory);
+        var provider = new CngProvider(PlatformCryptoProvider);
+
+        CngKey? existing = null;
+        try
+        {
+            existing = CngKey.Open(keyName, provider);
+        }
+        catch (CryptographicException)
+        {
+            existing = null;
+        }
+
+        if (File.Exists(tpmCerPath))
+        {
+            if (existing is not null)
+            {
+                X509Certificate2? published = null;
+                try
+                {
+                    published = X509CertificateLoader.LoadCertificate(File.ReadAllBytes(tpmCerPath));
+                }
+                catch (Exception error) when (error is IOException or CryptographicException or
+                    UnauthorizedAccessException or FormatException)
+                {
+                    published = null;
+                }
+
+                if (published is not null)
+                {
+                    var ecdsa = new ECDsaCng(existing);
+                    try
+                    {
+                        return (published.CopyWithPrivateKey(ecdsa), ecdsa);
+                    }
+                    catch
+                    {
+                        ecdsa.Dispose();
+                        published.Dispose();
+                        throw;
+                    }
+                }
+
+                // The published certificate is unusable; make room for a fresh one but keep the old for
+                // inspection.
+                existing.Delete();
+                existing.Dispose();
+                existing = null;
+                replaced.Add(StateFile.SetAside(tpmCerPath) ?? tpmCerPath);
+            }
+            else
+            {
+                // The certificate survived but the TPM key is gone, so it can never sign again.
+                replaced.Add(StateFile.SetAside(tpmCerPath) ?? tpmCerPath);
+            }
+        }
+
+        if (existing is not null)
+        {
+            // A key from an earlier wiped state directory would not match a freshly written certificate.
+            existing.Delete();
+            existing.Dispose();
+        }
+
+        var createdKey = CngKey.Create(CngAlgorithm.ECDsaP256, keyName, new CngKeyCreationParameters
+        {
+            Provider = provider,
+            KeyUsage = CngKeyUsages.Signing,
+            ExportPolicy = CngExportPolicies.None
+        });
+        var authorityEc = new ECDsaCng(createdKey);
+
+        var now = DateTimeOffset.UtcNow;
+        var request = new CertificateRequest("CN=HongChuang-Link Root CA", authorityEc, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, critical: true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, critical: true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
+
+        X509Certificate2 selfSigned;
+        try
+        {
+            selfSigned = request.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(20));
+        }
+        catch
+        {
+            authorityEc.Dispose();
+            throw;
+        }
+
+        try
+        {
+            StateFile.WriteAtomically(tpmCerPath, selfSigned.RawData);
+        }
+        catch
+        {
+            selfSigned.Dispose();
+            authorityEc.Dispose();
+            throw;
+        }
+
+        return (selfSigned, authorityEc);
+    }
+
+    private static X509Certificate2 LoadDpapiAuthority(string path, List<string> replaced)
+    {
+        try
+        {
+            var protectedBytes = File.ReadAllBytes(path);
+            var pfx = Dpapi.Unprotect(protectedBytes);
+            try
+            {
+                return X509CertificateLoader.LoadPkcs12(pfx, string.Empty,
+                    X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pfx);
+            }
+        }
+        catch (Exception error) when (error is IOException or CryptographicException or UnauthorizedAccessException)
+        {
+            // The persisted authority is unusable. Keep the file for inspection and continue with a new
+            // authority; paired devices stop trusting this host, which the caller reports through
+            // ReplacedIdentityFiles.
+            replaced.Add(StateFile.SetAside(path) ?? path);
+        }
+
+        return CreateDpapiAuthority(path);
+    }
+
+    private static X509Certificate2 CreateDpapiAuthority(string path)
+    {
         var now = DateTimeOffset.UtcNow;
         using var authorityEc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=HongChuang-Link Root CA", authorityEc, HashAlgorithmName.SHA256);
@@ -460,8 +668,10 @@ public sealed class ProbeIdentity : IDisposable
             DisposeServerCertificate(_previousServerCertificate);
             DisposeServerCertificate(_serverCertificate);
             _serverKey?.Dispose();
+            _authorityKey?.Dispose();
         }
 
+        // The persistent TPM root CA key is left in place: it is the stable trust anchor across restarts.
         Authority.Dispose();
     }
 }

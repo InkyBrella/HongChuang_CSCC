@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
@@ -20,6 +22,16 @@ if (args.Length > 0 && args[0] == "--inspect-h264")
 if (args.Length > 0 && args[0] == "--trust-matrix-host")
 {
     return await RunTrustMatrixHostAsync(args);
+}
+
+if (args.Length > 0 && args[0] == "--crash-enumerate")
+{
+    return await RunCrashEnumerateAsync(args);
+}
+
+if (args.Length > 0 && args[0] == "--key-tier")
+{
+    return await RunKeyTierAsync(args);
 }
 
 if (args.Length is not (4 or 6) ||
@@ -196,6 +208,141 @@ static async Task<int> RunTrustMatrixHostAsync(string[] args)
     }
 }
 
+static async Task<int> RunCrashEnumerateAsync(string[] args)
+{
+    string? jsonOut = null;
+    for (var index = 1; index < args.Length; index++)
+    {
+        switch (args[index])
+        {
+            case "--json" when index + 1 < args.Length:
+                jsonOut = args[index + 1];
+                index++;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized option: {args[index]}");
+                PrintUsage();
+                return 2;
+        }
+    }
+
+    var payload = new byte[2 * UploadStore.ChunkUnit + 12345];
+    for (var i = 0; i < payload.Length; i++)
+    {
+        payload[i] = (byte)((i * 31 + 17) | 1);
+    }
+
+    var mutations = new[]
+    {
+        UploadStorageMutation.None,
+        UploadStorageMutation.OmitDataFlushBeforeMeta,
+        UploadStorageMutation.PersistMetaBeforeDataWrite,
+        UploadStorageMutation.InPlaceNonAtomicMetaWrite
+    };
+    var intervals = new[] { 1, 2 };
+    var results = new List<object>();
+    var allValid = true;
+    foreach (var mutation in mutations)
+    {
+        foreach (var interval in intervals)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var report = await CrashStateEnumerator.VerifyWorkloadAsync(payload, mutation, interval);
+            stopwatch.Stop();
+            var rowsOk = mutation == UploadStorageMutation.None
+                ? report.ViolationCount == 0
+                : report.ViolationCount > 0;
+            allValid &= rowsOk;
+            results.Add(new
+            {
+                mutation = mutation.ToString(),
+                commitIntervalChunks = interval,
+                statesChecked = report.TotalStatesChecked,
+                violations = report.ViolationCount,
+                elapsedMs = stopwatch.ElapsedMilliseconds,
+                sampleViolations = report.Violations.Take(3).ToArray()
+            });
+        }
+    }
+
+    var json = JsonSerializer.Serialize(new { payloadBytes = payload.Length, results }, CreateJsonOptions());
+    Console.WriteLine(json);
+    if (!string.IsNullOrEmpty(jsonOut))
+    {
+        await File.WriteAllTextAsync(jsonOut, json);
+    }
+
+    return allValid ? 0 : 1;
+}
+
+static Task<int> RunKeyTierAsync(string[] args)
+{
+    string? stateArg = null;
+    var keep = false;
+    for (var index = 1; index < args.Length; index++)
+    {
+        switch (args[index])
+        {
+            case "--state" when index + 1 < args.Length:
+                stateArg = args[index + 1];
+                index++;
+                break;
+            case "--keep":
+                keep = true;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized option: {args[index]}");
+                PrintUsage();
+                return Task.FromResult(2);
+        }
+    }
+
+    var isTemporary = string.IsNullOrEmpty(stateArg);
+    var stateDirectory = isTemporary
+        ? Directory.CreateTempSubdirectory("hcl-key-tier-").FullName
+        : Path.GetFullPath(stateArg!);
+    try
+    {
+        using (var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDirectory,
+                   preferHardwareRoot: true))
+        {
+            var caSha256 = Convert.ToHexString(SHA256.HashData(identity.Authority.RawData)).ToLowerInvariant();
+            var json = JsonSerializer.Serialize(new
+            {
+                stateDirectory,
+                keyStorageTier = identity.KeyStorageTier,
+                serverId = identity.ServerId,
+                caSha256
+            }, CreateJsonOptions());
+            Console.WriteLine(json);
+        }
+
+        if (keep)
+        {
+            return Task.FromResult(0);
+        }
+
+        ProbeIdentity.TryDeletePersistentHardwareKey(stateDirectory);
+        if (isTemporary)
+        {
+            try
+            {
+                Directory.Delete(stateDirectory, recursive: true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return Task.FromResult(0);
+    }
+    catch (IOException error)
+    {
+        Console.Error.WriteLine($"Key tier probe failed: {error.Message}");
+        return Task.FromResult(1);
+    }
+}
+
 static bool IsUnicastIpv4(IPAddress candidate) =>
     candidate.AddressFamily == AddressFamily.InterNetwork &&
     candidate.GetAddressBytes()[0] is > 0 and < 224;
@@ -204,6 +351,8 @@ static void PrintUsage() => Console.WriteLine(
     "Usage:\n" +
     "  HongChuangLink.Probe --host <unicast IPv4> --port <1-65535> [--certificate-ip <unicast IPv4>]\n" +
     "  HongChuangLink.Probe --inspect-h264 <file.h264> [--max-frames <n>] [--bmp <out.bmp>] [--json <out.json>]\n" +
-    "  HongChuangLink.Probe --trust-matrix-host --host <unicast IPv4> --port <0-65535> [--matrix-input-out <path.json>]");
+    "  HongChuangLink.Probe --trust-matrix-host --host <unicast IPv4> --port <0-65535> [--matrix-input-out <path.json>]\n" +
+    "  HongChuangLink.Probe --crash-enumerate [--json <out.json>]\n" +
+    "  HongChuangLink.Probe --key-tier [--state <dir>] [--keep]");
 
 static JsonSerializerOptions CreateJsonOptions() => new(JsonSerializerDefaults.Web);

@@ -10,6 +10,7 @@ using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using HongChuangLink.Media;
+using HongChuangLink.Tests;
 using Microsoft.AspNetCore.Builder;
 
 using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
@@ -143,6 +144,10 @@ Console.WriteLine("PASS: Lock-free slow upload body reads, power-loss recovery f
 
 await RunP1SpikeSupportTestsAsync(token);
 Console.WriteLine("PASS: Trust-matrix probe TCP/HTTP counters, connection reuse, untrusted-CA rejection, Annex B split, and stream inspection with BMP export.");
+
+await P2StorageAndCrashTests.RunAsync(token);
+await RunP2TrustAndConnectionTestsAsync(token);
+Console.WriteLine("PASS: Hardware root tier fallback/TPM2, client keyTier persistence, persistent conn-stats reuse vs short-lived baseline, and X-Chunk-Sha256 HTTP enforcement.");
 
 if (OperatingSystem.IsWindows())
 {
@@ -2665,6 +2670,274 @@ static async Task RunP1SpikeSupportTestsAsync(CancellationToken token)
     }
 
     await app.StopAsync(token);
+}
+
+static async Task RunP2TrustAndConnectionTestsAsync(CancellationToken token)
+{
+    // ---- Hardware root tier: TPM 2.0 when available, DPAPI otherwise; identity survives reload ----
+    var identityRoot = Directory.CreateTempSubdirectory("hcl-p2-identity-").FullName;
+    var stateDir = Path.Combine(identityRoot, "state");
+    try
+    {
+        string serverId;
+        string caDer;
+        using (var hardwareIdentity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir,
+                   preferHardwareRoot: true))
+        {
+            Require(hardwareIdentity.KeyStorageTier is ProbeIdentity.TierTpm2 or ProbeIdentity.TierDpapi,
+                $"hardware root reports a persistent tier (got {hardwareIdentity.KeyStorageTier})");
+            serverId = hardwareIdentity.ServerId;
+            caDer = hardwareIdentity.CaDerBase64;
+        }
+
+        using (var reloaded = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir,
+                   preferHardwareRoot: true))
+        {
+            Require(reloaded.ServerId == serverId && reloaded.CaDerBase64 == caDer,
+                "hardware root identity survives reload with the same ServerId and CA");
+        }
+
+        using (var oneShot = ProbeIdentity.Create(IPAddress.Loopback))
+        {
+            Require(oneShot.KeyStorageTier == ProbeIdentity.TierEphemeral,
+                "one-shot identity reports the ephemeral tier");
+        }
+    }
+    finally
+    {
+        ProbeIdentity.TryDeletePersistentHardwareKey(stateDir);
+        try
+        {
+            Directory.Delete(identityRoot, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    // ---- Build a persistent host and pair a phone that reports HUKS TEE key storage ----
+    var hostRoot = Directory.CreateTempSubdirectory("hcl-p2-host-").FullName;
+    var hostState = Path.Combine(hostRoot, "state");
+    ProbeIdentity? persistentIdentity = null;
+    try
+    {
+        var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, hostState,
+            preferHardwareRoot: true);
+        persistentIdentity = identity;
+        var devices = new DeviceStore(hostState);
+        var pairRequests = new PairRequestStore();
+        var control = new ControlChannelHub();
+        using var shares = new ShareStore();
+        var sessions = new DeviceSessionAuth();
+
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "P2 信任测试电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = hostRoot,
+            Sessions = sessions
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var phoneSpki = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
+        var np = RandomNumberGenerator.GetBytes(32);
+        var npHex = Convert.ToHexString(np).ToLowerInvariant();
+        var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, "/v1/pair/requests"))
+        {
+            Content = JsonBody(new
+            {
+                clientName = "HUKS 手机",
+                platform = "harmonyos",
+                clientInstanceId = "p2-huks-inst-1",
+                commit = Sha256(np),
+                clientPublicKey = phoneSpki,
+                clientKeyTier = "huks_tee"
+            })
+        }, token);
+        Require(created.Status == HttpStatusCode.Created, "P2: asymmetric pair request with keyTier created");
+        var reqId = Field(created.Body, "requestId")!;
+        var nsHex = Field(created.Body, "ns")!;
+        var pollToken = Field(created.Body, "pollToken")!;
+
+        var revealMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/reveal"))
+        {
+            Content = JsonBody(new { np = npHex })
+        };
+        revealMsg.Headers.Add("X-Pair-Token", pollToken);
+        Require((await SendAsync(client, revealMsg, token)).Status == HttpStatusCode.OK,
+            "P2: pair request reveal accepted");
+        Require(pairRequests.Approve(reqId), "P2: operator approves pair request");
+
+        var pollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/requests/{reqId}"));
+        pollMsg.Headers.Add("X-Pair-Token", pollToken);
+        var polled = await SendAsync(client, pollMsg, token);
+        var deviceId = Field(polled.Body, "deviceId")!;
+        Require(polled.Status == HttpStatusCode.OK && Field(polled.Body, "status") == "approved",
+            "P2: approved poll returns device id");
+        Require(devices.GetDevice(deviceId)?.KeyTier == DeviceStore.KeyTierHuksTee,
+            "P2: stored device keeps the reported huks_tee key tier");
+
+        using (var discoverDenied = JsonDocument.Parse(
+                   await client.GetStringAsync(new Uri(origin, "/v1/discover/info"), token)))
+        {
+            Require(discoverDenied.RootElement.GetProperty("serverKeyTier").GetString() ==
+                    identity.KeyStorageTier, "P2: discover info exposes the server key tier");
+        }
+
+        // Challenge / session so a bearer token exists for authenticated endpoints.
+        var clientNonce = RandomNumberGenerator.GetBytes(32);
+        var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
+        var chal = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+        {
+            Content = JsonBody(new { deviceId, clientNonce = clientNonceHex })
+        }, token);
+        Require(chal.Status == HttpStatusCode.OK &&
+            Field(chal.Body, "serverKeyTier") == identity.KeyStorageTier,
+            "P2: challenge response exposes the server key tier");
+        var challengeId = Field(chal.Body, "challengeId")!;
+        var serverNonce = Convert.FromHexString(Field(chal.Body, "serverNonce")!);
+        var transcript = DeviceSessionAuth.BuildClientChallengeTranscript(deviceId, clientNonce, serverNonce,
+            Convert.FromBase64String(identity.ServerPublicKeyPin));
+        var signature = Convert.ToBase64String(phoneKey.SignData(transcript, HashAlgorithmName.SHA256,
+            DSASignatureFormat.Rfc3279DerSequence));
+        var session = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+        {
+            Content = JsonBody(new { challengeId, deviceId, signature })
+        }, token);
+        Require(session.Status == HttpStatusCode.OK, "P2: device signature mints a session");
+        var sessionToken = Field(session.Body, "sessionToken")!;
+
+        var selfResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"),
+            sessionToken), token);
+        Require(selfResp.Status == HttpStatusCode.OK &&
+            Field(selfResp.Body, "serverKeyTier") == identity.KeyStorageTier &&
+            Field(selfResp.Body, "clientKeyTier") == DeviceStore.KeyTierHuksTee,
+            "P2: /v1/devices/self reports server and client key tiers");
+
+        // ---- Connection accounting: pooled reuse vs short-lived connections ----
+        async Task<(long Tcp, long Http, string? Tier)> StatsAsync(HttpClient target, string bearer)
+        {
+            var resp = await SendAsync(target, Authorized(HttpMethod.Get,
+                new Uri(origin, "/v1/diagnostics/conn-stats"), bearer), token);
+            Require(resp.Status == HttpStatusCode.OK, "P2: diagnostics conn-stats authorized");
+            using var document = JsonDocument.Parse(resp.Body);
+            var root = document.RootElement;
+            return (root.GetProperty("tcpConnections").GetInt64(),
+                root.GetProperty("httpRequests").GetInt64(),
+                root.GetProperty("serverKeyTier").GetString());
+        }
+
+        using (var pooled = new HttpClient(CreateHandler(identity.Authority)))
+        {
+            var baseline = await StatsAsync(pooled, sessionToken);
+            Require(baseline.Tier == identity.KeyStorageTier, "P2: conn-stats server key tier");
+            for (var i = 0; i < 5; i++)
+            {
+                await StatsAsync(pooled, sessionToken);
+            }
+
+            var afterPooled = await StatsAsync(pooled, sessionToken);
+            Require(afterPooled.Tcp == baseline.Tcp,
+                $"P2: pooled requests reuse one TCP connection (before {baseline.Tcp}, after {afterPooled.Tcp})");
+            Require(afterPooled.Http - baseline.Http == 6,
+                $"P2: each pooled request counts one HTTP request (delta {afterPooled.Http - baseline.Http})");
+
+            var beforeClose = afterPooled.Tcp;
+            for (var i = 0; i < 3; i++)
+            {
+                using var closeRequest = Authorized(HttpMethod.Get,
+                    new Uri(origin, "/v1/diagnostics/conn-stats"), sessionToken);
+                closeRequest.Headers.ConnectionClose = true;
+                using var closeResponse = await pooled.SendAsync(closeRequest, token);
+                Require(closeResponse.StatusCode == HttpStatusCode.OK, "P2: short-lived conn-stats succeeds");
+            }
+
+            var afterClose = await StatsAsync(pooled, sessionToken);
+            Require(afterClose.Tcp - beforeClose >= 2,
+                $"P2: closed connections open new TCP sockets (delta {afterClose.Tcp - beforeClose})");
+        }
+
+        // ---- X-Chunk-Sha256 enforcement on the HTTP upload path ----
+        var chunkData = RandomNumberGenerator.GetBytes(4096);
+        var uploadCreate = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"),
+            sessionToken, JsonBody(new
+            {
+                requestId = RequestId(),
+                fileName = "p2-chunk.bin",
+                size = chunkData.Length,
+                sha256 = Sha256(chunkData)
+            })), token);
+        Require(uploadCreate.Status == HttpStatusCode.Created, "P2: upload created");
+        var uploadId = Field(uploadCreate.Body, "uploadId")!;
+
+        var wrongChunk = new ByteArrayContent(chunkData, 0, chunkData.Length);
+        wrongChunk.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        var wrongRequest = Authorized(HttpMethod.Put, new Uri(origin, $"/v1/uploads/{uploadId}/chunks/0"),
+            sessionToken, wrongChunk);
+        wrongRequest.Headers.Add("X-Chunk-Sha256", Sha256([0, 1, 2, 3]));
+        var wrongPut = await SendAsync(client, wrongRequest, token);
+        Require(wrongPut.Status == HttpStatusCode.UnprocessableEntity &&
+            Code(wrongPut.Body) == "chunk_integrity_check_failed",
+            $"P2: wrong X-Chunk-Sha256 rejected ({(int)wrongPut.Status} {wrongPut.Body})");
+
+        var rightChunk = new ByteArrayContent(chunkData, 0, chunkData.Length);
+        rightChunk.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        var rightRequest = Authorized(HttpMethod.Put, new Uri(origin, $"/v1/uploads/{uploadId}/chunks/0"),
+            sessionToken, rightChunk);
+        rightRequest.Headers.Add("X-Chunk-Sha256", Sha256(chunkData));
+        var rightPut = await SendAsync(client, rightRequest, token);
+        Require(rightPut.Status == HttpStatusCode.OK, "P2: matching X-Chunk-Sha256 accepted");
+
+        // Cancel the completed chunk upload so a fresh transfer can start for the purge check.
+        Require((await SendAsync(client, Authorized(HttpMethod.Delete, new Uri(origin, $"/v1/uploads/{uploadId}"),
+            sessionToken), token)).Status == HttpStatusCode.OK, "P2: cancel first upload releases the slot");
+
+        // A second device owns an incomplete upload; revoking it purges that device's partial data.
+        var victim = devices.AddDevice("待撤销手机", "harmonyos", null, "p2-victim-inst") ??
+                     throw new InvalidOperationException("P2: second device add failed");
+        var victimData = RandomNumberGenerator.GetBytes(1024);
+        var victimCreate = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"),
+            victim.Credential, JsonBody(new
+            {
+                requestId = RequestId(),
+                fileName = "p2-victim.bin",
+                size = victimData.Length,
+                sha256 = Sha256(victimData)
+            })), token);
+        Require(victimCreate.Status == HttpStatusCode.Created, "P2: victim upload created");
+        var victimUploadId = Field(victimCreate.Body, "uploadId")!;
+        Require(Directory.Exists(Path.Combine(hostRoot, "uploads", victimUploadId)),
+            "P2: victim incomplete upload directory present before revoke");
+
+        var revokeResp = await SendAsync(client, Authorized(HttpMethod.Delete,
+            new Uri(origin, $"/v1/devices/{victim.DeviceId}"), victim.Credential), token);
+        Require(revokeResp.Status == HttpStatusCode.OK, "P2: victim revokes itself");
+        Require(!Directory.Exists(Path.Combine(hostRoot, "uploads", victimUploadId)),
+            "P2: revoking a device purges its incomplete upload");
+
+        await app.StopAsync(token);
+        devices.Dispose();
+    }
+    finally
+    {
+        persistentIdentity?.Dispose();
+        ProbeIdentity.TryDeletePersistentHardwareKey(hostState);
+        try
+        {
+            Directory.Delete(hostRoot, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 }
 
 static Task<(HttpStatusCode Status, string Body)> PutChunkAsync(HttpClient client, Uri origin, string bearer,

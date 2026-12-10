@@ -333,9 +333,10 @@ public sealed class ShareStore : IDisposable
                 throw new ShareException(413, "file_too_large", "The selected file exceeds 8 GiB.");
             }
 
+            var chunkSize = ChooseChunkSize(size);
             var lastWriteTimeUtc = info.LastWriteTimeUtc;
             await using var stream = new FileStream(selectedFilePath, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete, ChunkSize,
+                FileShare.ReadWrite | FileShare.Delete, chunkSize,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (stream.Length != size)
             {
@@ -345,12 +346,12 @@ public sealed class ShareStore : IDisposable
             using var wholeFileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var digests = new List<byte[]>();
             var digestHex = new List<string>();
-            var buffer = new byte[ChunkSize];
+            var buffer = new byte[chunkSize];
             long offset = 0;
             while (offset < size)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var length = checked((int)Math.Min(ChunkSize, size - offset));
+                var length = checked((int)Math.Min(chunkSize, size - offset));
                 var block = buffer.AsMemory(0, length);
                 await stream.ReadExactlyAsync(block, cancellationToken);
                 wholeFileHash.AppendData(buffer, 0, length);
@@ -372,7 +373,7 @@ public sealed class ShareStore : IDisposable
             }
 
             var offer = new ShareOffer(NewOfferId(), fileName, size,
-                Convert.ToHexStringLower(wholeFileHash.GetHashAndReset()), ChunkSize);
+                Convert.ToHexStringLower(wholeFileHash.GetHashAndReset()), chunkSize);
             var detailed = offer with { ChunkSha256 = digestHex.ToArray() };
             var fullPath = Path.GetFullPath(selectedFilePath);
             var handle = File.OpenHandle(fullPath, FileMode.Open, FileAccess.Read,
@@ -478,6 +479,9 @@ public sealed class ShareStore : IDisposable
 
     private static bool IsValidFileName(string fileName) => fileName.Length is > 0 and <= 1020 &&
         fileName is not "." and not ".." && !fileName.Any(character => character is '/' or '\\' || char.IsControl(character));
+
+    public static int ChooseChunkSize(long size) =>
+        size <= 256L * ChunkSize ? ChunkSize : size <= 2048L * ChunkSize ? 2 * ChunkSize : 4 * ChunkSize;
 
     private static string NewOfferId() => Convert.ToBase64String(RandomNumberGenerator.GetBytes(16))
         .TrimEnd('=').Replace('+', '-').Replace('/', '_');
