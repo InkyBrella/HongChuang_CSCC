@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { isUploadIdentifier, maxUploadSize, UploadDraft } from './UploadFile';
 
-const preferenceName = 'lan-file-transfer-upload';
+const preferenceName = 'hongchuang-link-upload';
 const draftKey = 'active-upload-v1';
 
 export async function loadUploadDraft(context: common.Context, deviceId: string): Promise<UploadDraft | undefined> {
