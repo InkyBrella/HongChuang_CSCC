@@ -151,6 +151,18 @@ async function computeEdgeSampleSha256(fd: number, size: number): Promise<string
   return sha256;
 }
 
+export async function sha256ChunkHex(chunk: ArrayBuffer): Promise<string> {
+  const md = cryptoFramework.createMd('SHA256');
+  const input: cryptoFramework.DataBlob = { data: new Uint8Array(chunk) };
+  await md.update(input);
+  const digestBytes = (await md.digest()).data;
+  let hex = '';
+  for (let i = 0; i < digestBytes.length; i++) {
+    hex += digestBytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
 export async function sha256File(fd: number, size: number): Promise<string> {
   const digest = cryptoFramework.createMd('SHA256');
   for (let offset = 0; offset < size; offset += uploadChunkSize) {

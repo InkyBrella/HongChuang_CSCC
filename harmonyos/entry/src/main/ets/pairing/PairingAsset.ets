@@ -3,6 +3,8 @@ import { asset } from '@kit.AssetStoreKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { isWindowsEndpoint, PairingCredential, PairingPreview, parsePairingCredential } from './PairingCode';
+import { DeviceKeyTier, detectDeviceKeyTier, deleteDeviceKeyIfHuks, invalidateSessionToken } from './DeviceKeyAuth';
+import { evictTrustedSession } from './TrustedDeviceSession';
 
 export interface StoredPairing extends PairingPreview {
   deviceId: string;
@@ -12,6 +14,7 @@ export interface StoredPairing extends PairingPreview {
 
 export interface SavedPairingSummary extends PairingPreview {
   deviceId: string;
+  keyTier?: DeviceKeyTier;
 }
 
 interface CompactSecret {
@@ -278,6 +281,24 @@ async function saveRecord(aliasName: string, target: PairingPreview, device: Pai
     if (pairingFilesDir.length > 0) {
       writeMetaFile(aliasName, preview);
     }
+    if (aliasName.startsWith(deviceAliasPrefix)) {
+      try {
+        const oldRecord = await readPairingAssetByName(aliasName);
+        if (oldRecord !== undefined) {
+          const keyChanged = oldRecord.privateKey !== device.privateKey;
+          const endpointChanged = oldRecord.address !== target.address || oldRecord.port !== target.port ||
+            oldRecord.pin !== target.pin || oldRecord.caDer !== target.caDer;
+          if (keyChanged || endpointChanged) {
+            evictTrustedSession(oldRecord);
+            invalidateSessionToken(oldRecord.deviceId);
+            if (keyChanged) {
+              await deleteDeviceKeyIfHuks(oldRecord.privateKey);
+            }
+          }
+        }
+      } catch (_) {
+      }
+    }
     await writePairingAsset(encodeAlias(aliasName), secret);
     previewCache.set(aliasName, preview);
   } finally {
@@ -331,6 +352,16 @@ export async function activateDefaultPairingByDevice(deviceId: string): Promise<
 }
 
 export async function removeStoredPairingByDevice(deviceId: string): Promise<void> {
+  let stale: StoredPairing | undefined = undefined;
+  try {
+    stale = await loadStoredPairingByDevice(deviceId);
+  } catch (_) {
+  }
+  if (stale !== undefined) {
+    evictTrustedSession(stale);
+    invalidateSessionToken(deviceId);
+    await deleteDeviceKeyIfHuks(stale.privateKey);
+  }
   const deviceName = deviceAliasText(deviceId);
   await removePairingAsset(encodeAlias(deviceName));
   removeMetaFile(deviceName);
@@ -348,5 +379,12 @@ export async function loadPairingSummary(): Promise<SavedPairingSummary | undefi
   if (record === undefined) {
     return undefined;
   }
-  return { address: record.address, port: record.port, caDer: record.caDer, pin: record.pin, deviceId: record.deviceId };
+  return {
+    address: record.address,
+    port: record.port,
+    caDer: record.caDer,
+    pin: record.pin,
+    deviceId: record.deviceId,
+    keyTier: detectDeviceKeyTier(record.privateKey)
+  };
 }

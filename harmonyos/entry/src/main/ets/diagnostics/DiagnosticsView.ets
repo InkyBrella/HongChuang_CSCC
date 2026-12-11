@@ -17,6 +17,7 @@ import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { UploadPanel } from '../upload/UploadPanel';
 import { DownloadPanel } from '../download/DownloadPanel';
 import { P1SpikePanel } from './P1SpikePanel';
+import { P2DiagnosticsPanel } from './P2DiagnosticsPanel';
 
 interface HealthResponse {
   status: string;
@@ -430,6 +431,7 @@ export struct DiagnosticsView {
         }
         if (!this.pairingOnly) {
           this.ProbeFields()
+          P2DiagnosticsPanel()
           P1SpikePanel()
         }
       }

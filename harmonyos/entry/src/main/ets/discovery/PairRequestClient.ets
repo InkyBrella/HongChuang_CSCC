@@ -12,7 +12,7 @@ import { util } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { savePairingForDevice, setPairingFilesDir } from '../pairing/PairingAsset';
 import { PairingCredential, PairingPreview } from '../pairing/PairingCode';
-import { generateDeviceKeyPair } from '../pairing/DeviceKeyAuth';
+import { deleteDeviceKeyIfHuks, generateDeviceKeyPair } from '../pairing/DeviceKeyAuth';
 import {
   PairedComputerRecord,
   peekClientInstanceId,
@@ -75,6 +75,7 @@ interface PairRequestBody {
   clientInstanceId: string;
   commit: string;
   clientPublicKey: string;
+  clientKeyTier: string;
 }
 
 interface PairRevealBody {
@@ -292,7 +293,8 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
     platform: 'harmonyos',
     clientInstanceId: id,
     commit: commitHex,
-    clientPublicKey: keyPair.publicKeySpkiBase64
+    clientPublicKey: keyPair.publicKeySpkiBase64,
+    clientKeyTier: keyPair.keyTier
   };
   const response = await performRequest(url, 'POST', headers, JSON.stringify(body), caPem, info.spkiSha256, true);
   if (response.statusCode !== 201) {
@@ -318,7 +320,9 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   if (pendingPrivateKeys.size >= 16) {
     const oldestKey: string | undefined = pendingPrivateKeys.keys().next().value;
     if (oldestKey !== undefined) {
+      const oldKey = pendingPrivateKeys.get(oldestKey);
       pendingPrivateKeys.delete(oldestKey);
+      deleteDeviceKeyIfHuks(oldKey).catch(() => {});
     }
   }
   pendingPrivateKeys.set(payload.requestId, keyPair.privateKeyDerBase64);
