@@ -4,7 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest as uploadRequest } from '../pairing/PairingConnection';
-import { isUploadIdentifier, readUploadChunk, tryActivateReadPermission, UploadDraft, validTransferChunkSize } from './UploadFile';
+import { isUploadIdentifier, readUploadChunk, sha256ChunkHex, tryActivateReadPermission, UploadDraft, validTransferChunkSize } from './UploadFile';
 
 const uploadsPath = '/v1/uploads';
 const backoffDelays: number[] = [300, 800, 1800];
@@ -37,21 +37,28 @@ async function uploadConnection(deviceId: string): Promise<StoredPairing> {
   return pairing;
 }
 
-function uploadErrorMessage(response: PairedResponse): string {
-  let code: string | undefined;
+function uploadErrorCode(response: PairedResponse): string {
   if (typeof response.result === 'string') {
     try {
       const body = JSON.parse(response.result) as UploadError | null;
-      code = body?.code;
+      if (body !== null && typeof body.code === 'string') {
+        return body.code;
+      }
     } catch (_) {
       // A health-only server may return a plain-text response.
     }
   }
-  switch (code) {
+  return '';
+}
+
+function uploadErrorMessage(response: PairedResponse): string {
+  switch (uploadErrorCode(response)) {
     case 'unauthorized': return '设备凭证已失效，请重新配对。';
     case 'upload_in_progress': return 'Windows 当前有一项上传任务。';
     case 'upload_not_found': return 'Windows 找不到该上传任务。';
     case 'integrity_check_failed': return '文件校验失败。请取消这项任务并重新选择文件。';
+    case 'chunk_integrity_check_failed': return '分块传输校验不一致，请继续上传以自动重传该分块。';
+    case 'invalid_chunk_sha256': return '分块校验摘要格式无效。';
     case 'insufficient_storage': return 'Windows 收件目录空间不足，释放空间后可以重试。';
     default: return `Windows 返回 HTTP ${response.responseCode}。请确认收件服务正在运行。`;
   }
@@ -130,6 +137,8 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
           const offset = status.committedOffset;
           const length = Math.min(status.chunkSize, draft.metadata.size - offset);
           const chunk = await readUploadChunk(file.fd, offset, length);
+          const chunkSha256 = await sha256ChunkHex(chunk);
+          const chunkHeaders: Record<string, string> = { 'X-Chunk-Sha256': chunkSha256 };
           if (traceChunks) {
             hilog.info(0x0000, 'HclUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
               draft.uploadId, offset.toString(), chunk.byteLength);
@@ -138,7 +147,8 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
           while (true) {
             let response: PairedResponse | undefined;
             try {
-              response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk);
+              response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk,
+                15000, 0, chunkHeaders);
             } catch (_) {
               response = undefined;
             }
@@ -146,9 +156,13 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
               status = readUploadStatus(response, draft);
               break;
             }
+            if (response !== undefined && response.responseCode === 422 &&
+              uploadErrorCode(response) !== 'chunk_integrity_check_failed') {
+              status = readUploadStatus(response, draft);
+              break;
+            }
             if (response !== undefined && (response.responseCode === 401 ||
               response.responseCode === 404 ||
-              response.responseCode === 422 ||
               response.responseCode === 507)) {
               status = readUploadStatus(response, draft);
               break;
