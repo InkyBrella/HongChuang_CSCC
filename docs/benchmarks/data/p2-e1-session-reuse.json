@@ -1,0 +1,1 @@
+{"requests":20,"v1":{"mode":"v1","requests":20,"tcpDelta":21,"httpDelta":21,"avgMs":116.55,"p50Ms":110,"p95Ms":174,"minMs":54,"maxMs":186},"v2":{"mode":"v2","requests":20,"tcpDelta":0,"httpDelta":21,"avgMs":38.5,"p50Ms":33,"p95Ms":62,"minMs":24,"maxMs":78},"finishedAtMs":1796965857785}

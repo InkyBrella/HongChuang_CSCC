@@ -34,6 +34,8 @@
 
 当电脑端发布新分享或取消分享时，宿主同时通过控制平面 `/v1/control` 实时广播 `offer_changed` 帧通知在线手机刷新。
 
+`chunkSize` 由电脑端按文件大小选择，规则与上传方向一致：`size <= 256 MiB` 为 1 MiB，`size <= 2 GiB` 为 2 MiB，更大为 4 MiB。手机端必须使用详情中的 `chunkSize` 计算分块偏移。
+
 ---
 
 ## 2. Windows 服务端无锁并发读取与外部修改检测

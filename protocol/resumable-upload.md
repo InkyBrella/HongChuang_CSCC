@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `POST /v1/uploads` | JSON 元数据（≤ 4 KiB） | `201 Created`（新建任务）或 `200 OK`（同一 `requestId` 且元数据一致的幂等重试） |
 | `GET /v1/uploads/{uploadId}` | 无 | `200 OK`，返回当前已提交偏移与任务状态 |
-| `PUT /v1/uploads/{uploadId}/chunks/{offset}` | `application/octet-stream` 单块原始字节 | `200 OK`，返回更新后的 `committedOffset` |
+| `PUT /v1/uploads/{uploadId}/chunks/{offset}` | `application/octet-stream` 单块原始字节；可选请求头 `X-Chunk-Sha256` | `200 OK`，返回更新后的 `committedOffset` |
 | `POST /v1/uploads/{uploadId}/complete` | 无 | `200 OK`，核验整文件 SHA-256 通过后原子移入 `inbox/` 并返回最终落盘文件名 |
 | `DELETE /v1/uploads/{uploadId}` | 无 | `200 OK`，取消任务、关闭句柄并清理临时 `.part` 数据文件 |
 
@@ -32,7 +32,20 @@
   - `256 MiB < size <= 2 GiB`：`2 MiB`（`2,097,152` 字节）
   - `size > 2 GiB`：`4 MiB`（`4,194,304` 字节）
 
-### 1.2 状态响应与错误码分类
+### 1.2 单块完整性摘要 `X-Chunk-Sha256`
+- 客户端可在每个分块请求头携带 `X-Chunk-Sha256: <64 位十六进制>`（大小写不敏感，服务端先去空白并转小写）。当前 HarmonyOS 客户端对每个分块都会发送。
+- 服务端在**锁外**把请求体完整读入租用缓冲区后，对同一块内存计算一次 SHA-256 并比较，**校验通过之前不触碰磁盘、不推进 `committedOffset`**。摘要计算与流式整文件哈希共用同一次内存读取，不额外读盘。
+- 摘要格式非法返回 `400 invalid_chunk_sha256`；摘要不一致返回 `422 chunk_integrity_check_failed`，任务保持 `receiving`，客户端按 1.4 的退避规则重传该块。
+- 未携带该请求头时行为与旧版一致，仍由完成阶段的整文件 SHA-256 兜底。
+
+### 1.3 按设备隔离的上传任务
+- 宿主根据会话令牌解析出调用方 `deviceId`，记录为任务的 `ownerDeviceId` 并写入 `meta.json`。
+- 其他设备访问该任务（查询、写块、完成、取消）一律返回 `404 upload_not_found`，不泄露任务是否存在。
+- “同时只允许一个接收中任务”的限制按设备计算：不同设备可以并发上传，同一设备第二个任务仍返回 `409 upload_in_progress`。宿主重启后的 `Recover()` 同样按设备分组，每台设备最多保留一个接收中任务。
+- 设备被撤销或因同一手机重新配对而被替换时，宿主立即清除该设备所有未完成任务的内存记录与磁盘目录；已完成的记录保留。
+- `Recover()` 会清除 `updatedAtUtc` 距今超过 7 天且未完成的任务目录。
+
+### 1.4 状态响应与错误码分类
 状态响应 JSON：
 ```json
 {
@@ -47,10 +60,11 @@
 
 | HTTP 状态码 | 错误码 `code` | 触发条件 |
 | --- | --- | --- |
-| `400` | `invalid_json` / `invalid_request_id` / `invalid_filename` / `invalid_size` / `invalid_sha256` / `invalid_offset` | 元数据或偏移参数格式非法 |
+| `400` | `invalid_json` / `invalid_request_id` / `invalid_filename` / `invalid_size` / `invalid_sha256` / `invalid_offset` / `invalid_chunk_sha256` | 元数据、偏移参数或分块摘要格式非法 |
 | `401` | `unauthorized` | 会话令牌缺失、过期或设备已撤销 |
-| `404` | `upload_not_found` | `uploadId` 不存在 |
+| `404` | `upload_not_found` | `uploadId` 不存在，或任务属于其他设备 |
 | `409` | `upload_in_progress` / `upload_request_conflict` / `offset_conflict` / `upload_state_conflict` / `upload_incomplete` / `upload_completed` | 并发任务冲突、偏移不等于当前 `committedOffset`、块长度不符或状态不允许 |
+| `422` | `chunk_integrity_check_failed` | 单块 `X-Chunk-Sha256` 与实际收到的字节不一致（任务保持 `receiving`，可重传该块） |
 | `422` | `integrity_check_failed` | 完成阶段整文件 SHA-256 与声明值不匹配（任务置为 `failed` 并删除临时数据） |
 | `507` | `insufficient_storage` | **仅限真实磁盘空间不足**（建任务前可用空间检查不足，或写盘捕获 Windows `ERROR_DISK_FULL 0x70` / `ERROR_HANDLE_DISK_FULL 0x27` / POSIX `ENOSPC 28`） |
 | `500` | `storage_write_failed` | 非磁盘满的其他底层文件系统 I/O 异常 |
@@ -61,7 +75,9 @@
 
 1. **三阶段锁外流式读取**：`PutChunkAsync` 仅在阶段一持短锁校验任务状态与预期偏移，随即**释放互斥锁并在锁外将网络请求体读入 `ArrayPool<byte>` 租用缓冲区**，阶段三重新获锁复查状态与偏移后写入持久打开的 `ActiveStream` 并追加至流式 `IncrementalHash`。慢速或停滞的上传连接绝不会阻塞 `GET` 状态查询或 `DELETE` 取消操作。
 2. **预写落盘顺序与可调检查点间隔**：
-   - 默认每块提交（`commitIntervalChunks = 1`，可配置为 $1..64$ 以研究持久性与吞吐权衡）：先对数据流执行 `Flush(true)` 将内核页缓存刷入存储介质，再以 `FileOptions.WriteThrough` + `Flush(true)` 写出 `meta.json.tmp` 并原子重命名覆盖 `meta.json`。
+   - 默认每块提交（`commitIntervalChunks = 1`，可配置为 $1..64$ 以研究持久性与吞吐权衡）：先对数据流执行 `Flush(true)` 将内核页缓存刷入存储介质，再以 `FileOptions.WriteThrough` + `Flush(true)` 写出 `meta.json.tmp`，最后用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 覆盖 `meta.json`（非 Windows 平台回退 `File.Move`）。
+   - 新建任务时以 `FileStreamOptions.PreallocationSize = size` 为 `data.part` 预留连续空间；预分配只影响物理分配，文件逻辑长度仍从 0 开始，恢复逻辑以逻辑长度为准。
+   - 上述全部磁盘操作经由 `IStorageFileSystem` 抽象（`StorageFileSystem.cs`），生产环境使用 `PhysicalStorageFileSystem`，崩溃状态枚举器使用内存模拟实现，见第 4 节。
    - 若刷盘或元数据重命名期间发生异常（含文件锁冲突 `UnauthorizedAccessException`），内存中的 `CommittedOffset` 立即回滚至本块写入前的值并重置运行时流句柄。
    - **操作系统边界如实说明**：Windows 用户态未暴露类似 POSIX 对父目录描述符单独调用 `fsync(dirfd)` 的接口，同卷目录项重命名的掉电原子性依赖 NTFS 日志保证；若配置了大于 1 的检查点间隔，掉电后重启最多回退一个检查点间隔内的未持久化块，客户端按服务端返回的 `committedOffset` 自动续传。
 3. **启动恢复（`Recover()`）与防泄漏清理**：
@@ -75,7 +91,22 @@
 ## 3. HarmonyOS 客户端自动重试与快速断点续传
 
 - **分块指数退避自动重试**：单块上传遭遇瞬时网络波动时，客户端自动先以 `GET /v1/uploads/{uploadId}` 对账服务端是否已落盘该块，未落盘则按 `300ms → 800ms → 1800ms` 退避重试，避免一次无线抖动即中断大文件传输。
+- **分块摘要重传**：收到 `422 chunk_integrity_check_failed` 时视为可重试错误，进入与网络抖动相同的退避重传路径；其余 `422`（如 `integrity_check_failed`）立即终止并提示用户。
 - **文件读取权限持久化与边缘采样续传**：选定文件时在支持 `FolderAuthorization` 的设备上调用 `fileShare.persistPermission` 持久化只读授权，续传时自动激活；若进程重启后需用户重新点选原文件，客户端结合文件名、字节长度、`mtime` 与首尾各 64 KiB 的 `sampleSha256` 快速核验原文件一致性，免去对数 GiB 文件重复阻塞计算整文件哈希（采样不匹配时自动回退全量 SHA-256 核验）。
+
+---
+
+## 4. 崩溃状态枚举验证（实验 E3）
+
+`windows/HongChuangLink.Host/CrashStateEnumerator.cs` 在内存模拟文件系统上执行一次 3 块上传（2 × 1 MiB + 12,345 字节），按持久化屏障（`FlushToDiskAsync`、`WriteThroughFile`、`MoveFileWriteThrough`）记录操作，并枚举以下崩溃磁盘镜像：
+
+1. 每个屏障之前的持久状态；
+2. 屏障窗口内元数据已落盘、而此前未刷盘的数据写入未落盘或只落了前 4 KiB 的乱序状态；
+3. 原地覆写元数据只写入一半的撕裂状态。
+
+对每个镜像重新构造 `UploadStore`（触发 `Recover()`），检查三条不变式：收件箱中的文件必须与原始负载逐字节相同；`receiving` 任务的 `data.part` 长度必须等于 `committedOffset` 且前缀逐字节一致；客户端已收到持久确认的偏移在恢复后不得丢失、回退或变为 `failed`。
+
+复现命令：`HongChuangLink.Probe --crash-enumerate [--json <out.json>]`。正常实现必须 0 违例；人为引入“去掉数据刷盘 / 先写元数据后写数据 / 元数据原地覆写”三种变异时必须检出违例，该断言同时纳入自动化测试套件。实测数据见 [docs/benchmarks/p2-e1-e3.md](../docs/benchmarks/p2-e1-e3.md)。
 
 ---
 

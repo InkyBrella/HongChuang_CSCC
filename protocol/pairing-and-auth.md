@@ -34,9 +34,12 @@
   "token": "<二维码中的一次性 token>",
   "clientName": "nova 14 Ultra",
   "clientInstanceId": "<客户端实例标识>",
-  "clientPublicKey": "<Base64 编码的 91 字节 P-256 SPKI DER>"
+  "clientPublicKey": "<Base64 编码的 91 字节 P-256 SPKI DER>",
+  "clientKeyTier": "huks_tee | software"
 }
 ```
+
+`clientKeyTier` 为可选字段，说明手机设备私钥的存放位置，详见第 5 节。缺省时电脑端登记为 `software`。
 
 - **开启本机操作员二次确认时（WinUI 持久宿主默认策略）**：
   - 有效令牌被单次消费（后续并发或重放兑付直接返回 `403 {"code":"invalid_invitation"}`），但**尚未写入 `devices.json`**，返回 `202 Accepted`：
@@ -83,7 +86,8 @@
   "platform": "harmonyos",
   "clientInstanceId": "<非空且 ≤128 字符>",
   "commit": "<64 位小写十六进制 SHA-256(Np)>",
-  "clientPublicKey": "<Base64 编码的客户端 P-256 SPKI DER>"
+  "clientPublicKey": "<Base64 编码的客户端 P-256 SPKI DER>",
+  "clientKeyTier": "huks_tee | software"
 }
 ```
 
@@ -150,7 +154,8 @@ sasCode = (UInt32BigEndian(digest[0..4]) % 1_000_000).ToString("D6")
   "algorithm": "ECDSA_P256_SHA256",
   "serverPublicKey": "<Base64 服务端 SPKI DER>",
   "serverSignature": "<Base64 ASN.1 DER 签名>",
-  "expiresInSeconds": 30
+  "expiresInSeconds": 30,
+  "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 
@@ -205,11 +210,28 @@ $$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parall
 ## 4. 双端本地安全存储布局
 
 - **Windows 端（`%LOCALAPPDATA%\HongChuangLink\`）**：
-  - 根 CA 与叶私钥经系统保护存储，叶证书仅在内存生成并在释放/轮换时显式删除临时 CNG 密钥容器（`%APPDATA%\Microsoft\Crypto\Keys` 零残留）。
+  - 根 CA 私钥按第 5.2 节的档位存放（TPM 2.0 或 DPAPI），叶证书仅在内存生成并在释放/轮换时显式删除临时 CNG 密钥容器（`%APPDATA%\Microsoft\Crypto\Keys` 零残留）。
   - `devices.json` 仅保存设备元数据与客户端公钥 `ClientPublicKey`（兼容模式下只存 SHA-256 哈希），采用“写临时文件 → `Flush(true)` → 原子重命名”持久化；启动时若检测到文件损坏，自动重命名为 `.unreadable-<UTC时间>` 保留现场并告警，绝不静默覆盖。
 - **HarmonyOS 端**：
   - `PairingAsset` 将紧凑机密材料 `{ deviceId, credential, privateKey }`（约 260 字节，远低于 `AssetStoreKit` 单条 1024 字节上限）存入系统受保护的 `AssetStoreKit`（别名 `hongchuang-link-win-dev-<deviceId>`）。
   - 体积较大的公开端点与 `caDer` 证书元数据分离存放于应用沙箱 `${filesDir}/pairing-meta/`，配对记录表与连接偏好由 `DeviceSettingsStore` 经 `runExclusive` 互斥串行队列在首选项 `hongchuang-link-discovery` 中维护。
+
+---
+
+## 5. 双端硬件信任根档位
+
+### 5.1 HarmonyOS 设备密钥（`clientKeyTier`）
+- `huks_tee`：配对时优先通过 `@kit.UniversalKeystoreKit`（HUKS）生成不可导出的 ECC P-256 密钥（别名 `hcl_dev_p256_<随机 12 字节十六进制>`，用途 SIGN|VERIFY，摘要 SHA-256），只导出 SPKI 公钥提交给电脑。签名在 HUKS 内完成，输出 ASN.1 DER 格式，与电脑端 `Rfc3279DerSequence` 验签一致。`AssetStoreKit` 中 `privateKey` 字段只保存引用 `huks:<别名>`，不含私钥材料。
+- `software`：HUKS 生成或导出失败时回退到 `@kit.CryptoArchitectureKit` 软件密钥，私钥 PKCS#8 存于 `AssetStoreKit`。旧版本已配对的软件密钥继续可用。
+- 覆盖配对、删除配对或未完成的配对请求被淘汰时，手机同步删除对应 HUKS 密钥，并关闭该信任锚的 `rcp.Session` 与缓存的会话令牌。
+- 电脑端把上报值归一化后写入 `devices.json`：有公钥时为 `huks_tee` 或 `software`，旧版对称凭据设备为 `symmetric`。该字段由客户端自报，当前版本未附带 HUKS 密钥证明，只作展示与审计，不作为授权依据。
+
+### 5.2 Windows 根 CA（`serverKeyTier`）
+- `tpm2`：全新安装时优先在 `Microsoft Platform Crypto Provider` 中创建不可导出的 ECDSA P-256 根 CA 密钥，容器名由状态目录路径哈希确定，程序重启后复用同一密钥；根证书公开部分保存为 `identity/ca-tpm.cer`。
+- `dpapi`：已存在 `identity/ca.pfx.enc` 的安装继续使用 DPAPI 保护的根 CA，保证已配对手机不失效；TPM 不可用时也回退到该档位。
+- `ephemeral`：一次性命令行与测试宿主，密钥只在内存中。
+- 服务端叶证书密钥仍由 DPAPI 保护，按 12 小时有效期自动续签，公钥 PIN 不变。
+- 档位通过 `GET /v1/discover/info`、`POST /v1/auth/challenge`、`GET /v1/devices/self`（同时返回电脑登记的 `clientKeyTier`）与控制通道 `hello` 帧的 `serverKeyTier` 字段公开；复现命令 `HongChuangLink.Probe --key-tier`。
 
 ---
 

@@ -32,3 +32,5 @@ pairing-*.png
 /AGENTS.md
 /CLAUDE.md
 /protocol/frontend-handoff.md
+**/.clangd
+**/.clang-tidy
