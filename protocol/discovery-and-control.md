@@ -38,7 +38,8 @@
   "platform": "windows",
   "httpsPort": 8443,
   "caDer": "<Base64 根 CA DER>",
-  "spkiSha256": "<Base64 服务端叶公钥 SHA-256>"
+  "spkiSha256": "<Base64 服务端叶公钥 SHA-256>",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 
@@ -52,8 +53,16 @@
 携带 `Authorization: Bearer <sessionToken>` 请求，有效返回 `200 OK`：
 
 ```json
-{ "deviceId": "...", "serverId": "...", "deviceName": "我的电脑" }
+{
+  "deviceId": "...",
+  "serverId": "...",
+  "deviceName": "我的电脑",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral",
+  "clientKeyTier": "huks_tee | software | symmetric"
+}
 ```
+
+`serverKeyTier` 与 `clientKeyTier` 的含义见[双端硬件信任根档位](pairing-and-auth.md#5-双端硬件信任根档位)。
 
 - **防误删保护**：当手机收到 `401 Unauthorized` 或控制通道的 `revoked` 帧时，仅将本地记录标记为 `needsRepairing = true` 并在卡片展示「需重新配对」原因提示，**绝不静默删除用户已配对电脑记录**。
 - **换地址安全自愈**：当电脑局域网 IP 或端口变更（由已配对 `serverId` 的 UDP 信标提示，或由用户在手机卡片点击「更新地址」手动输入）时，手机必须先使用**原配对保存的 `caDer` 与 `spkiSha256` PIN** 向新端点请求 `GET /v1/devices/self`，核验 TLS 1.3 钉扎通过且返回的 `serverId` 与本地完全一致后，才更新持久化的 `address:port`。
@@ -65,7 +74,17 @@
 1. 从持久 `DeviceStore` 移除该设备记录；
 2. 立即作废该设备所有内存 `sessionToken` 与 `wsTicket`；
 3. 向其活跃 `/v1/control` 连接推送 `{"type":"revoked","deviceId":"..."}` 并在 1.5 秒上限内强制关闭底层套接字；
-4. 后续任何数据或控制请求均立即返回 `401`。
+4. 后续任何数据或控制请求均立即返回 `401`；
+5. 清除该设备所有未完成的上传任务及其临时数据（见[按设备隔离的上传任务](resumable-upload.md#13-按设备隔离的上传任务)）。
+
+### 2.3 `GET /v1/diagnostics/conn-stats`（连接复用计数）
+携带 `Authorization: Bearer <sessionToken>` 请求，未认证返回 `401`。持久宿主在 Kestrel TLS 握手之前统计新建 TCP 连接数，并在应用层统计 HTTP 请求数（两者均为宿主启动以来的累计值，包含本次请求）：
+
+```json
+{ "status": "ok", "protocolVersion": 1, "tcpConnections": 12, "httpRequests": 57, "serverKeyTier": "dpapi" }
+```
+
+该端点供实验 E1 对比“每请求新建会话（V1）”与“每台已配对电脑一个长期 `rcp.Session`（V2）”的连接开销，结果见 [docs/benchmarks/p2-e1-e3.md](../docs/benchmarks/p2-e1-e3.md)。
 
 ---
 
@@ -86,7 +105,8 @@
   "autoConnectMode": "defaultOnly",
   "hasActiveOffer": false,
   "serverPublicKey": "<Base64 服务端 SPKI DER>",
-  "serverProof": "<Base64 服务端私钥对双向随机数的签名>"
+  "serverProof": "<Base64 服务端私钥对双向随机数的签名>",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 

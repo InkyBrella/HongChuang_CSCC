@@ -18,7 +18,7 @@
 ## 2. 团队开发与人工把关工作流
 
 1. **需求定义与契约先行**：所有跨端功能均先在 `protocol/` 目录明确定义帧格式、状态转换、错误码与安全边界，再按前后端模块分解实现，禁止在 UI 层硬编码虚假状态。
-2. **代码逐行审查与合并门禁**：任何辅助生成或修改的代码均须经过代码差异审查、`git diff --cached --check` 格式校验、Windows `.NET 10` Release 零警告构建、全套自动化集成测试（当前 13 组端到端测试套件）以及 HarmonyOS `hvigorw assembleHap` 构建验证。
+2. **代码逐行审查与合并门禁**：任何辅助生成或修改的代码均须经过代码差异审查、`git diff --cached --check` 格式校验、Windows `.NET 10` Release 零警告构建、全套自动化集成测试（当前 16 组端到端测试套件）以及 HarmonyOS `hvigorw assembleHap` 构建验证。
 3. **真机实测与环境分离记录**：涉及鸿蒙系统特性（如 TLS 1.3 握手、证书钉扎、`AssetStoreKit`、`DocumentPickerMode.DOWNLOAD`、`PasteButton`、原生屏幕采集与后台长时任务）以及性能与延迟指标的内容，一律以实体手机与 Windows 11 实机运行结果为准；**AI 工具不用于生成任何实验或性能测量数据**。
 
 ## 3. 人工核心职责与模块负责人
