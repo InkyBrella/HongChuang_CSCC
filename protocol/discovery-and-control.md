@@ -75,7 +75,8 @@
 2. 立即作废该设备所有内存 `sessionToken` 与 `wsTicket`；
 3. 向其活跃 `/v1/control` 连接推送 `{"type":"revoked","deviceId":"..."}` 并在 1.5 秒上限内强制关闭底层套接字；
 4. 后续任何数据或控制请求均立即返回 `401`；
-5. 清除该设备所有未完成的上传任务及其临时数据（见[按设备隔离的上传任务](resumable-upload.md#13-按设备隔离的上传任务)）。
+5. 清除该设备所有未完成的上传任务及其临时数据（见[按设备隔离的上传任务](resumable-upload.md#13-按设备隔离的上传任务)）；
+6. 清空该设备的有界事件队列（`EventLogStore.PurgeDevice`）与关联的消息幂等去重索引。
 
 ### 2.3 `GET /v1/diagnostics/conn-stats`（连接复用计数）
 携带 `Authorization: Bearer <sessionToken>` 请求，未认证返回 `401`。持久宿主在 Kestrel TLS 握手之前统计新建 TCP 连接数，并在应用层统计 HTTP 请求数（两者均为宿主启动以来的累计值，包含本次请求）：
@@ -93,7 +94,8 @@
 ### 3.1 升级鉴权与首帧服务端钉扎证明
 - 强制 **TLS 1.3**。升级请求使用单次即焚、30 秒有效的查询票据 `wss://<IPv4>:<port>/v1/control?ticket=<wsTicket>`（兑换一次立即从服务端字典销毁，重放必返 `401`），或请求头 `Authorization: Bearer <sessionToken>`。
 - **禁止长凭据入 URL**：携带 `?token=` 查询参数的请求一律直接拒绝并返回 `401`。
-- 升级成功后，服务端发送携带服务端叶私钥签名的 `hello` 首帧：
+- **客户端 CA 文件按摘要隔离**：HarmonyOS 客户端落盘供 WebSocket TLS 校验的根 CA PEM 文件名必须携带 `SHA-256(caDer)` 前 12 位十六进制摘要（`control-ca-<deviceId>-<caHash12>.pem`），防止电脑重装换证或切换设备时读取陈旧证书缓存。
+- 升级成功后，服务端发送携带服务端叶私钥签名与当前设备最新事件序号 `latestSeq` 的 `hello` 首帧：
 
 ```json
 {
@@ -104,6 +106,7 @@
   "deviceId": "...",
   "autoConnectMode": "defaultOnly",
   "hasActiveOffer": false,
+  "latestSeq": 12,
   "serverPublicKey": "<Base64 服务端 SPKI DER>",
   "serverProof": "<Base64 服务端私钥对双向随机数的签名>",
   "serverKeyTier": "tpm2 | dpapi | ephemeral"
@@ -121,15 +124,57 @@
 | 客户端 → 服务端 | `{"type":"hello","deviceName":"...","clientInstanceId":"..."}` | 同步手机显示名称与首次实例绑定 |
 | 客户端 → 服务端 | `{"type":"ping","ts":1733800000000}` | 应用层心跳探测 |
 | 服务端 → 客户端 | `{"type":"pong","ts":1733800000000}` | 心跳回显 |
-| 服务端 → 客户端 | `{"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576}` | 电脑发布或取消分享文件时实时推送（单连接 3 秒发送超时，并行扇出广播） |
+| 客户端 → 服务端 | `{"type":"clock.sync","t1":1765623360123456}` | 四时间戳时钟同步探测（`t1` 为客户端发送时刻 Unix 微秒时间戳） |
+| 服务端 → 客户端 | `{"type":"clock.sync.ack","t1":1765623360123456,"t2":1765623362016100,"t3":1765623362016145}` | 时钟同步回显（`t2`、`t3` 分别为服务端收到与回发时刻 Unix 微秒时间戳） |
+| 服务端 → 客户端 | `{"v":1,"seq":5,"id":"...","ts":1765623365000,"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576,"payload":{...}}` | 电脑发布或取消分享文件时写入各已配对设备事件队列并单播推送（顶层保留兼容字段，`payload` 携带标准事件体） |
+| 服务端 → 客户端 | `{"v":1,"seq":6,"id":"...","ts":1765623400123,"type":"message.new","payload":{"messageId":"...","kind":"text","title":"...","content":"...","createdAtMs":1765623400123,"senderName":"..."}}` | 电脑向该特定手机发送文本或链接消息（严格单设备入队与单播，详见 [messages.md](messages.md)） |
+| 客户端 → 服务端 | `{"type":"message.ack","messageId":"...","seq":6}` | 手机确认已持久化接收电脑消息，服务端据此标记 `DeliveredToPeer = true` |
 | 服务端 → 客户端 | `{"type":"preferences","autoScanEnabled":true,"autoConnectMode":"defaultOnly"}` | 同步三级自动连接策略（`never` \| `defaultOnly` \| `allPaired`） |
 | 服务端 → 客户端 | `{"type":"disconnect","deviceId":"..."}` | 手动断开控制连接，**保留配对关系**并置手动断开标志抑制自动重连 |
 | 服务端 → 客户端 | `{"type":"revoked","deviceId":"..."}` | 配对已被撤销，关闭连接并在客户端置 `needsRepairing = true` |
 
+**四时间戳微秒级时钟偏移估计（供跨端事件对齐与阶段 P4 媒体分跳延迟标定）**：
+- 客户端在控制通道认证后立即发起一次并每 **5 秒**周期发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（单位：微秒）。
+- 单次往返时延 $\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$，服务端相对客户端的时钟偏移 $\theta = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$。
+- 客户端采用滑动窗口保留最近 **8 个样本**，选取其中 **$\text{RTT}$ 最小**的样本作为当前最优时钟偏移估计（消除 Wi-Fi 突发排队抖动带来的不对称偏差）。
+
 ### 3.3 保活超时、指数退避与鸿蒙前后台生命周期
 - **空闲检测**：服务端接收循环设 **45 秒空闲超时**，超时未收到任何帧即关闭连接并标记设备离线；HarmonyOS 客户端启用 WebSocket 原生心跳（`pingInterval: 20, pongTimeout: 15`）及 45 秒入站活性检查。
 - **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
-- **顺应后台冻结策略**：当应用退至后台（`onPageHide`）且当前无进行中的上传/下载传输任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台（`onPageShow`）后按自动连接策略即时恢复。
+- **顺应后台冻结策略与传输长时任务**：
+  - 当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
+  - 当存在活跃的大文件上传或下载任务时，`BackgroundTransferService` 以引用计数方式申请 HarmonyOS `BackgroundMode.DATA_TRANSFER` 长时任务并以 800ms 节流刷新系统进度通知（`id: 2026`），确保退后台后传输不被系统 2 秒冻结机制中断；所有传输归零后立即释放长时任务，若此时应用仍处后台则顺势补执行 `suspendForBackground()` 挂起空闲控制通道。
+
+### 3.4 每设备单调序号事件队列与离线补拉（`GET /v1/events`）
+
+为解决手机退后台挂起或短暂断网期间错过服务端状态变更（如电脑发布/取消分享、电脑发来文本/链接消息）的问题，服务端 `EventLogStore` 为每台已配对设备维护独立的有界单调递增事件队列：
+
+- **容量与编号**：每台设备独立从 `seq = 1` 单调递增，默认保留最近 **256 条**事件（`DefaultMaxEventsPerDevice = 256`）。广播类事件（如 `offer_changed`）在多台已配对设备间共享同一 32 位十六进制事件 `id`，但在各设备队列中拥有各自独立的连续 `seq`；私密单播事件（如 `message.new`）仅写入目标设备自身的队列。
+- **补拉请求**：`GET /v1/events?after=<afterSeq>&limit=<1..256>`（携带 `Authorization: Bearer <sessionToken>`，`after` 默认 `0`，`limit` 默认 `100`、上限 `256`；负数游标返回 `400 {"code":"invalid_cursor"}`，非法 `limit` 返回 `400 {"code":"invalid_limit"}`）。
+- **响应格式（`200 OK`）**：
+
+```json
+{
+  "deviceId": "Fsj_bYiLv_s3eZI43uKJIw",
+  "afterSeq": 4,
+  "latestSeq": 6,
+  "truncated": false,
+  "events": [
+    {
+      "v": 1,
+      "seq": 5,
+      "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "type": "offer_changed",
+      "ts": 1765623365000,
+      "payload": { "active": true, "offerId": "...", "fileName": "report.pdf", "size": 2097152 }
+    }
+  ]
+}
+```
+
+- **截断检测与服务端重启游标自愈**：
+  - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并返回当前窗口内全部留存事件。
+  - 若服务端进程重启（内存事件序号重新从 `1` 开始），客户端在收到 `hello.latestSeq` 时检测到本地持久化游标 `cursor > hello.latestSeq`，自动将本地游标归零后执行 `after=0` 重拉，并依靠本地持久化的最近 64 条 `seen-eids-<deviceId>` 事件 ID 集合对历史事件安全去重。
 
 ---
 

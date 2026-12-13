@@ -110,6 +110,7 @@ stateDiagram-v2
 - [protocol/discovery-and-control.md](../protocol/discovery-and-control.md)：单子网发现、换地址自愈与生命周期控制通道
 - [protocol/resumable-upload.md](../protocol/resumable-upload.md)：锁外流式可恢复上传与掉电恢复
 - [protocol/reverse-transfer.md](../protocol/reverse-transfer.md)：无锁并发反向分享与鸿蒙 `DOWNLOAD` 模式直写原子保存
+- [protocol/messages.md](../protocol/messages.md)：双向幂等文本/链接直传、有界离线待发队列与电脑→手机离线补拉
 
 ---
 
@@ -120,18 +121,20 @@ stateDiagram-v2
 - **实现机制**：`PairingConnection.ets` 以完整信任域 `address:port|pin|caDer` 为键构建容量上限为 4 的 LRU `rcp.Session` 连接池；由于 HarmonyOS `rcp.Request.configuration` 采用整块替换语义，每次请求在复用底层 TLS 1.3 连接的同时显式携带该信任域专属的 `remoteValidation` 与 `certificatePinning` 配置，发生任何传输/TLS 异常或切换配对时立即驱逐关闭对应会话。
 
 ### 6.2 双端硬件信任根与非对称持有证明（G2）
-- **当前已落地基线**：手机配对时生成 ECDSA P-256 密钥对（X.509 SPKI DER 提交电脑并纳入 SAS 摘要），私钥紧凑存储于 `AssetStoreKit`（~260 字节），每次会话经 `/v1/auth/challenge` 与 `/v1/auth/session` 双向签名换取 30 分钟内存令牌与 30 秒单次即焚 `wsTicket`。Windows 端 CA 使用 `EphemeralKeySet`，叶证书轮换与释放时显式清理 CNG 密钥容器，实测 `%APPDATA%\Microsoft\Crypto\Keys` 零孤儿文件泄漏。
-- **阶段 P2 深化项**：手机侧升级至 `@kit.UniversalKeystoreKit`（HUKS）硬件安全环境内生成不可导出密钥并签名；电脑侧补充 TPM 2.0 / 系统密钥库档位探测。
+- **手机侧 HUKS 硬件不可导出密钥**：`DeviceKeyAuth.ets` 优先调用 `@kit.UniversalKeystoreKit`（HUKS）在 TEE 安全环境内生成不可导出的 ECDSA P-256 密钥对（`HUKS_STORAGE_ONLY_USED_IN_HUKS`），配对时提交 X.509 SPKI DER（91 字节）并纳入 SAS 摘要，每次会话在硬件安全环境内对双向随机数挑战执行 ASN.1 DER 签名换取 30 分钟内存令牌与 30 秒单次即焚 `wsTicket`（不支持 HUKS 的环境平滑降级至 `AssetStoreKit` 软件密钥，双端登记并展示 `clientKeyTier`）。
+- **电脑侧 TPM 2.0 / DPAPI 根密钥分层**：`ProbeIdentity.cs` 在全新安装时优先通过 `Microsoft Platform Crypto Provider` 在 TPM 2.0 芯片内生成不可导出的 ECDSA P-256 根 CA 私钥（`serverKeyTier = tpm2`），不可用时自动回退至 DPAPI 加密持久化的用户密钥库（`dpapi`）；叶证书轮换与释放时显式清理 CNG 容器，实测 `%APPDATA%\Microsoft\Crypto\Keys` 零孤儿文件泄漏。
 
 ### 6.3 存储崩溃一致性与枚举验证（G3）
-- **当前已落地基线**：`UploadStore.cs` 实现“锁外缓冲网络块 → 写长句柄 `ActiveStream` → `Flush(true)` 刷数据盘 → `WriteThrough` 写 `meta.json.tmp` 并 `Flush(true)` → 原子重命名 `meta.json`”预写序列，支持可调检查点间隔 `commitIntervalChunks`、三处确定性掉电故障注入钩子、损坏孤儿目录自动回收及完成恢复时的 `inbox/` SHA-256 复核。
-- **阶段 P2 深化项**：抽象 `IStorageFileSystem` 操作序列接口，构建 ALICE 风格崩溃状态枚举器（穷举未刷盘状态的全部合法磁盘子集并对比三种错误变异），解释“为何强杀进程因内核页缓存存活而无法验证 `fsync` 有效性”。
+- **写透预写序列**：`UploadStore.cs` 实现“预分配 `PreallocationSize` → 锁外缓冲网络块与单遍 `X-Chunk-Sha256` 校验 → 写长句柄 `ActiveStream` → `Flush(true)` 刷数据盘 → `WriteThrough` 写 `meta.json.tmp` 并 `Flush(true)` → `MoveFileExW(MOVEFILE_WRITE_THROUGH)` 原子替换 `meta.json`”，支持可调检查点间隔 `commitIntervalChunks`、按 `deviceId` 隔离续传、7 天过期清理及 `inbox/` SHA-256 复核。
+- **ALICE 风格崩溃状态枚举验证**：抽象 `IStorageFileSystem` 记录磁盘操作轨迹，`CrashStateEnumerator` 穷举掉电瞬间未落盘操作的全部合法重排子集；实测正常实现在 35/29 个崩溃状态下 **0 违例**，而“省去数据 `fsync`”“省去元数据 `fsync`”“非原子直接覆写元数据”三种错误变异均被 100% 检出违例反例（详见 [docs/benchmarks/p2-e1-e3.md](benchmarks/p2-e1-e3.md)）。
 
 ### 6.4 面向鸿蒙存储栈的零冗余下载与采样续传（G5）
 - **实现机制**：`DownloadTask.ets` 利用 HarmonyOS `DocumentPickerMode.DOWNLOAD` 获取公共下载目录下的应用专属持久化目录，分块直写同目录隐藏 `.part` 文件，在内存中同步完成逐块 `chunkSha256` 校验与整文件流式 `SHA-256` 累加，`fsync` 后直接执行同文件系统原子 `fileIo.rename`。正常路径下将 1 GiB 下载的磁盘 I/O 从“2 GiB 写 + 3 GiB 读”降至“1 GiB 写 + 0 额外读”。
 
-### 6.5 顺应鸿蒙后台管控的生命周期与文本分享（G6 & M2，阶段 P3 扩充）
-- 无活跃任务退后台主动挂起控制通道；阶段 P3 补充服务端递增 `seq` 事件队列离线补拉、`BackgroundTasksKit` 数据传输长时任务、`PasteButton` 幂等文本直传及系统分享 `skills` 接入。
+### 6.5 顺应鸿蒙后台管控的生命周期与双向幂等文本/系统分享（G6 & M2）
+- **前后台连接管控与传输长时任务**：无活跃任务退至后台（`onBackground` / `onPageHide`）时主动挂起控制通道避免无效保活耗电；当存在活跃上传或下载时，`BackgroundTransferService.ets` 以引用计数持有 `BackgroundMode.DATA_TRANSFER` 长时任务并以 800ms 节流刷新系统进度通知，防止 2 秒后台冻结中断传输，任务归零若仍在后台则自动补执行挂起。
+- **每设备事件队列补拉与微秒级时钟同步**：服务端 `EventLogStore` 为每台已配对设备维护独立单调递增 `seq` 的有界事件队列（256 条/设备），支持 `GET /v1/events?after=<seq>` 补拉后台挂起期间错过的 `offer_changed` 与 `message.new` 事件，配合双层 `eventId` 去重与服务端重启游标自愈；控制通道每 5s 执行微秒级四时间戳 `clock.sync` 交换，维护最近 8 个样本的最小 RTT 时钟偏移快照。
+- **零剪贴板权限的双向幂等消息与系统分享**：保持 `module.json5` 零 `READ_PASTEBOARD` 权限声明，通过 `PasteButton` 安全控件与 `ohos.want.action.sendData` 系统分享 `skills`（同时覆盖冷启动 `onCreate` 与热启动 `onNewWant`）接收最大 64 KiB 的文本/链接或单文件；`POST /v1/messages` 按 `(deviceId, requestId)` 幂等落盘并弹出桌面与系统 Toast 通知，断网时自动转入首选项有界待发队列并在重连后自动幂等冲刷，电脑→手机发送亦支持实时横幅、离线补拉与 `message.ack` 送达回执。
 
 ### 6.6 低延迟无声投屏与接收端 ACK 驱动在途帧控制（G4，阶段 P1 预研 / P4 落地）
 - 阶段 P1 完成真机 `AVScreenCapture` + `AVCodec` H.264 硬编与后台保活实测后，阶段 P4 落地 32 字节大端媒体帧头、接收端解码确认驱动的在途帧窗口（0–3 级降级）、跨平面令牌桶限速、Windows 流式解码渲染与实时指标 HUD。
