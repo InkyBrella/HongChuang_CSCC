@@ -36,11 +36,11 @@
 
 ## 3. 待替换的功能界面外壳台账
 
-仓库已彻底移除不会纳入赛题范围的假开关（原设置页空壳通知偏好、番茄钟、Windows 日历实验开关）及恒真死分支。当前仅保留以下 **2 处**即将落地的核心功能界面入口，随对应阶段开发替换为真实实现，提交前必须清零：
+仓库已彻底移除不会纳入赛题范围的假开关（原设置页空壳通知偏好、番茄钟、Windows 日历实验开关）及恒真死分支。原保留的 2 处核心功能入口中，**第 1 处（M2 发送确认页）已于阶段 P3 替换为完整真实实现并清零**；当前仅剩最后 **1 处**即将于阶段 P4 落地的无声投屏入口，提交前必须清零：
 
-| 位置 | 当前现状 | 计划替换阶段 |
+| 位置 | 当前状态 | 对应阶段 |
 | --- | --- | --- |
-| HarmonyOS 发送确认页“确认发送”（`harmonyos/entry/src/main/ets/pages/Index.ets` `handleSendDraft`） | `PasteButton` 已可真实读取剪贴板生成草稿，点击发送提示“将在 M2 阶段接入” | 阶段 P3（接入 `POST /v1/messages` 幂等文本/链接直传、离线重发队列与系统分享 `skills`） |
+| HarmonyOS 发送确认页“确认发送”（`harmonyos/entry/src/main/ets/pages/Index.ets` `handleSendDraft`）及 Windows 收件箱文本/链接区 | **✅ 已清零（阶段 P3）**：已接入 `POST /v1/messages` 64 KiB 幂等投递、首选项离线重发队列、电脑→手机双向发送与离线补拉，以及系统分享 `ohos.want.action.sendData` `skills`；全仓已无“将在 M2 阶段接入”占位提示 | 阶段 P3（已完成） |
 | HarmonyOS 共享屏幕页“发起屏幕共享”（`pages/Index.ets` `onRequestShare`）及 Windows 投屏窗口（`windows/HongChuangLink.App/ScreenShareWindow.xaml`） | 提示“将在 M3 阶段接入”；桌面投屏窗口仅展示等待连接状态 | 阶段 P4（接入 `libhcl_screen.so` 原生屏幕采集硬编、ACK 在途帧控制与 Windows 流式 Media Foundation 解码渲染） |
 
 ## 4. 最终提交前核查表
