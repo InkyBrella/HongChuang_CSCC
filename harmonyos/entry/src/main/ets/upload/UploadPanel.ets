@@ -105,7 +105,7 @@ export struct UploadPanel {
       const name = await sendUpload(draft, (offset: number) => {
         this.confirmed = offset;
         this.offsetKnown = true;
-      }, async () => { await saveUploadDraft(context, draft); }, context.applicationInfo.debug);
+      }, async () => { await saveUploadDraft(context, draft); }, context.applicationInfo.debug, context);
       await saveUploadDraft(context, undefined);
       this.clearSelection();
       this.status = `Windows 已校验并保存 ${name}。`;

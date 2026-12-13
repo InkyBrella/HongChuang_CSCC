@@ -4,6 +4,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
+import { beginTransferKeepAlive, endTransferKeepAlive, isAbilityInBackground, updateTransferKeepAliveProgress } from '../services/BackgroundTransferService';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
 import { downloadBlock, DownloadOffer, downloadPairing, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
@@ -169,6 +170,7 @@ async function feedWholeDigest(md: cryptoFramework.Md, file: fileIo.File, endOff
 export async function receiveDownload(context: common.Context, draft: DownloadDraft, control: DownloadControl,
   progress: (offset: number) => void): Promise<string | undefined> {
   controlChannelManager().beginActiveTransfer();
+  await beginTransferKeepAlive(context, '正在接收电脑分享文件', draft.offer.fileName);
   try {
     const pairing = await downloadPairing(draft.deviceId);
     await verifyDownloadOffer(pairing, draft.offer);
@@ -220,6 +222,12 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
           chunksSinceFlush = 0;
         }
         progress(draft.offset);
+        if (draft.offer.size > 0) {
+          const pct = Math.min(100, Math.floor((draft.offset * 100) / draft.offer.size));
+          updateTransferKeepAliveProgress('正在接收电脑分享文件', draft.offer.fileName + ' · ' + String(pct) + '%')
+            .catch(() => {
+            });
+        }
       }
       if (!control.cancelled) {
         const wholeDigest = (await wholeMd.digest()).data;
@@ -254,6 +262,10 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
     }
   } finally {
     controlChannelManager().endActiveTransfer();
+    await endTransferKeepAlive(context);
+    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer()) {
+      controlChannelManager().suspendForBackground();
+    }
   }
 }
 

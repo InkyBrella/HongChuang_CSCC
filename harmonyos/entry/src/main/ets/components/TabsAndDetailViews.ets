@@ -95,7 +95,7 @@ export struct ReceiveShareView {
           Text('接收电脑分享（Windows → 鸿蒙）')
             .fontSize(15)
             .fontWeight(FontWeight.Medium)
-          DownloadPanel({ deviceId: this.pairedDeviceId, blocked: false, working: $isDownloading })
+          DownloadPanel({ deviceId: this.pairedDeviceId, blocked: false, working: this.isDownloading })
         }
         .width('100%')
         .padding(16)
