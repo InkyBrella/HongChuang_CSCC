@@ -19,6 +19,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     private PairRequestStore? _pairRequests;
     private ControlChannelHub? _control;
     private LanDiscoveryService? _discovery;
+    private EventLogStore? _eventStore;
+    private MessageStore? _messageStore;
+    private HostContext? _hostContext;
     private IPAddress? _boundAddress;
     private int _boundPort;
     private string _deviceName = "Windows 电脑";
@@ -55,6 +58,17 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public string AutoConnectMode => ReadDeviceStore(store => store.AutoConnectMode, DeviceStore.ModeDefaultOnly);
 
     public event Action? DevicesStateChanged;
+
+    /// <summary>
+    /// Raised when a paired phone sends a text or link message that the host accepted and stored.
+    /// </summary>
+    public event Action<StoredMessageRecord>? InboundMessageReceived;
+
+    /// <summary>
+    /// Raised when the retained message list changes: a new message, a delivery confirmation, a removal,
+    /// or a clear.
+    /// </summary>
+    public event Action? MessagesStateChanged;
 
     /// <summary>
     /// Overrides the durable state directory (used by tests). Must be set before <see cref="StartAsync"/>.
@@ -144,6 +158,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             PairRequestStore? pairRequests = null;
             ControlChannelHub? control = null;
             LanDiscoveryService? discovery = null;
+            EventLogStore? eventStore = null;
+            MessageStore? messageStore = null;
+            HostContext? hostContext = null;
             try
             {
                 var pairing = receiveRoot is null ? null : new PairingSession();
@@ -165,7 +182,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     pairRequests = new PairRequestStore();
                     control = new ControlChannelHub();
                     shareStore = new ShareStore();
-                    var newApp = ProbeHost.BuildForPersistent(address, port, new HostContext
+                    eventStore = new EventLogStore();
+                    // Keep messages beside the durable device table so the inbox survives restarts and can be
+                    // read even while the host is stopped.
+                    messageStore = new MessageStore(MessageStoreDirectory);
+                    hostContext = new HostContext
                     {
                         Identity = identity,
                         DeviceName = _deviceName,
@@ -173,9 +194,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         PairRequests = pairRequests,
                         Control = control,
                         Shares = shareStore,
+                        Events = eventStore,
+                        Messages = messageStore,
                         StorageRoot = storageRoot,
                         Pairing = pairing
-                    });
+                    };
+                    var newApp = ProbeHost.BuildForPersistent(address, port, hostContext);
                     discovery = new LanDiscoveryService(identity.ServerId, _deviceName, port,
                         () => deviceStore?.AutoScanEnabled ?? false,
                         () => deviceStore?.GetDevices().Where(d => !string.IsNullOrEmpty(d.LastKnownIp))
@@ -185,6 +209,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     control.StateChanged += RaiseDevicesStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
+                    messageStore.MessageReceived += OnInboundMessageReceived;
+                    messageStore.Changed += RaiseMessagesStateChanged;
                     discovery.Start();
                     app = newApp;
                 }
@@ -197,6 +223,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 _pairRequests = pairRequests;
                 _control = control;
                 _discovery = discovery;
+                _eventStore = eventStore;
+                _messageStore = messageStore;
+                _hostContext = hostContext;
                 Pairing = pairing;
                 _boundAddress = address;
                 _boundPort = port;
@@ -219,6 +248,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (messageStore is not null)
+                {
+                    messageStore.MessageReceived -= OnInboundMessageReceived;
+                    messageStore.Changed -= RaiseMessagesStateChanged;
+                }
+
                 discovery?.Dispose();
                 shareStore?.Dispose();
                 deviceStore?.Dispose();
@@ -297,6 +332,183 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public IReadOnlyList<PendingPairRequestInfo> GetPendingPairRequests() =>
         _pairRequests?.GetPending() ?? [];
+
+    private const string MessagesDirectoryName = "messages";
+
+    private string MessageStoreDirectory => Path.Combine(_stateDirectory, MessagesDirectoryName);
+
+    /// <summary>
+    /// Returns retained text/link messages newest first, expanding the message store beside the durable state
+    /// directory on demand when the persistent host is not running.
+    /// </summary>
+    /// <param name="direction">Optional direction filter (<see cref="MessageStore.DirectionPhoneToPc"/> or
+    /// <see cref="MessageStore.DirectionPcToPhone"/>).</param>
+    /// <param name="limit">Maximum number of records to return.</param>
+    /// <returns>A snapshot of the matching messages, or an empty list when state cannot be read.</returns>
+    public IReadOnlyList<StoredMessageRecord> GetStoredMessages(string? direction = null, int limit = 100)
+    {
+        if (_messageStore is not null)
+        {
+            return _messageStore.GetMessages(direction, limit);
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            return store.GetMessages(direction, limit);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Removes a single retained message by identifier, whether or not the host is running.
+    /// </summary>
+    /// <param name="messageId">Identifier of the message to remove.</param>
+    /// <returns><see langword="true"/> when a message was removed; otherwise <see langword="false"/>.</returns>
+    public bool RemoveStoredMessage(string messageId)
+    {
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        if (_messageStore is not null)
+        {
+            return _messageStore.RemoveMessage(messageId);
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            return store.RemoveMessage(messageId);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes every retained message, or only those in the given direction.
+    /// </summary>
+    /// <param name="direction">Optional direction filter; all messages are cleared when omitted.</param>
+    public void ClearStoredMessages(string? direction = null)
+    {
+        if (_messageStore is not null)
+        {
+            _messageStore.ClearMessages(direction);
+            return;
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            store.ClearMessages(direction);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Sends a text or link message from this PC to a paired phone. The message is always recorded; when the
+    /// phone holds a live control channel it is also delivered immediately.
+    /// </summary>
+    /// <param name="targetDeviceId">Destination device; when empty the best online/default device is chosen.</param>
+    /// <param name="content">The message body.</param>
+    /// <param name="title">An optional title; a default is chosen when omitted.</param>
+    /// <param name="cancellationToken">Cancels the realtime push.</param>
+    /// <returns>The stored record and whether the realtime push succeeded.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when the host is not running or no device is paired.</exception>
+    public async Task<(StoredMessageRecord Record, bool SentRealtime)> SendTextToPairedDeviceAsync(
+        string? targetDeviceId, string content, string? title = null, CancellationToken cancellationToken = default)
+    {
+        HostContext? context;
+        MessageStore? store;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            context = _hostContext;
+            store = _messageStore;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        if (context is null || store is null || !HasAuthorizedPairedDevice)
+        {
+            throw new InvalidOperationException("请先启动连接会话并完成至少一台鸿蒙手机配对。");
+        }
+
+        var deviceId = ResolveTargetDeviceId(targetDeviceId, context);
+        if (deviceId is null)
+        {
+            throw new InvalidOperationException("请先启动连接会话并完成至少一台鸿蒙手机配对。");
+        }
+
+        var result = await ProbeHost.SendMessageToDeviceAsync(context, store, deviceId, content, title,
+            cancellationToken);
+        return (result.Record, result.SentRealtime);
+    }
+
+    private string? ResolveTargetDeviceId(string? requestedDeviceId, HostContext context)
+    {
+        var devices = context.Devices.GetDevices();
+        if (devices.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requestedDeviceId))
+        {
+            return devices.Any(device => string.Equals(device.DeviceId, requestedDeviceId, StringComparison.Ordinal))
+                ? requestedDeviceId
+                : null;
+        }
+
+        var onlineDefault = devices.FirstOrDefault(device => device.IsOnline && device.IsDefault);
+        if (onlineDefault is not null)
+        {
+            return onlineDefault.DeviceId;
+        }
+
+        var onlineAny = devices.FirstOrDefault(device => device.IsOnline);
+        if (onlineAny is not null)
+        {
+            return onlineAny.DeviceId;
+        }
+
+        var defaultDevice = devices.FirstOrDefault(device => device.IsDefault);
+        return defaultDevice?.DeviceId ?? devices[0].DeviceId;
+    }
+
+    private void OnInboundMessageReceived(StoredMessageRecord record)
+    {
+        try
+        {
+            InboundMessageReceived?.Invoke(record);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break message acceptance.
+        }
+    }
+
+    private void RaiseMessagesStateChanged()
+    {
+        try
+        {
+            MessagesStateChanged?.Invoke();
+        }
+        catch (Exception)
+        {
+            // UI observers must not break message bookkeeping.
+        }
+    }
 
     public PairingSession.PendingQrApprovalInfo? GetPendingQrApproval() => Pairing?.GetPendingApproval();
 
@@ -654,12 +866,16 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         var deviceStore = _deviceStore;
         var control = _control;
         var discovery = _discovery;
+        var messageStore = _messageStore;
         _app = null;
         _shareStore = null;
         _deviceStore = null;
         _pairRequests = null;
         _control = null;
         _discovery = null;
+        _eventStore = null;
+        _messageStore = null;
+        _hostContext = null;
         Pairing?.CloseInvitation();
         Pairing = null;
         _identity = null;
@@ -686,6 +902,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         if (discovery is not null)
         {
             discovery.DiscoveredChanged -= RaiseDevicesStateChanged;
+        }
+
+        if (messageStore is not null)
+        {
+            messageStore.MessageReceived -= OnInboundMessageReceived;
+            messageStore.Changed -= RaiseMessagesStateChanged;
         }
 
         discovery?.Dispose();

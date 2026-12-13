@@ -52,6 +52,17 @@ public sealed class HostContext
     public ProbeConnectionTracker ConnectionTracker { get; init; } = new();
     public TimeSpan ControlIdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
     public PairingSession? Pairing { get; init; }
+
+    /// <summary>
+    /// The bounded, per-device event log that backs cursor-based synchronization with paired phones.
+    /// </summary>
+    public EventLogStore Events { get; init; } = new();
+
+    /// <summary>
+    /// The message store shared by the HTTP message endpoints and the control channel. When null, the
+    /// persistent host creates one under the storage root.
+    /// </summary>
+    public MessageStore? Messages { get; init; }
 }
 
 public static class ProbeHost
@@ -139,17 +150,23 @@ public static class ProbeHost
         var shares = context.Shares;
         var sessions = context.Sessions;
         var uploadStore = new UploadStore(context.StorageRoot);
+        var events = context.Events;
+        var messages = context.Messages ?? new MessageStore(Path.Combine(context.StorageRoot, "messages"));
 
         devices.DeviceReplaced += replacedId =>
         {
             sessions.RevokeDevice(replacedId);
             uploadStore.PurgeDeviceUploads(replacedId);
+            events.PurgeDevice(replacedId);
+            messages.PurgeDeviceIdempotency(replacedId);
             _ = control.RevokeAsync(replacedId);
         };
         devices.DeviceRevoked += revokedId =>
         {
             sessions.RevokeDevice(revokedId);
             uploadStore.PurgeDeviceUploads(revokedId);
+            events.PurgeDevice(revokedId);
+            messages.PurgeDeviceIdempotency(revokedId);
         };
 
         string? ResolveBearerDeviceId(string? token)
@@ -644,7 +661,7 @@ public static class ProbeHost
         });
 
         app.MapGet("/v1/control", async (HttpContext http) =>
-            await HandleControlAsync(http, context, ResolveBearerDeviceId));
+            await HandleControlAsync(http, context, ResolveBearerDeviceId, messages));
 
         app.MapGet("/v1/diagnostics/conn-stats", (HttpContext http) =>
         {
@@ -664,19 +681,207 @@ public static class ProbeHost
             }, UploadJson);
         });
 
+        app.MapGet("/v1/events", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var deviceId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (deviceId is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            var afterRaw = http.Request.Query["after"].ToString();
+            long afterSeq = 0;
+            if (!string.IsNullOrEmpty(afterRaw) &&
+                (!long.TryParse(afterRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out afterSeq) || afterSeq < 0))
+            {
+                return Results.Json(new { code = "invalid_cursor" }, UploadJson, statusCode: 400);
+            }
+
+            var limitRaw = http.Request.Query["limit"].ToString();
+            const int defaultLimit = 100;
+            var limit = defaultLimit;
+            if (!string.IsNullOrEmpty(limitRaw) &&
+                (!int.TryParse(limitRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out limit) || limit < 1))
+            {
+                return Results.Json(new { code = "invalid_limit" }, UploadJson, statusCode: 400);
+            }
+
+            var result = events.QueryAfter(deviceId, afterSeq, limit);
+            return Results.Json(new
+            {
+                deviceId = result.DeviceId,
+                afterSeq = result.AfterSeq,
+                latestSeq = result.LatestSeq,
+                truncated = result.Truncated,
+                events = result.Events
+            }, UploadJson);
+        });
+
+        app.MapPost("/v1/messages", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var deviceId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (deviceId is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 256 * 1024;
+            }
+
+            MessageCreateBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<MessageCreateBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, UploadJson, statusCode: 400);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == 413)
+            {
+                return Results.Json(new { code = "message_too_large" }, UploadJson, statusCode: 413);
+            }
+
+            try
+            {
+                var device = devices.GetDevice(deviceId);
+                var (record, duplicate) = messages.ReceiveFromDevice(deviceId, device?.DeviceName, body?.RequestId,
+                    body?.Kind, body?.Title, body?.Content);
+                return Results.Json(new
+                {
+                    messageId = record.MessageId,
+                    requestId = record.RequestId,
+                    kind = record.Kind,
+                    duplicate,
+                    receivedAtUtc = record.CreatedAtUtc
+                }, UploadJson, statusCode: duplicate ? 200 : 201);
+            }
+            catch (MessageStoreException error)
+            {
+                return Results.Json(new { code = error.Code }, UploadJson, statusCode: error.StatusCode);
+            }
+        });
+
+        app.MapGet("/v1/messages", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var deviceId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (deviceId is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            var direction = http.Request.Query["direction"].ToString();
+            var limitRaw = http.Request.Query["limit"].ToString();
+            var limit = 50;
+            if (!string.IsNullOrEmpty(limitRaw) &&
+                !int.TryParse(limitRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out limit))
+            {
+                return Results.Json(new { code = "invalid_limit" }, UploadJson, statusCode: 400);
+            }
+
+            limit = Math.Clamp(limit, 1, 200);
+
+            var filtered = messages.GetMessages(direction, 200)
+                .Where(message => string.Equals(message.DeviceId, deviceId, StringComparison.Ordinal))
+                .Take(limit)
+                .ToArray();
+            return Results.Json(new { messages = filtered }, UploadJson);
+        });
+
         shares.Changed += status =>
         {
-            _ = control.BroadcastAsync(new
+            var active = string.Equals(status.State, "active", StringComparison.Ordinal);
+            var offerPayload = new
             {
-                type = "offer_changed",
-                active = string.Equals(status.State, "active", StringComparison.Ordinal),
+                active,
                 offerId = status.OfferId,
                 fileName = status.FileName,
                 size = status.Size
-            });
+            };
+
+            var pairedIds = devices.GetDevices().Select(device => device.DeviceId).ToArray();
+            var envelopes = events.AppendToDevices(pairedIds, "offer_changed", offerPayload);
+            foreach (var (devId, env) in envelopes)
+            {
+                _ = control.SendToAsync(devId, new
+                {
+                    v = env.V,
+                    seq = env.Seq,
+                    id = env.Id,
+                    ts = env.Ts,
+                    type = "offer_changed",
+                    active,
+                    offerId = status.OfferId,
+                    fileName = status.FileName,
+                    size = status.Size,
+                    payload = offerPayload
+                });
+            }
         };
 
         return app;
+    }
+
+    /// <summary>
+    /// Sends a text or link message from the PC to a paired phone: the message is recorded, appended to the
+    /// device's event log, and pushed to the device's live control channel when it is connected.
+    /// </summary>
+    /// <param name="context">The host context that owns the device store, event log, and control hub.</param>
+    /// <param name="messages">The message store that records the outbound message.</param>
+    /// <param name="targetDeviceId">Identifier of the paired destination device.</param>
+    /// <param name="content">The message body.</param>
+    /// <param name="title">An optional title; a default is chosen when omitted.</param>
+    /// <param name="cancellationToken">Cancels the realtime push.</param>
+    /// <returns>The stored record, the appended event envelope, and whether the realtime push succeeded.</returns>
+    /// <exception cref="MessageStoreException">
+    /// Thrown with status 404 and code <c>device_not_found</c> when the device is not paired.
+    /// </exception>
+    public static async Task<(StoredMessageRecord Record, DeviceEventEnvelope Event, bool SentRealtime)>
+        SendMessageToDeviceAsync(HostContext context, MessageStore messages, string targetDeviceId,
+            string? content, string? title = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(messages);
+
+        var device = context.Devices.GetDevice(targetDeviceId)
+            ?? throw new MessageStoreException(404, "device_not_found");
+
+        var record = messages.CreateOutboundToDevice(targetDeviceId, device.DeviceName, content, title,
+            deliveredImmediately: false);
+
+        var payload = new
+        {
+            messageId = record.MessageId,
+            kind = record.Kind,
+            title = record.Title,
+            content = record.Content,
+            createdAtMs = record.CreatedAtUtc.ToUnixTimeMilliseconds(),
+            senderName = context.DeviceName
+        };
+
+        var envelope = context.Events.Append(targetDeviceId, "message.new", payload);
+
+        var sent = await context.Control.SendToAsync(targetDeviceId, new
+        {
+            v = envelope.V,
+            seq = envelope.Seq,
+            id = envelope.Id,
+            ts = envelope.Ts,
+            type = envelope.Type,
+            payload = envelope.Payload
+        }, cancellationToken);
+
+        return (record, envelope, sent);
     }
 
     /// <summary>
@@ -749,7 +954,7 @@ public static class ProbeHost
     }
 
     private static async Task HandleControlAsync(HttpContext http, HostContext context,
-        Func<string?, string?> resolveDeviceId)
+        Func<string?, string?> resolveDeviceId, MessageStore messages)
     {
         http.Response.Headers.CacheControl = "no-store";
 
@@ -807,6 +1012,7 @@ public static class ProbeHost
                 deviceId,
                 autoConnectMode = context.Devices.AutoConnectMode,
                 hasActiveOffer = string.Equals(context.Shares.GetStatus().State, "active", StringComparison.Ordinal),
+                latestSeq = context.Events.GetLatestSeq(deviceId),
                 serverPublicKey = helloServerPubKey,
                 serverProof = helloServerProof,
                 serverKeyTier = context.Identity.KeyStorageTier
@@ -868,7 +1074,7 @@ public static class ProbeHost
                     continue;
                 }
 
-                await HandleControlFrameAsync(context, deviceId, buffer.AsMemory(0, length), cts.Token);
+                await HandleControlFrameAsync(context, messages, deviceId, buffer.AsMemory(0, length), cts.Token);
                 length = 0;
             }
 
@@ -900,9 +1106,10 @@ public static class ProbeHost
         }
     }
 
-    private static async Task HandleControlFrameAsync(HostContext context, string deviceId,
+    private static async Task HandleControlFrameAsync(HostContext context, MessageStore messages, string deviceId,
         ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
     {
+        var recvUs = CurrentUnixMicroseconds();
         ControlFrame? frame;
         try
         {
@@ -930,9 +1137,35 @@ public static class ProbeHost
                 {
                     context.Control.NotifyDevicesChanged();
                 }
+
+                break;
+            case "clock.sync":
+                if (frame.T1 is { } clientT1)
+                {
+                    var sendUs = CurrentUnixMicroseconds();
+                    await context.Control.SendToAsync(deviceId, new
+                    {
+                        type = "clock.sync.ack",
+                        t1 = clientT1,
+                        t2 = recvUs,
+                        t3 = sendUs
+                    }, cancellationToken);
+                }
+
+                break;
+            case "message.ack":
+                if (!string.IsNullOrWhiteSpace(frame.MessageId))
+                {
+                    messages.MarkDelivered(deviceId, frame.MessageId);
+                }
+
+                context.Devices.MarkSeen(deviceId, null);
                 break;
         }
     }
+
+    private static long CurrentUnixMicroseconds() =>
+        (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.Ticks) / 10;
 
     private static WebApplication BuildDiagnostics(IPAddress address, int port, X509Certificate2 serverCertificate,
         Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null,
@@ -1264,7 +1497,10 @@ public static class ProbeHost
     private sealed record AuthChallengeBody(string? DeviceId, string? ClientNonce);
     private sealed record AuthSessionBody(string? ChallengeId, string? DeviceId, string? Signature);
     private sealed record AuthWsTicketBody(string? ClientNonce);
-    private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId);
+    private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId,
+        long? T1, string? MessageId, long? Seq);
+    private sealed record MessageCreateBody(string? RequestId, string? Kind, string? Title, string? Content,
+        long? CreatedAtMs);
 
     private static async Task EchoAsync(HttpContext context, CancellationToken stoppingToken,
         Action? onControlProbeReceived, ILogger logger)
