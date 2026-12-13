@@ -1,0 +1,637 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace HongChuangLink.Host;
+
+/// <summary>
+/// Raised when a message operation is rejected. Carries the HTTP-style status code and a stable error code.
+/// </summary>
+public sealed class MessageStoreException(int statusCode, string code) : Exception(code)
+{
+    /// <summary>
+    /// Gets the HTTP-style status code that describes the failure.
+    /// </summary>
+    public int StatusCode { get; } = statusCode;
+
+    /// <summary>
+    /// Gets the stable machine-readable error code.
+    /// </summary>
+    public string Code { get; } = code;
+}
+
+/// <summary>
+/// A single message retained by the host, in either direction, with its delivery state at creation time.
+/// </summary>
+public sealed record StoredMessageRecord(
+    string MessageId,
+    string RequestId,
+    string DeviceId,
+    string DeviceName,
+    string Direction,
+    string Kind,
+    string Title,
+    string Content,
+    int ByteLength,
+    DateTimeOffset CreatedAtUtc,
+    bool DeliveredToPeer);
+
+/// <summary>
+/// Thread-safe, file-backed message store. Inbound messages are deduplicated by device and request id, and
+/// every mutation is persisted atomically so a restart never observes a partially written file.
+/// </summary>
+public sealed class MessageStore
+{
+    /// <summary>
+    /// Maximum accepted size, in UTF-8 bytes, of a single message body (64 KiB).
+    /// </summary>
+    public const int MaxMessageUtf8Bytes = 65536;
+
+    /// <summary>
+    /// Number of messages retained by default before the oldest entries are discarded.
+    /// </summary>
+    public const int DefaultMaxRetainedMessages = 200;
+
+    /// <summary>
+    /// Maximum stored length of a message title, in characters.
+    /// </summary>
+    public const int MaxTitleLength = 120;
+
+    /// <summary>
+    /// Direction value for messages sent from a phone to the PC.
+    /// </summary>
+    public const string DirectionPhoneToPc = "phone_to_pc";
+
+    /// <summary>
+    /// Direction value for messages sent from the PC to a phone.
+    /// </summary>
+    public const string DirectionPcToPhone = "pc_to_phone";
+
+    /// <summary>
+    /// Kind value for plain text content.
+    /// </summary>
+    public const string KindText = "text";
+
+    /// <summary>
+    /// Kind value for link content.
+    /// </summary>
+    public const string KindLink = "link";
+
+    private const int MaxRecentIdempotencyEntries = 1024;
+    private const string FileName = "messages.json";
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private readonly object _gate = new();
+    private readonly string _directory;
+    private readonly string _filePath;
+    private readonly int _maxRetainedMessages;
+    private readonly List<StoredMessageRecord> _messages = new();
+    private readonly Dictionary<(string DeviceId, string RequestId), StoredMessageRecord> _dedupe = new();
+    private readonly LinkedList<(string DeviceId, string RequestId)> _dedupeOrder = new();
+
+    /// <summary>
+    /// Raised after a fresh, non-duplicate inbound message is accepted. Invoked outside the store lock.
+    /// </summary>
+    public event Action<StoredMessageRecord>? MessageReceived;
+
+    /// <summary>
+    /// Raised after a message is added, confirmed as delivered, removed, or cleared. Invoked outside the lock.
+    /// </summary>
+    public event Action? Changed;
+
+    /// <summary>
+    /// Creates a store rooted at <paramref name="storageDirectory"/> and loads any previously persisted messages.
+    /// Unreadable or corrupt state is ignored and the store starts empty instead of failing.
+    /// </summary>
+    /// <param name="storageDirectory">Directory that holds the backing state file.</param>
+    /// <param name="maxRetainedMessages">Number of messages to retain before discarding the oldest entries.</param>
+    public MessageStore(string storageDirectory, int maxRetainedMessages = DefaultMaxRetainedMessages)
+    {
+        if (string.IsNullOrWhiteSpace(storageDirectory))
+        {
+            throw new ArgumentException("A storage directory is required.", nameof(storageDirectory));
+        }
+
+        _directory = Path.GetFullPath(storageDirectory);
+        Directory.CreateDirectory(_directory);
+        _filePath = Path.Combine(_directory, FileName);
+        _maxRetainedMessages = Math.Max(1, maxRetainedMessages);
+        Load();
+    }
+
+    /// <summary>
+    /// Returns true when the value is a non-empty identifier of at most 64 ASCII letters, digits, underscores,
+    /// or hyphens.
+    /// </summary>
+    /// <param name="value">The candidate request identifier.</param>
+    /// <returns><see langword="true"/> when the identifier is valid; otherwise <see langword="false"/>.</returns>
+    public static bool IsValidRequestId(string? value)
+    {
+        if (value is null || value.Length is < 1 or > 64)
+        {
+            return false;
+        }
+
+        foreach (var character in value)
+        {
+            if (!char.IsAsciiLetterOrDigit(character) && character is not ('_' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the message kind. When no kind is supplied, a single absolute HTTP or HTTPS URI without
+    /// whitespace is treated as a link and everything else as text.
+    /// </summary>
+    /// <param name="requestedKind">The caller-supplied kind, or null to infer it.</param>
+    /// <param name="content">The message body used when inferring the kind.</param>
+    /// <returns>One of <see cref="KindText"/> or <see cref="KindLink"/>.</returns>
+    /// <exception cref="MessageStoreException">Thrown when an explicit kind is not recognized.</exception>
+    public static string ClassifyKind(string? requestedKind, string content)
+    {
+        if (string.IsNullOrWhiteSpace(requestedKind))
+        {
+            var trimmed = content.Trim();
+            if (!trimmed.Any(char.IsWhiteSpace) &&
+                Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            {
+                return KindLink;
+            }
+
+            return KindText;
+        }
+
+        var normalized = requestedKind.Trim().ToLowerInvariant();
+        return normalized switch
+        {
+            KindText => KindText,
+            KindLink => KindLink,
+            _ => throw new MessageStoreException(400, "invalid_kind")
+        };
+    }
+
+    /// <summary>
+    /// Accepts a message sent by a paired phone. Replaying the same request id with identical content returns
+    /// the original record without storing or announcing it again.
+    /// </summary>
+    /// <param name="deviceId">Identifier of the sending device.</param>
+    /// <param name="deviceName">Optional display name of the sending device.</param>
+    /// <param name="requestId">Idempotency key for the request.</param>
+    /// <param name="kind">Optional message kind; inferred when omitted.</param>
+    /// <param name="title">Optional title; a default is chosen when omitted.</param>
+    /// <param name="content">The message body.</param>
+    /// <returns>The stored record and whether it was a duplicate of an earlier request.</returns>
+    /// <exception cref="MessageStoreException">Thrown when validation fails or a request id is reused with
+    /// different content.</exception>
+    public (StoredMessageRecord Record, bool Duplicate) ReceiveFromDevice(string deviceId, string? deviceName,
+        string? requestId, string? kind, string? title, string? content)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            throw new MessageStoreException(401, "unauthorized");
+        }
+
+        if (!IsValidRequestId(requestId))
+        {
+            throw new MessageStoreException(400, "invalid_request_id");
+        }
+
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            throw new MessageStoreException(400, "empty_content");
+        }
+
+        var byteLength = Encoding.UTF8.GetByteCount(content);
+        if (byteLength > MaxMessageUtf8Bytes)
+        {
+            throw new MessageStoreException(413, "message_too_large");
+        }
+
+        var resolvedKind = ClassifyKind(kind, content);
+        var resolvedTitle = NormalizeTitle(title, resolvedKind);
+        var resolvedDeviceName = string.IsNullOrWhiteSpace(deviceName) ? "鸿蒙手机" : deviceName.Trim();
+        var key = (deviceId, requestId!);
+
+        StoredMessageRecord record;
+        lock (_gate)
+        {
+            if (_dedupe.TryGetValue(key, out var existing))
+            {
+                if (string.Equals(existing.Content, content, StringComparison.Ordinal))
+                {
+                    return (existing, true);
+                }
+
+                throw new MessageStoreException(409, "request_id_conflict");
+            }
+
+            record = new StoredMessageRecord(
+                Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)),
+                requestId!,
+                deviceId,
+                resolvedDeviceName,
+                DirectionPhoneToPc,
+                resolvedKind,
+                resolvedTitle,
+                content,
+                byteLength,
+                DateTimeOffset.UtcNow,
+                true);
+            _messages.Add(record);
+            TrimMessagesLocked();
+            AddDedupeLocked(key, record);
+            PersistLocked();
+        }
+
+        RaiseMessageReceived(record);
+        RaiseChanged();
+        return (record, false);
+    }
+
+    /// <summary>
+    /// Creates and stores a message that the PC sends to a paired phone.
+    /// </summary>
+    /// <param name="deviceId">Identifier of the destination device.</param>
+    /// <param name="deviceName">Optional display name of the destination device.</param>
+    /// <param name="content">The message body.</param>
+    /// <param name="title">Optional title; a default is chosen when omitted.</param>
+    /// <param name="deliveredImmediately">Whether the message is considered delivered as soon as it is stored.</param>
+    /// <returns>The stored outbound record.</returns>
+    /// <exception cref="MessageStoreException">Thrown when validation fails.</exception>
+    public StoredMessageRecord CreateOutboundToDevice(string deviceId, string? deviceName, string? content,
+        string? title = null, bool deliveredImmediately = false)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            throw new MessageStoreException(400, "invalid_device_id");
+        }
+
+        if (string.IsNullOrWhiteSpace(content))
+        {
+            throw new MessageStoreException(400, "empty_content");
+        }
+
+        var byteLength = Encoding.UTF8.GetByteCount(content);
+        if (byteLength > MaxMessageUtf8Bytes)
+        {
+            throw new MessageStoreException(413, "message_too_large");
+        }
+
+        var resolvedKind = ClassifyKind(null, content);
+        var resolvedTitle = NormalizeTitle(title, resolvedKind);
+        var resolvedDeviceName = string.IsNullOrWhiteSpace(deviceName) ? "鸿蒙手机" : deviceName.Trim();
+        var record = new StoredMessageRecord(
+            Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)),
+            Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16)),
+            deviceId,
+            resolvedDeviceName,
+            DirectionPcToPhone,
+            resolvedKind,
+            resolvedTitle,
+            content,
+            byteLength,
+            DateTimeOffset.UtcNow,
+            deliveredImmediately);
+
+        lock (_gate)
+        {
+            _messages.Add(record);
+            TrimMessagesLocked();
+            PersistLocked();
+        }
+
+        RaiseChanged();
+        return record;
+    }
+
+    /// <summary>
+    /// Marks an outbound message as delivered to its phone. Returns true when the message is already delivered
+    /// or was just updated, and false when no matching outbound message exists.
+    /// </summary>
+    /// <param name="deviceId">Identifier of the destination device.</param>
+    /// <param name="messageId">Identifier of the message to update.</param>
+    /// <returns><see langword="true"/> when a delivered record exists; otherwise <see langword="false"/>.</returns>
+    public bool MarkDelivered(string deviceId, string? messageId)
+    {
+        lock (_gate)
+        {
+            var index = _messages.FindIndex(record =>
+                string.Equals(record.DeviceId, deviceId, StringComparison.Ordinal) &&
+                string.Equals(record.MessageId, messageId, StringComparison.Ordinal) &&
+                record.Direction == DirectionPcToPhone);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            if (_messages[index].DeliveredToPeer)
+            {
+                return true;
+            }
+
+            _messages[index] = _messages[index] with { DeliveredToPeer = true };
+            PersistLocked();
+        }
+
+        RaiseChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// Returns retained messages ordered newest first, optionally filtered by direction.
+    /// </summary>
+    /// <param name="direction">Optional direction filter.</param>
+    /// <param name="limit">Maximum number of records to return; clamped to a sensible range.</param>
+    /// <returns>A snapshot of the matching messages.</returns>
+    public IReadOnlyList<StoredMessageRecord> GetMessages(string? direction = null, int limit = 100)
+    {
+        var effectiveLimit = Math.Clamp(limit, 1, DefaultMaxRetainedMessages);
+        lock (_gate)
+        {
+            IEnumerable<StoredMessageRecord> query = _messages;
+            if (!string.IsNullOrWhiteSpace(direction))
+            {
+                query = query.Where(record => string.Equals(record.Direction, direction, StringComparison.Ordinal));
+            }
+
+            return query
+                .OrderByDescending(record => record.CreatedAtUtc)
+                .Take(effectiveLimit)
+                .ToArray();
+        }
+    }
+
+    /// <summary>
+    /// Removes a single message by identifier.
+    /// </summary>
+    /// <param name="messageId">Identifier of the message to remove.</param>
+    /// <returns><see langword="true"/> when a message was removed; otherwise <see langword="false"/>.</returns>
+    public bool RemoveMessage(string? messageId)
+    {
+        if (messageId is null)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            var index = _messages.FindIndex(record =>
+                string.Equals(record.MessageId, messageId, StringComparison.Ordinal));
+            if (index < 0)
+            {
+                return false;
+            }
+
+            var removed = _messages[index];
+            _messages.RemoveAt(index);
+            RemoveDedupeForKeyLocked((removed.DeviceId, removed.RequestId));
+            PersistLocked();
+        }
+
+        RaiseChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// Removes all messages, or only those in the given direction, and drops their deduplication entries.
+    /// </summary>
+    /// <param name="direction">Optional direction filter; all messages are cleared when omitted.</param>
+    public void ClearMessages(string? direction = null)
+    {
+        lock (_gate)
+        {
+            if (string.IsNullOrWhiteSpace(direction))
+            {
+                _messages.Clear();
+                _dedupe.Clear();
+                _dedupeOrder.Clear();
+            }
+            else
+            {
+                var removed = _messages
+                    .Where(record => string.Equals(record.Direction, direction, StringComparison.Ordinal))
+                    .ToArray();
+                foreach (var record in removed)
+                {
+                    _messages.Remove(record);
+                    if (record.Direction == DirectionPhoneToPc)
+                    {
+                        RemoveDedupeForKeyLocked((record.DeviceId, record.RequestId));
+                    }
+                }
+            }
+
+            PersistLocked();
+        }
+
+        RaiseChanged();
+    }
+
+    /// <summary>
+    /// Drops every cached deduplication entry for a device, for example after it is revoked or replaced.
+    /// </summary>
+    /// <param name="deviceId">Identifier of the device to purge; ignored when empty.</param>
+    public void PurgeDeviceIdempotency(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            var keys = _dedupe.Keys
+                .Where(key => string.Equals(key.DeviceId, deviceId, StringComparison.Ordinal))
+                .ToArray();
+            foreach (var key in keys)
+            {
+                RemoveDedupeForKeyLocked(key);
+            }
+        }
+    }
+
+    private static string NormalizeTitle(string? title, string kind)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return kind == KindLink ? "链接分享" : "文本消息";
+        }
+
+        var trimmed = title.Trim();
+        return trimmed.Length > MaxTitleLength ? trimmed[..MaxTitleLength] : trimmed;
+    }
+
+    private void Load()
+    {
+        if (!File.Exists(_filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            var bytes = File.ReadAllBytes(_filePath);
+            var loaded = JsonSerializer.Deserialize<List<StoredMessageRecord>>(bytes, JsonOptions);
+            if (loaded is null)
+            {
+                return;
+            }
+
+            foreach (var record in loaded)
+            {
+                if (record is null)
+                {
+                    continue;
+                }
+
+                _messages.Add(record);
+            }
+
+            while (_messages.Count > _maxRetainedMessages)
+            {
+                _messages.RemoveAt(0);
+            }
+
+            foreach (var record in _messages)
+            {
+                if (record.Direction == DirectionPhoneToPc)
+                {
+                    AddDedupeLocked((record.DeviceId, record.RequestId), record);
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
+            NotSupportedException or ArgumentException)
+        {
+            _messages.Clear();
+            _dedupe.Clear();
+            _dedupeOrder.Clear();
+        }
+    }
+
+    private void TrimMessagesLocked()
+    {
+        while (_messages.Count > _maxRetainedMessages)
+        {
+            _messages.RemoveAt(0);
+        }
+    }
+
+    private void AddDedupeLocked((string DeviceId, string RequestId) key, StoredMessageRecord record)
+    {
+        if (_dedupe.ContainsKey(key))
+        {
+            _dedupe[key] = record;
+            return;
+        }
+
+        _dedupe[key] = record;
+        _dedupeOrder.AddLast(key);
+        TrimDedupeLocked();
+    }
+
+    private void RemoveDedupeForKeyLocked((string DeviceId, string RequestId) key)
+    {
+        if (_dedupe.Remove(key))
+        {
+            _dedupeOrder.Remove(key);
+        }
+    }
+
+    private void TrimDedupeLocked()
+    {
+        if (_dedupe.Count == 0)
+        {
+            return;
+        }
+
+        var retained = new HashSet<(string DeviceId, string RequestId)>();
+        foreach (var record in _messages)
+        {
+            if (record.Direction == DirectionPhoneToPc)
+            {
+                retained.Add((record.DeviceId, record.RequestId));
+            }
+        }
+
+        var transient = _dedupe.Count - _dedupe.Keys.Count(key => retained.Contains(key));
+        var node = _dedupeOrder.First;
+        while (transient > MaxRecentIdempotencyEntries && node is not null)
+        {
+            var next = node.Next;
+            if (!retained.Contains(node.Value))
+            {
+                _dedupe.Remove(node.Value);
+                _dedupeOrder.Remove(node);
+                transient--;
+            }
+
+            node = next;
+        }
+    }
+
+    private void PersistLocked()
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(_messages, JsonOptions);
+        var temporary = Path.Combine(_directory, $"{FileName}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(json);
+                stream.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporary, _filePath, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(temporary);
+            throw;
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private void RaiseMessageReceived(StoredMessageRecord record)
+    {
+        try
+        {
+            MessageReceived?.Invoke(record);
+        }
+        catch (Exception)
+        {
+            // Observers must not interfere with message acceptance.
+        }
+    }
+
+    private void RaiseChanged()
+    {
+        try
+        {
+            Changed?.Invoke();
+        }
+        catch (Exception)
+        {
+            // Observers must not interfere with message bookkeeping.
+        }
+    }
+}

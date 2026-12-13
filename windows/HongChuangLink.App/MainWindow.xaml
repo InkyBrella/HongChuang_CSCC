@@ -479,6 +479,64 @@
                     <StackPanel x:Name="InboxSection" Spacing="16" Visibility="Collapsed">
                         <TextBlock Text="收件箱" FontSize="22" FontWeight="SemiBold" />
 
+                        <!-- 卡片 A：向手机发送文本与链接 -->
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="10"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="向手机发送文本与链接（Windows → 鸿蒙）"
+                                               FontSize="16"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+                                    <ComboBox x:Name="OutboundMessageTargetComboBox"
+                                              Grid.Column="1"
+                                              MinWidth="190"
+                                              VerticalAlignment="Center"
+                                              SelectionChanged="OnOutboundMessageTargetChanged"
+                                              AutomationProperties.Name="选择要发送文本的目标手机" />
+                                    <Button x:Name="PasteClipboardButton"
+                                            Grid.Column="2"
+                                            Content="粘贴剪贴板"
+                                            VerticalAlignment="Center"
+                                            AutomationProperties.Name="从剪贴板粘贴文本"
+                                            Click="OnPasteClipboardClick" />
+                                    <Button x:Name="SendOutboundMessageButton"
+                                            Grid.Column="3"
+                                            Content="发送到手机"
+                                            Style="{StaticResource AccentButtonStyle}"
+                                            VerticalAlignment="Center"
+                                            AutomationProperties.Name="把输入的文本发送到所选手机"
+                                            Click="OnSendOutboundMessageClick" />
+                                </Grid>
+
+                                <TextBox x:Name="OutboundMessageTextBox"
+                                         AcceptsReturn="True"
+                                         TextWrapping="Wrap"
+                                         MinHeight="76"
+                                         MaxHeight="160"
+                                         ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                         Header="文本或链接内容"
+                                         PlaceholderText="输入或粘贴要发送给鸿蒙手机的文本或 https:// 链接（上限 64 KiB）…"
+                                         AutomationProperties.Name="要发送给鸿蒙手机的文本或链接" />
+
+                                <TextBlock x:Name="OutboundMessageStatusText"
+                                           Text="选择一台已配对的鸿蒙手机后即可发送文本或链接。"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 卡片 B：文本与链接消息记录 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                 CornerRadius="10"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -491,12 +549,55 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="ReceivedFilesStatus"
-                                               Text="接收目录暂无文件。配对后从鸿蒙手机发送的文件将保存在此处。"
-                                               FontSize="13"
-                                               VerticalAlignment="Center"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                               TextWrapping="Wrap" />
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="文本与链接消息记录"
+                                                   FontSize="16"
+                                                   FontWeight="SemiBold" />
+                                        <TextBlock x:Name="ReceivedMessagesStatus"
+                                                   Text="暂无收发文本消息。手机通过剪贴板或系统分享发送的文本与链接将显示在此处。"
+                                                   FontSize="13"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            Content="刷新消息"
+                                            AutomationProperties.Name="刷新文本与链接消息记录"
+                                            Click="OnRefreshMessagesClick" />
+                                    <Button Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            Content="清空消息"
+                                            AutomationProperties.Name="清空全部文本与链接消息记录"
+                                            Click="OnClearMessagesClick" />
+                                </Grid>
+
+                                <StackPanel x:Name="ReceivedMessagesCardsHost" Spacing="10" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="10"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="已接收文件（鸿蒙 → Windows）"
+                                                   FontSize="16"
+                                                   FontWeight="SemiBold" />
+                                        <TextBlock x:Name="ReceivedFilesStatus"
+                                                   Text="接收目录暂无文件。配对后从鸿蒙手机发送的文件将保存在此处。"
+                                                   FontSize="13"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
                                     <Button Grid.Column="1"
                                             VerticalAlignment="Center"
                                             Content="刷新列表"

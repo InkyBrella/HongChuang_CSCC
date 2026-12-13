@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Text;
 using HongChuangLink.App.Dialogs;
 using HongChuangLink.App.Services;
 using HongChuangLink.Core;
@@ -11,11 +13,13 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Data.Xml.Dom;
 using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
+using Windows.UI.Notifications;
 using WinRT.Interop;
 
 namespace HongChuangLink.App;
@@ -48,6 +52,10 @@ public sealed partial class MainWindow : Window
     private bool _deviceStatesInitialized;
     private readonly DispatcherTimer _connectionNoticeTimer = new();
     private readonly DispatcherTimer _discoveryPruneTimer = new();
+    private bool _messagesRefreshQueued;
+    private bool _messagesBusy;
+    private bool _suppressOutboundTargetEvents;
+    private string? _outboundTargetDeviceId;
 
     public MainWindow()
     {
@@ -80,7 +88,11 @@ public sealed partial class MainWindow : Window
         Closed += OnMainWindowClosed;
         MainNavView.SelectedItem = NavDevicesItem;
         RefreshReceivedFiles();
+        RefreshMessagesUi();
         RefreshProbeUi();
+
+        _diagnostics.InboundMessageReceived += OnInboundMessageReceived;
+        _diagnostics.MessagesStateChanged += OnMessagesStateChanged;
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
         RefreshDiscoveryUi();
@@ -125,6 +137,7 @@ public sealed partial class MainWindow : Window
         if (tag == "inbox")
         {
             RefreshReceivedFiles();
+            RefreshMessagesUi();
         }
         else if (tag == "transfers")
         {
@@ -295,6 +308,7 @@ public sealed partial class MainWindow : Window
             {
                 RefreshDiscoveryUi();
                 RefreshReverseShareUi();
+                RefreshMessagesUi();
             }
         });
     }
@@ -1677,6 +1691,8 @@ public sealed partial class MainWindow : Window
         _isClosingCleanedUp = true;
         _connectionNoticeTimer.Stop();
         _discoveryPruneTimer.Stop();
+        _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
+        _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
         args.Handled = true;
         try
         {
