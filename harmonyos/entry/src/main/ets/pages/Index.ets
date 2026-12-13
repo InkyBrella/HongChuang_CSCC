@@ -5,9 +5,36 @@ import { ScreenShareView } from '../components/PairingAndShareViews';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import { DeviceDetailView, DevicesTabView, ReceiveShareView, TransfersTabView } from '../components/TabsAndDetailViews';
 import { DiagnosticsView } from '../diagnostics/DiagnosticsView';
-import { loadPairingSummary, SavedPairingSummary } from '../pairing/PairingAsset';
+import {
+  loadPairingSummary,
+  loadStoredPairing,
+  loadStoredPairingByDevice,
+  SavedPairingSummary
+} from '../pairing/PairingAsset';
+import {
+  classifyTextOrLink,
+  clearInboundComputerMessages,
+  clearPendingMessages,
+  flushPendingMessages,
+  InboundComputerMessage,
+  loadInboundComputerMessages,
+  loadPendingMessages,
+  sendOrQueueMessage,
+  subscribeMessageQueueChanged,
+  unsubscribeMessageQueueChanged,
+  utf8ByteLength
+} from '../messages/MessageClient';
+import {
+  consumePendingIncomingShare,
+  IncomingSharePayload,
+  subscribeAbilityForeground,
+  subscribeIncomingShare,
+  unsubscribeAbilityForeground,
+  unsubscribeIncomingShare
+} from '../services/SystemShareBridge';
 import {
   ConnectionNoticeKind,
+  getComputerClockSync,
   resumeControlOnForeground,
   stopDiscoveryResponder,
   subscribeConnectionNotices,
@@ -17,6 +44,8 @@ import {
   unsubscribeConnectionNotices,
   unsubscribeControlEvents
 } from '../services/DiscoveryUiBridge';
+import { prepareUpload } from '../upload/UploadFile';
+import { saveUploadDraft } from '../upload/UploadDraftStore';
 
 @Entry
 @Component
@@ -39,17 +68,54 @@ struct Index {
   @State private noticeVisible: boolean = false;
   @State private noticeMessage: string = '';
   @State private noticeKind: ConnectionNoticeKind = 'online_manual';
+  @State private pendingMessageCount: number = 0;
+  @State private inboundMessages: InboundComputerMessage[] = [];
+  @State private clockSyncText: string = '';
   private noticeHideTimer: number = -1;
 
+  private controlEventHandler: () => void = () => {};
+  private connectionNoticeHandler: (kind: ConnectionNoticeKind, message: string) => void =
+    (kind: ConnectionNoticeKind, message: string) => {};
+  private messageQueueHandler: () => void = () => {};
+  private incomingShareHandler: (payload: IncomingSharePayload) => void =
+    (payload: IncomingSharePayload) => {};
+  private abilityForegroundHandler: () => void = () => {};
+
   aboutToAppear(): void {
-    this.controlEventHandler = () => { this.refreshSavedPairing(); };
+    this.controlEventHandler = () => {
+      this.refreshSavedPairing();
+      this.refreshMessageState();
+    };
     this.connectionNoticeHandler = (kind: ConnectionNoticeKind, message: string) => {
       this.showConnectionNotice(kind, message);
+    };
+    this.messageQueueHandler = () => {
+      this.refreshMessageState();
+    };
+    this.incomingShareHandler = (payload: IncomingSharePayload) => {
+      this.handleIncomingShare(payload);
+    };
+    this.abilityForegroundHandler = () => {
+      this.refreshSavedPairing();
+      this.triggerAutoConnect();
+      this.refreshMessageState();
+      const pendingShare = consumePendingIncomingShare();
+      if (pendingShare !== undefined) {
+        this.handleIncomingShare(pendingShare);
+      }
     };
     this.refreshSavedPairing();
     subscribeControlEvents(this.controlEventHandler);
     subscribeConnectionNotices(this.connectionNoticeHandler);
+    subscribeMessageQueueChanged(this.messageQueueHandler);
+    subscribeIncomingShare(this.incomingShareHandler);
+    subscribeAbilityForeground(this.abilityForegroundHandler);
     this.triggerAutoConnect();
+    this.refreshMessageState();
+    const initialShare = consumePendingIncomingShare();
+    if (initialShare !== undefined) {
+      this.handleIncomingShare(initialShare);
+    }
   }
 
   onPageShow(): void {
@@ -65,16 +131,15 @@ struct Index {
   aboutToDisappear(): void {
     unsubscribeControlEvents(this.controlEventHandler);
     unsubscribeConnectionNotices(this.connectionNoticeHandler);
+    unsubscribeMessageQueueChanged(this.messageQueueHandler);
+    unsubscribeIncomingShare(this.incomingShareHandler);
+    unsubscribeAbilityForeground(this.abilityForegroundHandler);
     stopDiscoveryResponder();
     if (this.noticeHideTimer >= 0) {
       clearTimeout(this.noticeHideTimer);
       this.noticeHideTimer = -1;
     }
   }
-
-  private controlEventHandler: () => void = () => {};
-  private connectionNoticeHandler: (kind: ConnectionNoticeKind, message: string) => void =
-    (kind: ConnectionNoticeKind, message: string) => {};
 
   private showConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
     this.noticeKind = kind;
@@ -149,6 +214,84 @@ struct Index {
     }
   }
 
+  private async refreshMessageState(): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      const pending = await loadPendingMessages(context);
+      this.pendingMessageCount = pending.length;
+      this.inboundMessages = await loadInboundComputerMessages(context);
+    } catch (_) {
+    }
+    this.refreshClockSyncText();
+  }
+
+  private refreshClockSyncText(): void {
+    if (this.savedPairing === undefined) {
+      this.clockSyncText = '';
+      return;
+    }
+    const snap = getComputerClockSync(this.savedPairing.deviceId);
+    if (snap === undefined || snap === null || snap.sampleCount <= 0) {
+      this.clockSyncText = '';
+      return;
+    }
+    this.clockSyncText = '时钟同步：偏移 ' + (snap.offsetUs / 1000).toFixed(2) +
+      ' ms · 最小 RTT ' + (snap.minRttUs / 1000).toFixed(2) +
+      ' ms（' + String(snap.sampleCount) + ' 样本）';
+  }
+
+  private async retryPendingQueue(): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined || this.savedPairing === undefined) {
+      return;
+    }
+    try {
+      await flushPendingMessages(context, this.savedPairing.deviceId);
+    } catch (_) {
+    }
+    this.refreshMessageState();
+  }
+
+  private async clearPendingQueue(): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await clearPendingMessages(context);
+    } catch (_) {
+    }
+    this.refreshMessageState();
+  }
+
+  private async clearInboundHistory(): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await clearInboundComputerMessages(context);
+    } catch (_) {
+    }
+    this.refreshMessageState();
+  }
+
+  private async copyTextToSystemPasteboard(content: string): Promise<void> {
+    if (content.length === 0) {
+      return;
+    }
+    try {
+      const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      await pasteboard.getSystemPasteboard().setData(pasteData);
+      this.getUIContext().getPromptAction().showToast({ message: '已复制到手机剪贴板', duration: 2000 });
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '复制失败，请重试', duration: 2000 });
+    }
+  }
+
   private pairedEndpoint(): string {
     return this.savedPairing !== undefined ? `${this.savedPairing.address}:${this.savedPairing.port}` : '';
   }
@@ -171,9 +314,10 @@ struct Index {
       const data = await sysBoard.getData();
       const text = data.getPrimaryText() ?? '';
       if (text.trim().length > 0) {
+        const kind = classifyTextOrLink(text);
         this.draft = {
-          kind: 'text',
-          title: '剪贴板文本',
+          kind: kind,
+          title: kind === 'link' ? '剪贴板链接' : '剪贴板文本',
           content: text,
           sizeText: `${text.length} 字符`,
           sourceLabel: '系统剪贴板',
@@ -204,7 +348,7 @@ struct Index {
     }
   }
 
-  private handleSendDraft(): void {
+  private async handleSendDraft(): Promise<void> {
     if (this.draft.content.trim().length === 0) {
       this.draft.sendStatus = 'empty';
       this.draft.statusMessage = '草稿为空，请先粘贴或手工输入内容。';
@@ -215,7 +359,95 @@ struct Index {
       this.draft.statusMessage = '尚未配对电脑，请先完成扫码配对。';
       return;
     }
-    this.draft.statusMessage = '文本与链接直传协议将在 M2 阶段接入；当前传输文件请使用「配对与发送文件」入口。';
+    if (this.draft.sendStatus === 'sending') {
+      return;
+    }
+    const context = this.hostContext();
+    if (context === undefined) {
+      this.draft.sendStatus = 'failed';
+      this.draft.statusMessage = '应用上下文未就绪，请稍后重试。';
+      return;
+    }
+    this.draft.sendStatus = 'sending';
+    this.draft.statusMessage = '正在发送文本到电脑…';
+    let pairing = await loadStoredPairingByDevice(this.savedPairing.deviceId);
+    if (pairing === undefined) {
+      pairing = await loadStoredPairing();
+    }
+    if (pairing === undefined) {
+      this.draft.sendStatus = 'failed';
+      this.draft.statusMessage = '配对信息已失效，请重新扫码配对后再发送。';
+      return;
+    }
+    try {
+      const outcome = await sendOrQueueMessage(context, pairing, this.draft.content, this.draft.title);
+      this.draft.sendStatus = outcome.status;
+      this.draft.statusMessage = outcome.statusMessage;
+      this.pendingMessageCount = outcome.queuedCount;
+      if (outcome.status === 'sent') {
+        this.draft.content = '';
+        this.getUIContext().getPromptAction().showToast({ message: '已发送到电脑收件箱', duration: 2000 });
+      } else if (outcome.status === 'queued') {
+        this.draft.content = '';
+        this.refreshMessageState();
+      }
+    } catch (_) {
+      this.draft.sendStatus = 'failed';
+      this.draft.statusMessage = '发送文本失败，请稍后重试。';
+    }
+  }
+
+  private async handleIncomingShare(payload: IncomingSharePayload): Promise<void> {
+    if (payload.payloadType === 'text' || payload.payloadType === 'link') {
+      this.draft = {
+        kind: payload.payloadType,
+        title: payload.title.length > 0 ? payload.title :
+          (payload.payloadType === 'link' ? '系统分享链接' : '系统分享文本'),
+        content: payload.textContent,
+        sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
+        sourceLabel: '系统分享',
+        sendStatus: 'ready',
+        statusMessage: '已接收系统分享内容，请核对后点击「确认发送」。'
+      };
+      const names = this.navStack.getAllPathName();
+      if (names.length === 0 || names[names.length - 1] !== 'SendConfirm') {
+        this.navStack.pushPathByName('SendConfirm', '');
+      }
+      return;
+    }
+    if (payload.payloadType === 'file' && payload.fileUri.length > 0) {
+      const context = this.hostContext();
+      let summary: SavedPairingSummary | undefined = undefined;
+      try {
+        summary = await loadPairingSummary();
+      } catch (_) {
+        summary = undefined;
+      }
+      if (context !== undefined && summary !== undefined) {
+        try {
+          const uploadDraft = await prepareUpload(payload.fileUri, summary.deviceId);
+          await saveUploadDraft(context, uploadDraft);
+        } catch (_) {
+          this.getUIContext().getPromptAction().showToast({ message: '无法读取分享的文件，请重试', duration: 2800 });
+          return;
+        }
+        const names = this.navStack.getAllPathName();
+        if (names.length > 0 && names[names.length - 1] === 'PairAndUpload') {
+          this.navStack.pop();
+        }
+        this.navStack.pushPathByName('PairAndUpload', '');
+        this.getUIContext().getPromptAction().showToast({
+          message: '已载入系统分享文件，请点击「上传到 Windows」确认发送',
+          duration: 2800
+        });
+      } else {
+        this.navStack.pushPathByName('PairAndUpload', '');
+        this.getUIContext().getPromptAction().showToast({
+          message: '请先与电脑完成配对后再发送分享文件',
+          duration: 2800
+        });
+      }
+    }
   }
 
   private routeTitle(name: string): string {
@@ -278,9 +510,13 @@ struct Index {
             })
           } else if (name === 'SendConfirm') {
             SendConfirmView({
-              draft: $draft,
+              draft: this.draft,
               hasPairing: this.savedPairing !== undefined,
               pairedEndpoint: this.pairedEndpoint(),
+              pairedDeviceId: this.pairedDeviceId(),
+              pendingQueueCount: this.pendingMessageCount,
+              inboundMessages: this.inboundMessages,
+              clockSyncSummary: this.clockSyncText,
               onPasteSuccess: () => { this.handlePasteSuccess(); },
               onPasteDeny: () => {
                 this.draft.statusMessage = '粘贴授权未通过，未读取剪贴板；可直接在下方手工输入草稿。';
@@ -291,7 +527,11 @@ struct Index {
                   kind: 'empty', title: '', content: '', sizeText: '', sourceLabel: '',
                   sendStatus: 'empty', statusMessage: '草稿已清空。'
                 };
-              }
+              },
+              onRetryQueue: () => { this.retryPendingQueue(); },
+              onClearQueue: () => { this.clearPendingQueue(); },
+              onCopyInbound: (content: string) => { this.copyTextToSystemPasteboard(content); },
+              onClearInbound: () => { this.clearInboundHistory(); }
             })
           } else if (name === 'ScreenShare') {
             ScreenShareView({
@@ -324,7 +564,7 @@ struct Index {
     }
     .title(this.routeTitle(name))
     .backgroundColor('#F5F7FB')
-    .onShown(() => { this.refreshSavedPairing(); })
+    .onShown(() => { this.refreshSavedPairing(); this.refreshMessageState(); })
   }
 
   build() {

@@ -34,7 +34,8 @@ import {
   pollPairRequestOnce,
   submitPairRequest
 } from '../discovery/PairRequestClient';
-import { ConnectOutcome, ControlOfferNotice, controlChannelManager } from '../discovery/ControlChannelManager';
+import { ClockSyncSnapshot, ConnectOutcome, ControlOfferNotice, controlChannelManager } from '../discovery/ControlChannelManager';
+import { InboundComputerMessage, resetDeviceEventSync, subscribeInboundMessages } from '../messages/MessageClient';
 import { loadPairingSummary, loadStoredPairingByDevice, removeStoredPairingByDevice } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
 
@@ -623,6 +624,7 @@ export async function removePairedComputer(context: common.Context,
     }
     await removeStoredPairingByDevice(deviceId).catch(() => {});
     await removePairedComputerRecord(context, deviceId);
+    await resetDeviceEventSync(context, deviceId).catch(() => {});
     const remaining = await loadPairedComputerRecords(context).catch((): PairedComputerRecord[] => []);
     syncCachedPairedSets(remaining);
   } catch (_) {
@@ -715,6 +717,12 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
     return;
   }
   controlEventsBound = true;
+  subscribeInboundMessages((msg: InboundComputerMessage) => {
+    const preview = msg.content.replace(/\s+/g, ' ').trim().substring(0, 36);
+    dispatchConnectionNotice('online_manual',
+      '电脑发来' + (msg.kind === 'link' ? '链接' : '文本') + '：' + preview);
+    notifyControlEvents();
+  });
   const manager = controlChannelManager();
   manager.onOnlineChanged((_deviceId: string, _online: boolean) => {
     notifyControlEvents();
@@ -775,4 +783,8 @@ export function unsubscribeConnectionNotices(cb: ConnectionNoticeCallback): void
       manager.offOnlineTransition(onlineTransitionListener);
     }
   }
+}
+
+export function getComputerClockSync(deviceId: string): ClockSyncSnapshot | undefined {
+  return controlChannelManager().getClockSyncSnapshot(deviceId);
 }

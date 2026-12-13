@@ -3,13 +3,19 @@
  * 职责：维护经认证的 /v1/control?ticket=<wsTicket> WSS 连接与在线状态。
  * 安全边界：收到 hello.serverProof 并通过 SPKI 钉扎校验后才标记在线，失败即断开。
  * 并发：单例管理多设备连接，重连采用指数退避并结合网络/信标唤醒，20s ping、45s 入站超时。
+ * 时钟同步：认证通过后周期交换 clock.sync / clock.sync.ack 四时间戳，估算时钟偏移与最小往返时延。
+ * 事件补拉：上线后按本地游标调用 GET /v1/events 增量补拉 offer_changed / message.new 事件，
+ * 实时帧与补拉结果共用事件 ID 去重，message.new 记录入站消息并回执 message.ack。
  * 生命周期：回到后台且无进行中传输时挂起连接，前台恢复后按自动连接策略重建。
  */
 import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection as netConnection, http, webSocket } from '@kit.NetworkKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { util } from '@kit.ArkTS';
 import { loadStoredPairingByDevice, setPairingFilesDir, StoredPairing } from '../pairing/PairingAsset';
-import { pairedTransferRequest } from '../pairing/PairingConnection';
+import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import {
   acquireWsTicket,
   AuthUnauthorizedError,
@@ -29,8 +35,31 @@ import {
   updatePairedComputerEndpoint,
   updatePairedComputerMeta
 } from './DeviceSettingsStore';
+import {
+  flushPendingMessages,
+  InboundComputerMessage,
+  loadLastEventSeq,
+  MessageContentKind,
+  recordInboundComputerMessage,
+  resetDeviceEventSync,
+  saveLastEventSeq,
+  tryMarkEventIdSeen
+} from '../messages/MessageClient';
 import { isWindowsEndpoint } from '../pairing/PairingCode';
 import { localPhoneDisplayName } from './PairRequestClient';
+
+interface ControlEventPayload {
+  active?: boolean;
+  offerId?: string;
+  fileName?: string;
+  size?: number;
+  messageId?: string;
+  kind?: string;
+  title?: string;
+  content?: string;
+  createdAtMs?: number;
+  senderName?: string;
+}
 
 interface ControlInboundFrame {
   type: string;
@@ -47,6 +76,55 @@ interface ControlInboundFrame {
   autoScanEnabled?: boolean;
   serverPublicKey?: string;
   serverProof?: string;
+  v?: number;
+  seq?: number;
+  id?: string;
+  latestSeq?: number;
+  payload?: ControlEventPayload;
+  t1?: number;
+  t2?: number;
+  t3?: number;
+}
+
+interface ServerEventItem {
+  v?: number;
+  seq?: number;
+  id?: string;
+  type?: string;
+  ts?: number;
+  payload?: ControlEventPayload;
+}
+
+interface EventsQueryResponse {
+  deviceId?: string;
+  afterSeq?: number;
+  latestSeq?: number;
+  truncated?: boolean;
+  events?: ServerEventItem[];
+}
+
+interface ControlMessageAckFrame {
+  type: string;
+  messageId: string;
+  seq: number;
+}
+
+interface ControlClockSyncFrame {
+  type: string;
+  t1: number;
+}
+
+interface ClockSample {
+  rttUs: number;
+  offsetUs: number;
+  syncedAtMs: number;
+}
+
+export interface ClockSyncSnapshot {
+  sampleCount: number;
+  offsetUs: number;
+  minRttUs: number;
+  lastSyncedAtMs: number;
 }
 
 interface ControlPingFrame {
@@ -89,12 +167,20 @@ const openTimeoutMs = 5000;
 const inboundTimeoutMs = 45000;
 const minBackoffMs = 1000;
 const maxBackoffMs = 30000;
+const clockSyncIntervalMs = 5000;
+const maxClockSamples = 8;
+const maxMemoryEventIds = 64;
+/** 消息模块的事件游标首选项名与键前缀：游标回退时需直接写存储（常规保存接口仅允许前进）。 */
+const messageEventsPrefName = 'hongchuang-link-messages';
+const lastEventSeqKeyPrefix = 'last-seq-';
+const emptyEventPayload: ControlEventPayload = {};
 
 class ControlConnection {
   readonly deviceId: string;
   readonly socket: webSocket.WebSocket;
   deviceName: string = '';
   pingTimer: number = -1;
+  clockTimer: number = -1;
   closed: boolean = false;
   lastInboundMs: number = Date.now();
   expectedPin: string = '';
@@ -102,6 +188,7 @@ class ControlConnection {
   serverNonce: Uint8Array = new Uint8Array(0);
   authenticated: boolean = false;
   isAutoConnect: boolean = false;
+  clockSamples: ClockSample[] = [];
   onAuthenticated: (() => void) | undefined = undefined;
   onAuthFailed: (() => void) | undefined = undefined;
 
@@ -131,6 +218,9 @@ export class ControlChannelManager {
   private backgroundSuspended: boolean = false;
   private context: common.Context | undefined = undefined;
   private readonly lastWakeMs: Map<string, number> = new Map<string, number>();
+  private readonly clockSnapshots: Map<string, ClockSyncSnapshot> = new Map<string, ClockSyncSnapshot>();
+  private readonly recentEventIdsByDevice: Map<string, string[]> = new Map<string, string[]>();
+  private readonly eventSyncingDevices: Set<string> = new Set<string>();
 
   static shared(): ControlChannelManager {
     if (ControlChannelManager.instance === undefined) {
@@ -141,6 +231,10 @@ export class ControlChannelManager {
 
   isComputerOnline(deviceId: string): boolean {
     return this.online.get(deviceId) === true;
+  }
+
+  getClockSyncSnapshot(deviceId: string): ClockSyncSnapshot | undefined {
+    return this.clockSnapshots.get(deviceId);
   }
 
   onOnlineChanged(listener: OnlineListener): void {
@@ -195,8 +289,24 @@ export class ControlChannelManager {
     return '-----BEGIN CERTIFICATE-----\n' + lines.join('\n') + '\n-----END CERTIFICATE-----\n';
   }
 
-  private writeCa(context: common.Context, deviceId: string, caDer: string): string {
-    const caPath = context.filesDir + '/control-ca-' + deviceId + '.pem';
+  private async computeCaHash12(caDer: string): Promise<string> {
+    const md: cryptoFramework.Md = cryptoFramework.createMd('SHA256');
+    const input: cryptoFramework.DataBlob = {
+      data: new util.TextEncoder().encodeInto(caDer.replace(/\s/g, ''))
+    };
+    md.updateSync(input);
+    const digest: cryptoFramework.DataBlob = md.digestSync();
+    let hex = '';
+    for (let index = 0; index < 6 && index < digest.data.length; index++) {
+      const value = digest.data[index];
+      hex += value < 16 ? '0' + value.toString(16) : value.toString(16);
+    }
+    return hex;
+  }
+
+  private async writeCa(context: common.Context, deviceId: string, caDer: string): Promise<string> {
+    const caHash12 = await this.computeCaHash12(caDer);
+    const caPath = context.filesDir + '/control-ca-' + deviceId + '-' + caHash12 + '.pem';
     const file = fileIo.openSync(caPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
     try {
       fileIo.writeSync(file.fd, this.caPem(caDer));
@@ -243,6 +353,8 @@ export class ControlChannelManager {
           this.notifyOnline(deviceId, false);
           await markPairedComputerNeedsRepairing(context, deviceId, true).catch(() => {
           });
+          resetDeviceEventSync(context, deviceId).catch(() => {
+          });
           this.notifyRevoked(deviceId);
           return 'revoked';
         }
@@ -250,7 +362,7 @@ export class ControlChannelManager {
       }
       let caPath = '';
       try {
-        caPath = this.writeCa(context, deviceId, pairing.caDer);
+        caPath = await this.writeCa(context, deviceId, pairing.caDer);
       } catch (_) {
         return 'unreachable';
       }
@@ -358,6 +470,50 @@ export class ControlChannelManager {
     });
   }
 
+  private sendClockSync(connection: ControlConnection): void {
+    if (connection.closed || !connection.authenticated) {
+      return;
+    }
+    const frame: ControlClockSyncFrame = { type: 'clock.sync', t1: Date.now() * 1000 };
+    connection.socket.send(JSON.stringify(frame)).catch(() => {
+    });
+  }
+
+  private handleClockSyncAck(deviceId: string, frame: ControlInboundFrame,
+    activeConn: ControlConnection): void {
+    if (typeof frame.t1 !== 'number' || typeof frame.t2 !== 'number' || typeof frame.t3 !== 'number') {
+      return;
+    }
+    const t4: number = Date.now() * 1000;
+    const rttUs: number = Math.max(0, (t4 - frame.t1) - (frame.t3 - frame.t2));
+    const offsetUs: number = Math.trunc(((frame.t2 - frame.t1) + (frame.t3 - t4)) / 2);
+    const sample: ClockSample = { rttUs: rttUs, offsetUs: offsetUs, syncedAtMs: Date.now() };
+    activeConn.clockSamples.push(sample);
+    while (activeConn.clockSamples.length > maxClockSamples) {
+      activeConn.clockSamples.shift();
+    }
+    let best: ClockSample | undefined = undefined;
+    for (let index = 0; index < activeConn.clockSamples.length; index++) {
+      const current: ClockSample = activeConn.clockSamples[index];
+      if (best === undefined || current.rttUs < best.rttUs) {
+        best = current;
+      }
+    }
+    if (best === undefined) {
+      return;
+    }
+    const snapshot: ClockSyncSnapshot = {
+      sampleCount: activeConn.clockSamples.length,
+      offsetUs: best.offsetUs,
+      minRttUs: best.rttUs,
+      lastSyncedAtMs: Date.now()
+    };
+    this.clockSnapshots.set(deviceId, snapshot);
+    if (this.online.get(deviceId) === true) {
+      this.notifyOnline(deviceId, true);
+    }
+  }
+
   private handleFrame(deviceId: string, data: string | ArrayBuffer): void {
     if (typeof data !== 'string') {
       return;
@@ -386,9 +542,21 @@ export class ControlChannelManager {
     if (frame.type === 'pong') {
       return;
     }
-    if (frame.type === 'offer_changed') {
-      this.handleOfferChangedFrame(deviceId, frame, activeConn);
-    } else if (frame.type === 'preferences') {
+    if (frame.type === 'clock.sync.ack') {
+      this.handleClockSyncAck(deviceId, frame, activeConn);
+      return;
+    }
+    if (frame.type === 'offer_changed' || frame.type === 'message.new') {
+      const context = this.context;
+      if (context !== undefined) {
+        this.processRealtimeEvent(context, deviceId, frame).catch(() => {
+        });
+      } else if (frame.type === 'offer_changed') {
+        this.handleOfferChangedFrame(deviceId, this.mergeFramePayload(frame));
+      }
+      return;
+    }
+    if (frame.type === 'preferences') {
       this.handlePreferencesFrame(frame).catch(() => {
       });
     } else if (frame.type === 'revoked') {
@@ -406,6 +574,8 @@ export class ControlChannelManager {
       }
       if (this.context !== undefined) {
         markPairedComputerNeedsRepairing(this.context, deviceId, true).catch(() => {
+        });
+        resetDeviceEventSync(this.context, deviceId).catch(() => {
         });
       }
       this.notifyRevoked(deviceId);
@@ -455,6 +625,20 @@ export class ControlChannelManager {
         }, pingIntervalMs);
       }
       this.notifyOnlineTransition(deviceId, activeConn.deviceName, true, activeConn.isAutoConnect);
+      this.sendClockSync(activeConn);
+      if (activeConn.clockTimer < 0) {
+        activeConn.clockTimer = setInterval(() => {
+          this.sendClockSync(activeConn);
+        }, clockSyncIntervalMs);
+      }
+      const syncContext = this.context;
+      if (syncContext !== undefined) {
+        this.syncMissedEventsOnConnect(syncContext, deviceId,
+          typeof frame.latestSeq === 'number' ? frame.latestSeq : 0).catch(() => {
+          });
+        flushPendingMessages(syncContext, deviceId).catch(() => {
+        });
+      }
       if (activeConn.onAuthenticated !== undefined) {
         activeConn.onAuthenticated();
       }
@@ -477,18 +661,120 @@ export class ControlChannelManager {
     });
   }
 
-  private handleOfferChangedFrame(deviceId: string, frame: ControlInboundFrame,
-    activeConn: ControlConnection | undefined): void {
+  private handleOfferChangedFrame(deviceId: string, payload: ControlEventPayload): void {
+    const activeConn = this.connections.get(deviceId);
     const notice: ControlOfferNotice = {
       deviceId: deviceId,
-      deviceName: activeConn !== undefined ? activeConn.deviceName : 'Windows 电脑',
-      active: frame.active === true,
-      offerId: typeof frame.offerId === 'string' ? frame.offerId : '',
-      fileName: typeof frame.fileName === 'string' ? frame.fileName : '',
-      size: typeof frame.size === 'number' ? frame.size : 0
+      deviceName: activeConn !== undefined && activeConn.deviceName.length > 0 ?
+        activeConn.deviceName : 'Windows 电脑',
+      active: payload.active === true,
+      offerId: typeof payload.offerId === 'string' ? payload.offerId : '',
+      fileName: typeof payload.fileName === 'string' ? payload.fileName : '',
+      size: typeof payload.size === 'number' ? payload.size : 0
     };
     for (let index = 0; index < this.offerChangedListeners.length; index++) {
       this.offerChangedListeners[index](notice);
+    }
+  }
+
+  private mergeFramePayload(frame: ControlInboundFrame): ControlEventPayload {
+    const base: ControlEventPayload = frame.payload !== undefined ? frame.payload : emptyEventPayload;
+    const payload: ControlEventPayload = {
+      active: base.active !== undefined ? base.active : frame.active,
+      offerId: base.offerId !== undefined ? base.offerId : frame.offerId,
+      fileName: base.fileName !== undefined ? base.fileName : frame.fileName,
+      size: base.size !== undefined ? base.size : frame.size,
+      messageId: base.messageId,
+      kind: base.kind,
+      title: base.title,
+      content: base.content,
+      createdAtMs: base.createdAtMs,
+      senderName: base.senderName
+    };
+    return payload;
+  }
+
+  private async processRealtimeEvent(context: common.Context, deviceId: string,
+    frame: ControlInboundFrame): Promise<void> {
+    const eventId: string = typeof frame.id === 'string' ? frame.id : '';
+    const eventSeq: number = typeof frame.seq === 'number' ? frame.seq : 0;
+    await this.processServerEvent(context, deviceId, frame.type, eventId, eventSeq,
+      this.mergeFramePayload(frame));
+  }
+
+  private async processServerEvent(context: common.Context, deviceId: string, eventType: string,
+    eventId: string, eventSeq: number, payload: ControlEventPayload): Promise<void> {
+    if (eventId.length > 0) {
+      const memory: string[] | undefined = this.recentEventIdsByDevice.get(deviceId);
+      if (memory !== undefined && memory.indexOf(eventId) >= 0) {
+        await this.advanceEventCursor(context, deviceId, eventSeq);
+        return;
+      }
+      const firstSeen: boolean = await tryMarkEventIdSeen(context, deviceId, eventId);
+      this.rememberRecentEventId(deviceId, eventId);
+      if (!firstSeen) {
+        await this.advanceEventCursor(context, deviceId, eventSeq);
+        return;
+      }
+    }
+    if (eventType === 'offer_changed') {
+      this.handleOfferChangedFrame(deviceId, payload);
+    } else if (eventType === 'message.new') {
+      await this.handleMessageNewEvent(context, deviceId, payload, eventSeq);
+    }
+    await this.advanceEventCursor(context, deviceId, eventSeq);
+  }
+
+  private async handleMessageNewEvent(context: common.Context, deviceId: string,
+    payload: ControlEventPayload, eventSeq: number): Promise<void> {
+    const messageId: string = typeof payload.messageId === 'string' ? payload.messageId : '';
+    const content: string = typeof payload.content === 'string' ? payload.content : '';
+    if (messageId.length === 0 || content.length === 0) {
+      return;
+    }
+    const kind: MessageContentKind = payload.kind === 'link' ? 'link' : 'text';
+    const title: string = typeof payload.title === 'string' ? payload.title : '';
+    const createdAtMs: number = typeof payload.createdAtMs === 'number' ? payload.createdAtMs : Date.now();
+    const namedConn = this.connections.get(deviceId);
+    const senderName: string = typeof payload.senderName === 'string' && payload.senderName.length > 0 ?
+      payload.senderName :
+      (namedConn !== undefined && namedConn.deviceName.length > 0 ? namedConn.deviceName : 'Windows 电脑');
+    const msg: InboundComputerMessage = {
+      messageId: messageId,
+      deviceId: deviceId,
+      deviceName: senderName,
+      kind: kind,
+      title: title,
+      content: content,
+      createdAtMs: createdAtMs,
+      seq: eventSeq
+    };
+    await recordInboundComputerMessage(context, msg);
+    const ackConn = this.connections.get(deviceId);
+    if (ackConn !== undefined && ackConn.authenticated && !ackConn.closed) {
+      const ack: ControlMessageAckFrame = { type: 'message.ack', messageId: messageId, seq: eventSeq };
+      ackConn.socket.send(JSON.stringify(ack)).catch(() => {
+      });
+    }
+  }
+
+  private async advanceEventCursor(context: common.Context, deviceId: string, seq: number): Promise<void> {
+    if (seq > 0) {
+      await saveLastEventSeq(context, deviceId, seq);
+    }
+  }
+
+  private rememberRecentEventId(deviceId: string, eventId: string): void {
+    let memory: string[] | undefined = this.recentEventIdsByDevice.get(deviceId);
+    if (memory === undefined) {
+      memory = [];
+      this.recentEventIdsByDevice.set(deviceId, memory);
+    }
+    if (memory.indexOf(eventId) < 0) {
+      memory.push(eventId);
+    }
+    while (memory.length > maxMemoryEventIds) {
+      memory.shift();
     }
   }
 
@@ -512,6 +798,73 @@ export class ControlChannelManager {
     });
   }
 
+  private async syncMissedEventsOnConnect(context: common.Context, deviceId: string,
+    helloLatestSeq: number): Promise<void> {
+    if (this.eventSyncingDevices.has(deviceId)) {
+      return;
+    }
+    this.eventSyncingDevices.add(deviceId);
+    try {
+      const pairing: StoredPairing | undefined = await loadStoredPairingByDevice(deviceId);
+      if (pairing === undefined) {
+        return;
+      }
+      let cursor: number = await loadLastEventSeq(context, deviceId);
+      if (helloLatestSeq > 0 && cursor > helloLatestSeq) {
+        // 服务端重启后事件序号会从 1 重新编号：本地游标越过新序列时归零重拉，避免漏掉新事件
+        cursor = 0;
+        await this.resetEventCursorToZero(context, deviceId).catch(() => {
+        });
+      }
+      for (let page = 0; page < 4; page++) {
+        let response: PairedResponse;
+        try {
+          response = await pairedTransferRequest(pairing, http.RequestMethod.GET,
+            '/v1/events?after=' + String(cursor) + '&limit=100', undefined, 6000, 0);
+        } catch (_) {
+          return;
+        }
+        if (response.responseCode !== 200 || typeof response.result !== 'string') {
+          return;
+        }
+        let parsed: EventsQueryResponse | null = null;
+        try {
+          parsed = JSON.parse(response.result) as EventsQueryResponse | null;
+        } catch (_) {
+          return;
+        }
+        if (parsed === null || parsed.events === undefined || !Array.isArray(parsed.events)) {
+          return;
+        }
+        const events: ServerEventItem[] = parsed.events;
+        const latestSeq: number = typeof parsed.latestSeq === 'number' ? parsed.latestSeq : cursor;
+        for (let index = 0; index < events.length; index++) {
+          const item: ServerEventItem = events[index];
+          const itemPayload: ControlEventPayload = item.payload !== undefined ? item.payload : emptyEventPayload;
+          await this.processServerEvent(context, deviceId,
+            typeof item.type === 'string' ? item.type : '',
+            typeof item.id === 'string' ? item.id : '',
+            typeof item.seq === 'number' ? item.seq : 0, itemPayload);
+          if (typeof item.seq === 'number' && item.seq > cursor) {
+            cursor = item.seq;
+          }
+        }
+        if (events.length < 100 || cursor >= latestSeq) {
+          return;
+        }
+      }
+    } finally {
+      this.eventSyncingDevices.delete(deviceId);
+    }
+  }
+
+  private async resetEventCursorToZero(context: common.Context, deviceId: string): Promise<void> {
+    const options: preferences.Options = { name: messageEventsPrefName };
+    const store: preferences.Preferences = await preferences.getPreferences(context, options);
+    await store.put(lastEventSeqKeyPrefix + deviceId, 0);
+    await store.flush();
+  }
+
   private teardown(connection: ControlConnection, suppressTransition: boolean = false,
     suppressReconnect: boolean = false): void {
     if (connection.closed) {
@@ -521,6 +874,10 @@ export class ControlChannelManager {
     if (connection.pingTimer >= 0) {
       clearInterval(connection.pingTimer);
       connection.pingTimer = -1;
+    }
+    if (connection.clockTimer >= 0) {
+      clearInterval(connection.clockTimer);
+      connection.clockTimer = -1;
     }
     const current = this.connections.get(connection.deviceId);
     if (current === connection) {

@@ -2,10 +2,32 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { setPairingFilesDir } from '../pairing/PairingAsset';
+import { setAbilityInBackground } from '../services/BackgroundTransferService';
+import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
+import { captureIncomingShareWant, notifyAbilityForeground } from '../services/SystemShareBridge';
 
 export default class EntryAbility extends UIAbility {
-  onCreate(_want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     setPairingFilesDir(this.context.filesDir);
+    setAbilityInBackground(false);
+    captureIncomingShareWant(want).catch(() => {});
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    setPairingFilesDir(this.context.filesDir);
+    setAbilityInBackground(false);
+    captureIncomingShareWant(want).catch(() => {});
+  }
+
+  onForeground(): void {
+    setAbilityInBackground(false);
+    notifyAbilityForeground();
+  }
+
+  onBackground(): void {
+    setAbilityInBackground(true);
+    stopDiscoveryResponder();
+    suspendControlForBackground();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

@@ -1,20 +1,55 @@
 import { common } from '@kit.AbilityKit';
 import { AutoConnectOption, createAutoConnectOptions, SendDraft } from '../model/FrontendModels';
+import { InboundComputerMessage } from '../messages/MessageClient';
 import {
   AutoConnectMode,
   loadDiscoveryPreferences,
   saveDiscoveryPreferences
 } from '../services/DiscoveryUiBridge';
 
+function formatInboundTime(ms: number): string {
+  const date = new Date(ms);
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const monthText = month < 10 ? '0' + String(month) : String(month);
+  const dayText = day < 10 ? '0' + String(day) : String(day);
+  const hourText = hours < 10 ? '0' + String(hours) : String(hours);
+  const minuteText = minutes < 10 ? '0' + String(minutes) : String(minutes);
+  return monthText + '-' + dayText + ' ' + hourText + ':' + minuteText;
+}
+
 @Component
 export struct SendConfirmView {
   @Link draft: SendDraft;
   @Prop hasPairing: boolean = false;
   @Prop pairedEndpoint: string = '';
+  @Prop pairedDeviceId: string = '';
+  @Prop pendingQueueCount: number = 0;
+  @Prop inboundMessages: InboundComputerMessage[] = [];
+  @Prop clockSyncSummary: string = '';
   onPasteSuccess: () => void = () => {};
   onPasteDeny: () => void = () => {};
   onSendDraft: () => void = () => {};
   onClearDraft: () => void = () => {};
+  onRetryQueue: () => void = () => {};
+  onClearQueue: () => void = () => {};
+  onCopyInbound: (content: string) => void = () => {};
+  onClearInbound: () => void = () => {};
+
+  private draftStatusColor(): string {
+    if (this.draft.sendStatus === 'failed') {
+      return '#D93026';
+    }
+    if (this.draft.sendStatus === 'sent') {
+      return '#15803D';
+    }
+    if (this.draft.sendStatus === 'queued') {
+      return '#D97706';
+    }
+    return '#0A59F7';
+  }
 
   build() {
     Column({ space: 12 }) {
@@ -22,7 +57,20 @@ export struct SendConfirmView {
         .fontSize(14)
         .fontColor(this.hasPairing ? '#333333' : '#D93026')
         .width('100%')
+      if (this.hasPairing && this.pairedDeviceId.length > 0) {
+        Text('设备 ID：' + this.pairedDeviceId)
+          .fontSize(11)
+          .fontColor('#999999')
+          .width('100%')
+      }
+      if (this.clockSyncSummary.length > 0) {
+        Text(this.clockSyncSummary)
+          .fontSize(11)
+          .fontColor('#999999')
+          .width('100%')
+      }
       PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+        .id('send-confirm-paste')
         .padding({ left: 16, right: 16, top: 10, bottom: 10 })
         .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
           if (result === PasteButtonOnClickResult.SUCCESS) {
@@ -38,14 +86,18 @@ export struct SendConfirmView {
           Text('大小：' + this.draft.sizeText).fontSize(12).fontColor('#999999').width('100%')
         }
         TextArea({ text: this.draft.content, placeholder: '在此输入或编辑要发送的文本内容' })
+          .id('send-confirm-input')
           .fontSize(13)
           .height(90)
           .width('100%')
-          .onChange((value: string) => { this.draft.content = value; })
+          .onChange((value: string) => {
+            this.draft.content = value;
+            this.draft.sendStatus = value.trim().length > 0 ? 'ready' : 'empty';
+          })
         if (this.draft.statusMessage.length > 0) {
           Text(this.draft.statusMessage)
             .fontSize(12)
-            .fontColor(this.draft.sendStatus === 'failed' ? '#D93026' : '#0A59F7')
+            .fontColor(this.draftStatusColor())
             .width('100%')
         }
       }
@@ -55,9 +107,104 @@ export struct SendConfirmView {
       .backgroundColor('#F7F8FA')
       Row({ space: 8 }) {
         Button('清空草稿').fontSize(13).layoutWeight(1).backgroundColor('#E8EAED').fontColor('#333333').onClick(() => { this.onClearDraft(); })
-        Button('确认发送').id('send-confirm-submit').fontSize(13).layoutWeight(1).onClick(() => { this.onSendDraft(); })
+        Button(this.draft.sendStatus === 'sending' ? '发送中…' : '确认发送')
+          .id('send-confirm-submit')
+          .fontSize(13)
+          .layoutWeight(1)
+          .enabled(this.draft.sendStatus !== 'sending')
+          .onClick(() => { this.onSendDraft(); })
       }
       .width('100%')
+      if (this.pendingQueueCount > 0) {
+        Row({ space: 8 }) {
+          Text('离线待发队列：' + String(this.pendingQueueCount) + ' 条消息等待送达（连接恢复后自动幂等重发）')
+            .fontSize(12)
+            .fontColor('#D97706')
+            .layoutWeight(1)
+          Button('立即重发')
+            .id('send-queue-flush')
+            .fontSize(11)
+            .height(28)
+            .backgroundColor('#FDEBD2')
+            .fontColor('#D97706')
+            .onClick(() => { this.onRetryQueue(); })
+          Button('清空队列')
+            .id('send-queue-clear')
+            .fontSize(11)
+            .height(28)
+            .backgroundColor('#FDE8E4')
+            .fontColor('#D93026')
+            .onClick(() => { this.onClearQueue(); })
+        }
+        .width('100%')
+        .padding(10)
+        .borderRadius(8)
+        .backgroundColor('#FEF6E7')
+      }
+      Column({ space: 8 }) {
+        Row() {
+          Text('电脑发来的文本与链接')
+            .fontSize(14)
+            .fontColor('#333333')
+            .layoutWeight(1)
+          if (this.inboundMessages.length > 0) {
+            Button('清空记录')
+              .id('inbound-msg-clear')
+              .fontSize(11)
+              .height(26)
+              .backgroundColor('#E8EAED')
+              .fontColor('#333333')
+              .onClick(() => { this.onClearInbound(); })
+          }
+        }
+        .width('100%')
+        if (this.inboundMessages.length === 0) {
+          Text('暂无电脑发来的消息。电脑端在收件箱发送的文本与链接（含后台期间离线消息）会自动补拉并显示在此处。')
+            .fontSize(12)
+            .fontColor('#999999')
+            .width('100%')
+        } else {
+          ForEach(this.inboundMessages, (item: InboundComputerMessage) => {
+            Column({ space: 6 }) {
+              Row({ space: 6 }) {
+                Text(item.kind === 'link' ? '链接' : '文本')
+                  .fontSize(10)
+                  .fontColor(item.kind === 'link' ? '#0A59F7' : '#5B6B82')
+                  .backgroundColor(item.kind === 'link' ? '#E8F1FF' : '#EEF2F7')
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(4)
+                Text(item.deviceName + ' · ' + formatInboundTime(item.createdAtMs))
+                  .fontSize(11)
+                  .fontColor('#999999')
+                  .layoutWeight(1)
+                Button('复制')
+                  .id('inbound-copy-' + item.messageId)
+                  .fontSize(11)
+                  .height(24)
+                  .backgroundColor('#E8EAED')
+                  .fontColor('#333333')
+                  .onClick(() => { this.onCopyInbound(item.content); })
+              }
+              .width('100%')
+              Text(item.content)
+                .fontSize(13)
+                .fontColor('#333333')
+                .width('100%')
+                .copyOption(CopyOptions.LocalDevice)
+            }
+            .width('100%')
+            .padding(8)
+            .borderRadius(8)
+            .backgroundColor('#FFFFFF')
+            .alignItems(HorizontalAlign.Start)
+          }, (item: InboundComputerMessage) => item.messageId)
+        }
+      }
+      .width('100%')
+      .padding(12)
+      .borderRadius(8)
+      .backgroundColor('#F7F8FA')
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .padding(12)

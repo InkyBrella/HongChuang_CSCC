@@ -1,7 +1,14 @@
+import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
+import {
+  beginTransferKeepAlive,
+  endTransferKeepAlive,
+  isAbilityInBackground,
+  updateTransferKeepAliveProgress
+} from '../services/BackgroundTransferService';
 import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest as uploadRequest } from '../pairing/PairingConnection';
 import { isUploadIdentifier, readUploadChunk, sha256ChunkHex, tryActivateReadPermission, UploadDraft, validTransferChunkSize } from './UploadFile';
@@ -113,13 +120,22 @@ async function openUpload(pairing: StoredPairing, draft: UploadDraft, remember?:
 }
 
 export async function sendUpload(draft: UploadDraft, progress: (committedOffset: number) => void,
-  remember: () => Promise<void>, traceChunks: boolean): Promise<string> {
+  remember: () => Promise<void>, traceChunks: boolean, context?: common.Context): Promise<string> {
   controlChannelManager().beginActiveTransfer();
+  if (context !== undefined) {
+    await beginTransferKeepAlive(context, '正在上传文件到电脑', draft.metadata.fileName);
+  }
   try {
     const pairing = await uploadConnection(draft.deviceId);
     let status = await openUpload(pairing, draft, remember);
     const path = `${uploadsPath}/${draft.uploadId}`;
     progress(status.committedOffset);
+    if (context !== undefined && draft.metadata.size > 0) {
+      const pct = Math.min(100, Math.floor((status.committedOffset * 100) / draft.metadata.size));
+      updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%')
+        .catch(() => {
+        });
+    }
     if (status.state === 'receiving' && status.committedOffset < draft.metadata.size) {
       let file: fileIo.File;
       await tryActivateReadPermission(draft.uri);
@@ -186,6 +202,12 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
             attempt += 1;
           }
           progress(status.committedOffset);
+          if (context !== undefined && draft.metadata.size > 0) {
+            const pct = Math.min(100, Math.floor((status.committedOffset * 100) / draft.metadata.size));
+            updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%')
+              .catch(() => {
+              });
+          }
         }
       } finally {
         await fileIo.close(file);
@@ -204,6 +226,12 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
     return status.fileName;
   } finally {
     controlChannelManager().endActiveTransfer();
+    if (context !== undefined) {
+      await endTransferKeepAlive(context);
+    }
+    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer()) {
+      controlChannelManager().suspendForBackground();
+    }
   }
 }
 
