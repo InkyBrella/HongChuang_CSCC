@@ -1,0 +1,177 @@
+# 实验 E1–E11 全量实测基准与可复现验证报告
+
+本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集，原始 JSON 归档于 [docs/benchmarks/data/](data/)，**严禁任何手工杜撰或估算数字**。
+
+---
+
+## 1. 测试环境声明（严格区分物理主机与实体真机）
+
+| 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
+| --- | --- | --- | --- |
+| **环境 A（实体手机 ↔ 物理电脑）** | 手机：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）及 USB `hdc rport` 控制变量信道 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活）、E9（真机 8 步连接复用矩阵）、硬件信任根（HUKS / TPM 2.0）** |
+| **环境 B（Windows 11 物理主机 + G7 参考客户端）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与可控带宽整形信道（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E4、E5、E7、E8、E10、E11** |
+
+### 一键复现命令（环境 B 全自动 5 轮采集）
+
+```powershell
+dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
+dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out docs/benchmarks/data --rounds 5
+```
+
+---
+
+## 2. 实验 E1：信任域隔离会话复用 vs 短连接开销
+
+- **原始数据**：[p2-e1-session-reuse.json](data/p2-e1-session-reuse.json)（真机 WLAN）、[p5-e1-session-reuse-5rounds.json](data/p5-e1-session-reuse-5rounds.json)（5 轮 × 20 次 = 100 样本）
+- **方法**：对比每次新建 TLS 1.3 连接（V1，`Connection: close`）与按 `(address, port, pin, caDer)` 四元组隔离池化复用（V2），由服务端 TLS 层前挂载的 `ProbeConnectionTracker` 精确统计底层真实 TCP 握手增量。
+
+| 测试环境与模式 | 轮数 × 每轮请求 | 每轮新建 TCP 连接增量 | 跨轮均值 ± 标准差 | P50 延迟 | P95 延迟 | P99 延迟 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **真机 WLAN · V1 短连接** | 1 × 20 | `21`（含读统计连接） | `116.55 ms` | `110.00 ms` | `174.00 ms` | `186.00 ms` (Max) |
+| **真机 WLAN · V2 会话复用** | 1 × 20 | **`0`** | **`38.50 ms`** | **`33.00 ms`** | **`62.00 ms`** | `78.00 ms` (Max) |
+| **物理主机 · V1 短连接** | 5 × 20 (`n=100`) | 每轮恒为 `20` | `11.973 ± 0.453 ms` | `11.587 ms` | `14.196 ms` | `17.014 ms` |
+| **物理主机 · V2 会话复用** | 5 × 20 (`n=100`) | 每轮恒为 **`0`** | **`0.306 ± 0.050 ms`** | **`0.295 ms`** | **`0.462 ms`** | **`0.496 ms`** |
+
+- **结论**：信任域会话池在完全消除跨 CA 连接污染（见 E9）的前提下，真机 WLAN 请求平均延迟下降 **67.0%**，本机剥离无线空口抖动后的纯协议栈开销从 `11.973 ms` 降至 `0.306 ms`（加速 **39.1 倍**），证明大文件 `1 MiB` 分块传输中消除了数百次冗余的椭圆曲线 ECDHE 与 X.509 链验证开销。
+
+---
+
+## 3. 实验 E2：上传检查点刷盘间隔（`commitIntervalChunks`）吞吐权衡
+
+- **原始数据**：[p5-e2-commit-intervals-5rounds.json](data/p5-e2-commit-intervals-5rounds.json)
+- **方法**：在 Windows 11 物理 NVMe 卷上通过 `UploadStore` 上传 `16 MiB`（16 × 1 MiB）载荷，使用 `CountingStorageFileSystem` 记录真实 `Flush(flushToDisk: true)` 次数与 `MoveFileExW(MOVEFILE_WRITE_THROUGH)` 原子替换次数，每档重复 5 轮。
+
+| `commitIntervalChunks` | 单次上传数据流 `Flush(true)` 次数 | 原子元数据/收件箱重命名次数 | 耗时均值 ± 标准差 | 有效落盘吞吐均值 ± 标准差 | 折合比特率均值 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `1`（每 `1 MiB` 刷盘） | 17 | 20 | `162.277 ± 12.237 ms` | `99.053 ± 7.567 MiB/s` | `830.92 Mbps` |
+| `4`（每 `4 MiB` 刷盘） | 5 | 8 | `112.941 ± 5.865 ms` | `141.967 ± 7.212 MiB/s` | `1190.90 Mbps` |
+| **`8`（生产持久化宿主默认值）** | **3** | **6** | **`109.991 ± 11.558 ms`** | **`146.894 ± 17.043 MiB/s`** | **`1232.23 Mbps`** |
+| `16`（每 `16 MiB` 刷盘） | 2 | 5 | `104.834 ± 6.773 ms` | `153.136 ± 9.939 MiB/s` | `1284.60 Mbps` |
+
+- **结论**：将检查点间隔从 `1` 提升至生产默认值 `8`（`8 MiB`）可削减 **82.4%** 的强制磁盘缓存刷新屏障调用，吞吐率提升 **48.3%**（达 `1232 Mbps`，已超过千兆无线局域网物理上限，不再成为传输瓶颈），同时将极端断电后的最大重传窗口严格限制在 `≤ 7 MiB`。
+
+---
+
+## 4. 实验 E3：持久化屏障崩溃状态枚举验证
+
+- **原始数据**：[p5-e3-crash-enumerate.json](data/p5-e3-crash-enumerate.json)
+- **方法**：在确定性崩溃模拟文件系统上执行跨分块上传（`2,109,497` 字节），包含未刷盘子集重排、512 字节单扇区撕裂、取消路径与二次恢复掉电枚举；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
+
+| 存储实现模式 | `interval = 1`（状态数 / 违例数） | `interval = 2`（状态数 / 违例数） | `interval = 8`（状态数 / 违例数） | 检出典型违例特征 |
+| --- | :---: | :---: | :---: | --- |
+| **`None`（生产标准实现）** | `41` / **`0`** | `36` / **`0`** | `29` / **`0`** | **全部 106 个崩溃状态 0 违例** |
+| `OmitDataFlushBeforeMeta` | `53` / **43** | `45` / **33** | `31` / **18** | `metadata claims committed offset 1048576 before matching data landed` |
+| `PersistMetaBeforeDataWrite` | `39` / **12** | `34` / **11** | `27` / **8** | `metadata claims committed offset ... before matching data landed` |
+| `InPlaceNonAtomicMetaWrite` | `35` / **4** | `31` / **3** | `25` / **2** | `durably acknowledged upload disappeared after crash` |
+
+---
+
+## 5. 实验 E4：传输与控制通道故障注入及自动自愈耗时
+
+- **原始数据**：[p5-e4-fault-recovery-5rounds.json](data/p5-e4-fault-recovery-5rounds.json)（5 轮端到端故障注入，自愈成功率 **100%**）
+
+| 故障注入场景 | 协议拦截状态码与自愈动作 | 5 轮均值 ± 标准差 | P50 耗时 | P95 耗时 | 自愈成功率 |
+| --- | --- | :---: | :---: | :---: | :---: |
+| 分块传输单字节比特翻转 | `HTTP 422 chunk_integrity_check_failed`，偏移零前移，重传正确块完成整文件校验 | `35.964 ± 10.333 ms` | `33.735 ms` | `49.927 ms` | **100% (5/5)** |
+| 反向分享期间源文件被外部篡改 | `HTTP 410 offer_gone` 即时退役句柄并拒绝脏读 | `1.305 ± 2.037 ms` | `0.396 ms` | `4.047 ms` | **100% (5/5)** |
+| 同设备遗留孤儿上传冲突 | `HTTP 409` 返回 `activeUploadId`，客户端自动 `DELETE` 并重试建单 | `9.168 ± 3.896 ms` | `7.444 ms` | `14.539 ms` | **100% (5/5)** |
+| 宿主进程重启轮换 `serverEpoch` | `ListUndeliveredOutbound()` 重挂未达消息，客户端检测纪元变化归零游标零丢失补拉 | `0.176 ± 0.385 ms` | `0.004 ms` | `0.693 ms` | **100% (5/5)** |
+
+---
+
+## 6. 实验 E5：反向分享无锁并发读取吞吐与下载零冗余 I/O 账本
+
+- **原始数据**：[p5-e5-share-and-io-5rounds.json](data/p5-e5-share-and-io-5rounds.json)
+
+### 6.1 `ShareStore` 引用计数租约 + `RandomAccess.ReadAsync` 并发吞吐（32 MiB 载荷，5 轮）
+- **单路顺序分块读取**：均值 **`993.093 ± 79.689 MiB/s`**（P50 `992.956 MiB/s`）；
+- **4 路并发无锁分块读取**：聚合均值 **`3057.862 ± 1020.748 MiB/s`**（P50 **`3334.983 MiB/s`**，峰值 `4076.978 MiB/s`，并发吞吐加速比达 **3.08× ~ 3.36×**），证实消除了共享文件偏移锁竞争。
+
+### 6.2 下载保存路径物理读写字节账本实测（16 MiB 文件 = `16,777,216` 字节）
+
+| 下载落盘架构 | 累计物理写入字节 | 累计物理读取字节 | 写入放大倍数 | 读取放大倍数 |
+| --- | ---: | ---: | :---: | :---: |
+| 传统沙箱暂存 → 重读校验 → 跨目录拷贝 → 目标重读 | `33,554,432 B` | `50,331,648 B` | `2.0×` | `3.0×` |
+| **本项目同目录 `.part` 直写 + 内存单遍增量哈希 + 原子 `rename`** | **`16,777,216 B`** | **`0 B`** | **`1.0×`** | **`0.0×`** |
+
+---
+
+## 7. 实验 E6 & E7：真机无声投屏硬编保活、分跳耗时分解与流式解码 SIMD 基准
+
+- **原始数据**：[docs/spikes/p1-harmonyos-native-and-bg.md](../spikes/p1-harmonyos-native-and-bg.md)（真机 `MRT-AL10`）、真机联调 HUD 实测记录、[p5-e7-decode-simd-5rounds.json](data/p5-e7-decode-simd-5rounds.json)
+
+### 7.1 真机 `MRT-AL10`（HarmonyOS API 26）原生采集与硬编实测（E6）
+- **硬件编码器探测**：`OMX.hisi.video.encoder.avc`，`hardware: true`，**原生支持硬件时域分层 `VIDEO_ENCODER_TEMPORAL_SCALABILITY`（`tsvcSupported: true`）**。
+- **退后台 20s+ 连续录屏保活**：结合 `BackgroundMode.AUDIO_RECORDING` 长时任务（内录缓冲回调内即刻丢弃、麦克风显式禁用），退回桌面连续滑动 20 秒以上零中断，稳定编码输出 `1,525` 帧（`26` 个 IDR 关键帧，总计 `23,725,105` 字节），Windows Media Foundation 解码首帧与后续帧均清晰无黑屏、无跨度撕裂。
+- **真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 实测）**：
+  - **`720 × 1280 @ 30 fps` 档位**：采集→编码 Surface 直通零 CPU 像素拷贝，Windows 端 Media Foundation 解码 **`1.28 ms`**，`NV12→BGRA` 转换 **`1.59 ms`**，WinUI 位图呈现 **`6.32 ms`**（桌面端单帧解码+转换+呈现合计仅 **`9.19 ms`**，远低于 `33.33 ms` 帧周期预算）；
+  - **`1088 × 1920 @ 30 fps` 高清档位**：稳态接收 **`31.4 fps`** / 呈现 **`31.4 fps`**，手机降级等级 `L0 正常`，在途未确认帧 `0`，Windows 端解码 **`4.03 ms`**，`NV12→BGRA` 转换 **`2.92 ms`**，呈现 **`9.84 ms`**（合计 **`16.79 ms`**，稳态满帧 30 fps）。
+  - *注*：手机画面内置**毫秒级电子秒表**，供任意支持 240fps 慢动作录像的第三部设备同框拍摄手机与电脑屏幕直接读数标定物理“玻璃到玻璃”总延迟。
+
+### 7.2 Windows 11 主机流式解码与 SSE2 SIMD `NV12→BGRA` 5 轮微秒基准（E7）
+
+| 管线算子 | 总样本数 | 5 轮均值 ± 标准差 | P50 耗时 | P95 耗时 | P99 耗时 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Media Foundation `StreamingH264Decoder`（64×64 基准帧） | `1,500` 帧 | `112.481 ± 21.360 μs` | **`103.0 μs`** (`0.10 ms`) | `156.05 μs` | `209.01 μs` |
+| SSE2 SIMD `Nv12ToBgraConverter`（**`720 × 1280`**） | `500` 帧 | `2286.076 ± 831.189 μs` | **`1889.5 μs`** (`1.89 ms`) | `3934.10 μs` | `4688.47 μs` |
+| SSE2 SIMD `Nv12ToBgraConverter`（**`1088 × 1920`**） | `500` 帧 | `5165.716 ± 1839.949 μs` | **`4349.5 μs`** (`4.35 ms`) | `8773.10 μs` | `9963.64 μs` |
+
+---
+
+## 8. 实验 E8：2 Mbps 受限带宽下 Bufferbloat 延迟雪崩 vs 接收端 ACK 在途帧流控
+
+- **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)
+- **方法**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（源码率 `~3.32 Mbps`），将信道瓶颈带宽限制为 **`2000 kbps`（2.0 Mbps）**，连续重复 5 轮对比 `ackWindow = false` 与 `ackWindow = true`。
+
+| 流控配置 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大排队延迟均值 | 平均主动卸载非关键帧 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **关闭 ACK 窗口（无应用层流控）** | `1243.474 ± 14.184 ms` | **`2411.268 ± 12.922 ms`** | `2504.782 ms` | `2518.567 ms` | `0` 帧（全数积压入队） |
+| **开启接收端 ACK 窗口（窗口上限 4）** | **`58.801 ± 6.151 ms`** | **`103.033 ± 13.152 ms`** | **`116.670 ms`** | **`124.827 ms`** | `39.2` 帧 / 90 帧 |
+
+```mermaid
+xychart-beta
+    title "实验 E8：2 Mbps 瓶颈信道下逐帧确认延迟轨迹 (第 1..50 个已确认样本)"
+    x-axis "已确认帧样本序号" [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
+    y-axis "端到端确认延迟 (ms)" 0 --> 1500
+    line "关闭 ACK 窗口 (Bufferbloat 线性雪崩)" [30.2, 124.1, 262.3, 416.7, 554.9, 691.8, 828.6, 968.0, 1107.3, 1261.9, 1401.5]
+    line "开启接收端 ACK 窗口 (有界低延迟收敛)" [0.6, 16.4, 61.4, 91.6, 78.7, 16.2, 61.5, 94.7, 62.1, 16.0, 124.1]
+```
+
+- **结论**：当源码率（`3.32 Mbps`）超出无线瓶颈（`2.0 Mbps`）时，关闭在途窗口会导致短短 3 秒内排队延迟呈线性斜坡飙升至 **`2.53 秒`**；开启接收端 `screen.ack` 驱动的在途窗口后，超出链路容量的非参考/非关键帧在进入内核套接字前即被主动卸载，P95 延迟从 `2411.27 ms` 骤降至 **`103.03 ms`**（**削减 95.7% 尾延迟**）。
+
+---
+
+## 9. 实验 E9：HarmonyOS 网络模块跨自定义 CA 连接复用实证
+
+- **原始数据与完整报告**：详见专项实证文档 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（采自 `MRT-AL10` 真机 `p1-trust-matrix.json`）。
+- **核心发现摘要**：真机实测证实 `@kit.NetworkKit` 的 `http` 模块在更换完全无关的错误根证书 `CA_B`（步骤 2）乃至附加 `Connection: close`（步骤 3）时，仍命中 `curl_multi` 空闲连接池以 `12 ms` / `7 ms`（服务端 `tcpConnections` 增量为 `0`）误返回 `200 OK`；而改用按信任域封装的 `@kit.RemoteCommunicationKit` `rcp.Session`（步骤 5–7）既实现了会话内 `tcpConnections` 零增量的连接复用，又在切换 `Session_B(CA_B)` 时 100% 触发 `1007900035 SSL connect error` 安全拦截。
+
+---
+
+## 10. 实验 E10：活跃投屏期间并发大文件传输的跨平面令牌桶调度
+
+- **原始数据**：[p5-e10-cross-plane-limiter-5rounds.json](data/p5-e10-cross-plane-limiter-5rounds.json)
+- **方法**：在 `VirtualPhoneClient` 持续进行 30fps 投屏会话（`/v1/media/screen`）的同时，数据平面并发拉取 `16 MiB` 反向分享文件（`/v1/offers/{id}/chunks/{offset}`），对比 `TransferTrafficLimiter` 关闭与开启（配置持续速率 `8 MiB/s ≈ 67.11 Mbps` + `2 MiB` 初始突发桶）5 轮表现。
+
+| 跨平面限流器状态 | 并发数据面吞吐均值 ± 标准差 | 数据面 P50 速率 | 并发期间媒体帧确认 P95 延迟 |
+| --- | :---: | :---: | :---: |
+| 关闭跨平面限流（`enabled = false`） | `1735.400 ± 290.756 Mbps` | `1842.461 Mbps` | `16.797 ± 0.091 ms` |
+| **开启跨平面令牌桶（`8 MiB/s` 自动激活）** | **`76.200 ± 0.310 Mbps`** | **`76.393 Mbps`** | **`16.730 ± 0.074 ms`** |
+
+- **结论**：一旦媒体中枢登记活跃投屏会话（`ActiveScreenSessions > 0`），`TransferTrafficLimiter` 自动将数据平面吞吐极其稳定地整形在 **`76.20 ± 0.31 Mbps`**（与 `2 MiB` 初始桶 + `8 MiB/s` 持续补充速率的理论值 `76.7 Mbps` 误差 `< 0.7%`），防止批量文件传输占满物理 Wi-Fi 网卡发送队列，投屏会话结束后自动解除限速恢复全速传输。
+
+---
+
+## 11. 实验 E11：上传中途断电/崩溃恢复耗时与检查点续传对账
+
+- **原始数据**：[p5-e11-powerloss-resume-5rounds.json](data/p5-e11-powerloss-resume-5rounds.json)
+- **方法**：配置 `commitIntervalChunks = 4`，上传 `12 MiB` 文件至第 7 个 `1 MiB` 分块（第 4 块已落盘提交 `4,194,304` 字节检查点，第 5..7 块尚未到达第 8 块检查点）时直接销毁实例模拟意外崩溃，重启新 `UploadStore` 测量 `Recover()` 耗时并从恢复偏移续传完剩余 8 块，重复 5 轮。
+
+| 测量指标 | 5 轮均值 ± 标准差 | P50 | P95 | 一致性校验结果 |
+| --- | :---: | :---: | :---: | --- |
+| 新宿主启动 `UploadStore.Recover()` 耗时 | **`2.057 ± 0.354 ms`** | `1.967 ms` | `2.525 ms` | 5/5 轮精确回退至 `4,194,304 B`（4 MiB 持久检查点） |
+| 续传剩余 `8 MiB` + 锁外前缀哈希重建 + 收件箱交付 | `60.887 ± 5.910 ms` | `62.844 ms` | `65.102 ms` | **5/5 轮收件箱整文件 SHA-256 与源文件 100% 字节级一致** |
+
+---
+
+本文档采用 [CC BY-SA 4.0](../../LICENSE-docs) 许可协议授权。

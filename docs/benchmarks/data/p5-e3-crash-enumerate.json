@@ -1,0 +1,144 @@
+{
+  "experiment": "E3-PersistenceBarrierCrashEnumeration",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:17:05.9229844+00:00"
+  },
+  "payloadBytes": 2109497,
+  "results": [
+    {
+      "mutation": "None",
+      "commitIntervalChunks": 1,
+      "statesChecked": 41,
+      "violations": 0,
+      "elapsedMs": 124.93,
+      "sampleViolations": []
+    },
+    {
+      "mutation": "None",
+      "commitIntervalChunks": 2,
+      "statesChecked": 36,
+      "violations": 0,
+      "elapsedMs": 100.677,
+      "sampleViolations": []
+    },
+    {
+      "mutation": "None",
+      "commitIntervalChunks": 8,
+      "statesChecked": 29,
+      "violations": 0,
+      "elapsedMs": 49.119,
+      "sampleViolations": []
+    },
+    {
+      "mutation": "OmitDataFlushBeforeMeta",
+      "commitIntervalChunks": 1,
+      "statesChecked": 53,
+      "violations": 43,
+      "elapsedMs": 14.439,
+      "sampleViolations": [
+        "state 10: metadata claims committed offset 1048576 before matching data landed",
+        "state 11: metadata claims committed offset 1048576 before matching data landed",
+        "state 12: metadata claims committed offset 1048576 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "OmitDataFlushBeforeMeta",
+      "commitIntervalChunks": 2,
+      "statesChecked": 45,
+      "violations": 33,
+      "elapsedMs": 8.714,
+      "sampleViolations": [
+        "state 13: metadata claims committed offset 2097152 before matching data landed",
+        "state 14: metadata claims committed offset 2097152 before matching data landed",
+        "state 15: metadata claims committed offset 2097152 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "OmitDataFlushBeforeMeta",
+      "commitIntervalChunks": 8,
+      "statesChecked": 31,
+      "violations": 18,
+      "elapsedMs": 5.097,
+      "sampleViolations": [
+        "state 14: metadata claims committed offset 2109497 before matching data landed",
+        "state 15: metadata claims committed offset 2109497 before matching data landed",
+        "state 16: metadata claims committed offset 2109497 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "PersistMetaBeforeDataWrite",
+      "commitIntervalChunks": 1,
+      "statesChecked": 39,
+      "violations": 12,
+      "elapsedMs": 47.737,
+      "sampleViolations": [
+        "state 8: metadata claims committed offset 1048576 before matching data landed",
+        "state 9: metadata claims committed offset 1048576 before matching data landed",
+        "state 10: metadata claims committed offset 1048576 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "PersistMetaBeforeDataWrite",
+      "commitIntervalChunks": 2,
+      "statesChecked": 34,
+      "violations": 11,
+      "elapsedMs": 47.304,
+      "sampleViolations": [
+        "state 8: metadata claims committed offset 2097152 before matching data landed",
+        "state 9: metadata claims committed offset 2097152 before matching data landed",
+        "state 10: metadata claims committed offset 2097152 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "PersistMetaBeforeDataWrite",
+      "commitIntervalChunks": 8,
+      "statesChecked": 27,
+      "violations": 8,
+      "elapsedMs": 25.937,
+      "sampleViolations": [
+        "state 8: metadata claims committed offset 2109497 before matching data landed",
+        "state 9: metadata claims committed offset 2109497 before matching data landed",
+        "state 10: metadata claims committed offset 2109497 before matching data landed"
+      ]
+    },
+    {
+      "mutation": "InPlaceNonAtomicMetaWrite",
+      "commitIntervalChunks": 1,
+      "statesChecked": 35,
+      "violations": 4,
+      "elapsedMs": 50.91,
+      "sampleViolations": [
+        "state 19: durably acknowledged upload disappeared after crash",
+        "state 26: durably acknowledged upload disappeared after crash",
+        "state 29: durably acknowledged upload disappeared after crash"
+      ]
+    },
+    {
+      "mutation": "InPlaceNonAtomicMetaWrite",
+      "commitIntervalChunks": 2,
+      "statesChecked": 31,
+      "violations": 3,
+      "elapsedMs": 40.75,
+      "sampleViolations": [
+        "state 22: durably acknowledged upload disappeared after crash",
+        "state 25: durably acknowledged upload disappeared after crash",
+        "state 30: durably acknowledged upload disappeared after crash"
+      ]
+    },
+    {
+      "mutation": "InPlaceNonAtomicMetaWrite",
+      "commitIntervalChunks": 8,
+      "statesChecked": 25,
+      "violations": 2,
+      "elapsedMs": 35.245,
+      "sampleViolations": [
+        "state 19: durably acknowledged upload disappeared after crash",
+        "state 24: durably acknowledged upload disappeared after crash"
+      ]
+    }
+  ]
+}

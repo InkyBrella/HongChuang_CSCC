@@ -1,0 +1,58 @@
+{
+  "experiment": "E2-UploadCommitIntervalTradeoff",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:17:05.3641184+00:00"
+  },
+  "rounds": 5,
+  "payloadBytes": 16777216,
+  "intervals": [
+    {
+      "commitIntervalChunks": 1,
+      "payloadMiB": 16,
+      "dataStreamFlushesPerUpload": 17,
+      "atomicMetaAndInboxMovesPerUpload": 20,
+      "elapsedMsMean": 162.277,
+      "elapsedMsStdDev": 12.237,
+      "throughputMiBpsMean": 99.053,
+      "throughputMiBpsStdDev": 7.567,
+      "throughputMbpsMean": 830.918
+    },
+    {
+      "commitIntervalChunks": 4,
+      "payloadMiB": 16,
+      "dataStreamFlushesPerUpload": 5,
+      "atomicMetaAndInboxMovesPerUpload": 8,
+      "elapsedMsMean": 112.941,
+      "elapsedMsStdDev": 5.865,
+      "throughputMiBpsMean": 141.967,
+      "throughputMiBpsStdDev": 7.212,
+      "throughputMbpsMean": 1190.903
+    },
+    {
+      "commitIntervalChunks": 8,
+      "payloadMiB": 16,
+      "dataStreamFlushesPerUpload": 3,
+      "atomicMetaAndInboxMovesPerUpload": 6,
+      "elapsedMsMean": 109.991,
+      "elapsedMsStdDev": 11.558,
+      "throughputMiBpsMean": 146.894,
+      "throughputMiBpsStdDev": 17.043,
+      "throughputMbpsMean": 1232.233
+    },
+    {
+      "commitIntervalChunks": 16,
+      "payloadMiB": 16,
+      "dataStreamFlushesPerUpload": 2,
+      "atomicMetaAndInboxMovesPerUpload": 5,
+      "elapsedMsMean": 104.834,
+      "elapsedMsStdDev": 6.773,
+      "throughputMiBpsMean": 153.136,
+      "throughputMiBpsStdDev": 9.939,
+      "throughputMbpsMean": 1284.595
+    }
+  ]
+}
