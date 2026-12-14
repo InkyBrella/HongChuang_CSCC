@@ -106,6 +106,7 @@
   "deviceId": "...",
   "autoConnectMode": "defaultOnly",
   "hasActiveOffer": false,
+  "serverEpoch": "9f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "latestSeq": 12,
   "serverPublicKey": "<Base64 服务端 SPKI DER>",
   "serverProof": "<Base64 服务端私钥对双向随机数的签名>",
@@ -143,22 +144,24 @@
 - **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
 - **顺应后台冻结策略与传输长时任务**：
   - 当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
-  - 当存在活跃的大文件上传或下载任务时，`BackgroundTransferService` 以引用计数方式申请 HarmonyOS `BackgroundMode.DATA_TRANSFER` 长时任务并以 800ms 节流刷新系统进度通知（`id: 2026`），确保退后台后传输不被系统 2 秒冻结机制中断；所有传输归零后立即释放长时任务，若此时应用仍处后台则顺势补执行 `suspendForBackground()` 挂起空闲控制通道。
+  - 当存在活跃的大文件上传、下载或无声屏幕投屏会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `["dataTransfer"]`、`["audioRecording"]` 或两者并存），采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流刷新传输进度并监听 `continuousTaskCancel` 系统取消事件；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
 
-### 3.4 每设备单调序号事件队列与离线补拉（`GET /v1/events`）
+### 3.4 每设备单调序号事件队列、服务端纪元与字节预算分页补拉（`GET /v1/events`）
 
-为解决手机退后台挂起或短暂断网期间错过服务端状态变更（如电脑发布/取消分享、电脑发来文本/链接消息）的问题，服务端 `EventLogStore` 为每台已配对设备维护独立的有界单调递增事件队列：
+为解决手机退后台挂起或短暂断网期间错过服务端状态变更（如电脑发布/取消分享、电脑发来文本/链接消息）的问题，服务端 `EventLogStore` 为每台已配对设备维护独立的有界单调递增事件队列，并每次启动生成随机 32 位十六进制纪元标识 `serverEpoch`：
 
 - **容量与编号**：每台设备独立从 `seq = 1` 单调递增，默认保留最近 **256 条**事件（`DefaultMaxEventsPerDevice = 256`）。广播类事件（如 `offer_changed`）在多台已配对设备间共享同一 32 位十六进制事件 `id`，但在各设备队列中拥有各自独立的连续 `seq`；私密单播事件（如 `message.new`）仅写入目标设备自身的队列。
-- **补拉请求**：`GET /v1/events?after=<afterSeq>&limit=<1..256>`（携带 `Authorization: Bearer <sessionToken>`，`after` 默认 `0`，`limit` 默认 `100`、上限 `256`；负数游标返回 `400 {"code":"invalid_cursor"}`，非法 `limit` 返回 `400 {"code":"invalid_limit"}`）。
+- **补拉请求与字节预算分页**：`GET /v1/events?after=<afterSeq>&limit=<1..256>&maxBytes=<>=1024>`（携带 `Authorization: Bearer <sessionToken>`，`after` 默认 `0`，`limit` 默认 `100`、上限 `256`，`maxBytes` 默认 **128 KiB（`131072` 字节）**）。服务端按估算 UTF-8 字节数累计装载事件（首条匹配事件无条件保底返回，超出预算或条数上限时置 `hasMore = true`），确保单次 HTTP JSON 响应安全低于鸿蒙客户端 `256 KiB` 接收缓冲上限。
 - **响应格式（`200 OK`）**：
 
 ```json
 {
   "deviceId": "Fsj_bYiLv_s3eZI43uKJIw",
+  "serverEpoch": "9f1e2d3c4b5a69788796a5b4c3d2e1f0",
   "afterSeq": 4,
   "latestSeq": 6,
   "truncated": false,
+  "hasMore": false,
   "events": [
     {
       "v": 1,
@@ -172,9 +175,9 @@
 }
 ```
 
-- **截断检测与服务端重启游标自愈**：
-  - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并返回当前窗口内全部留存事件。
-  - 若服务端进程重启（内存事件序号重新从 `1` 开始），客户端在收到 `hello.latestSeq` 时检测到本地持久化游标 `cursor > hello.latestSeq`，自动将本地游标归零后执行 `after=0` 重拉，并依靠本地持久化的最近 64 条 `seen-eids-<deviceId>` 事件 ID 集合对历史事件安全去重。
+- **截断检测与服务端重启纪元自愈**：
+  - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并按字节预算分页返回留存窗口事件。
+  - 当服务端进程重启时，新实例生成全新的 `serverEpoch`，并在启动阶段自动扫描持久化 `MessageStore` 中所有 `deliveredToPeer == false` 的离线 `pc_to_phone` 消息重新挂入对应设备的事件队列；客户端在收到 `hello.serverEpoch` 或 `/v1/events` 的 `serverEpoch` 变化时，**无论新序列号高低均立即将本地游标归零并清空旧纪元事件 ID 表**，循环跟随 `hasMore == true`（最多 32 页）从 `after=0` 完整补拉未送达事件。
 
 ---
 
