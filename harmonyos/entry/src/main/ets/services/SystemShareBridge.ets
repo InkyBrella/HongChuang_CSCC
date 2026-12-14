@@ -1,7 +1,14 @@
+/**
+ * @file 系统分享桥接：接收外部应用通过 ohos.want.action.sendData 分享的内容。
+ * 解析采用双路径：优先经 ShareKit 标准化记录读取，失败时回退到标准 Want
+ * 参数（uri / ability.params.stream / 各文本字段）兜底；结果分类为
+ * 文本/链接/文件后分发给订阅方。
+ */
 import { Want } from '@kit.AbilityKit';
 import { systemShare } from '@kit.ShareKit';
 import { classifyTextOrLink } from '../messages/MessageClient';
 
+/** 进入应用的分享内容载荷：已分类为文本/链接/文件。 */
 export interface IncomingSharePayload {
   payloadType: 'text' | 'link' | 'file';
   title: string;
@@ -24,6 +31,7 @@ let pendingShare: IncomingSharePayload | undefined = undefined;
 const shareListeners: IncomingShareListener[] = [];
 const foregroundListeners: ForegroundLifecycleListener[] = [];
 
+/** 订阅新的分享内容（含 Ability 存活期间经 onNewWant 进入的分享）。 */
 export function subscribeIncomingShare(cb: IncomingShareListener): void {
   shareListeners.push(cb);
 }
@@ -35,6 +43,7 @@ export function unsubscribeIncomingShare(cb: IncomingShareListener): void {
   }
 }
 
+/** 取出并清空待处理的分享载荷（供冷启动后首页主动消费）。 */
 export function consumePendingIncomingShare(): IncomingSharePayload | undefined {
   const payload: IncomingSharePayload | undefined = pendingShare;
   pendingShare = undefined;
@@ -104,6 +113,11 @@ function buildClassifiedPayload(title: string, content: string): IncomingSharePa
   return payload;
 }
 
+/**
+ * 解析进入的分享 Want：先走 ShareKit systemShare.getSharedData 路径提取
+ * 标准化记录，未命中时再按标准 Want 参数（uri / stream / 文本字段）兜底解析；
+ * 提取成功后缓存为待处理载荷并通知所有订阅者。
+ */
 export async function captureIncomingShareWant(want: Want): Promise<void> {
   if (want.action !== SHARE_SEND_ACTION && (want.uri === undefined || want.uri.length === 0) &&
     want.parameters === undefined) {

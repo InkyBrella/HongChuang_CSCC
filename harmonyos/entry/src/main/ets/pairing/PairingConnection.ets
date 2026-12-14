@@ -1,3 +1,9 @@
+/**
+ * @file 配对连接模块：承载配对码/二维码兑换与受信任设备的 HTTPS 请求。
+ * 请求经按 address:port|pin|caDer 完整信任域隔离的 LRU rcp.Session 连接池复用
+ * （见 TrustedDeviceSession），不同信任域互不复用，防止跨信任上下文污染；
+ * 受信任请求附带 Bearer 会话令牌，401 时自动刷新令牌重试一次。
+ */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
@@ -85,6 +91,7 @@ export function applyHttpsTrust(options: http.HttpRequestOptions, ca: string, pi
   options.certificatePinning = { publicKeyHash: pin, hashAlgorithm: 'SHA-256' };
 }
 
+/** 携带配对码兑换配对（无设备密钥模式）。 */
 export async function redeemPairing(invitation: PairingInvitation, clientInstanceId?: string,
   clientName?: string): Promise<PairedResponse> {
   const body: PairingRequest = { token: invitation.token };
@@ -98,6 +105,7 @@ export async function redeemPairing(invitation: PairingInvitation, clientInstanc
     JSON.stringify(body), 4000, 0);
 }
 
+/** 携带配对码与设备公钥兑换配对，返回服务端响应及本地保留的设备私钥。 */
 export async function redeemPairingWithKey(invitation: PairingInvitation, clientInstanceId?: string,
   clientName?: string): Promise<RedeemedPairingResult> {
   const keyPair = await generateDeviceKeyPair();
@@ -138,12 +146,17 @@ export function parseQrRedemptionPending(content: string): QrRedemptionPending |
   };
 }
 
+/** 轮询二维码兑换进度，直至服务端返回最终配对结果。 */
 export async function pollQrRedemption(invitation: PairingPreview, redemptionId: string,
   pollToken: string): Promise<PairedResponse> {
   return await secureRequest(invitation, 'GET', '/v1/pair/redemptions/' + encodeURIComponent(redemptionId),
     { 'X-Pair-Token': pollToken }, undefined, 4000, 0);
 }
 
+/**
+ * 受信任设备请求入口：携带 Bearer 会话令牌发起 HTTPS 请求，遇 401 自动
+ * 刷新令牌重试一次；底层连接经信任域隔离的会话池复用。
+ */
 export async function pairedTransferRequest(pairing: StoredPairing, method: http.RequestMethod, path: string,
   data?: string | ArrayBuffer, readTimeout: number = 15000, binaryLimit: number = 0,
   extraHeaders?: Record<string, string>): Promise<PairedResponse> {
@@ -186,6 +199,7 @@ export async function pairedTransferRequest(pairing: StoredPairing, method: http
   return response;
 }
 
+/** 关闭连接池内全部受信任会话（切换设备或清理状态时调用）。 */
 export function closeAllPooledSessions(): void {
   closeAllTrustedSessions();
 }

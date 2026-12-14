@@ -1,3 +1,11 @@
+/**
+ * @file 反向分享下载任务模块。
+ * 负责断点续传下载的草稿持久化与分块接收主流程：经
+ * DocumentPickerMode.DOWNLOAD 直写用户选择的专属下载目录，临时数据
+ * 落在最终文件同目录的 .part 文件中；下载时逐块校验分块 SHA-256 并
+ * 增量计算全文件 SHA-256 形成双层校验，完成后通过同目录原子 rename
+ * 落盘最终文件，实现零冗余拷贝。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -26,6 +34,9 @@ export interface DownloadControl {
   cancelled: boolean;
 }
 
+/**
+ * 从首选项加载下载草稿，并严格校验其与分享元数据的一致性。
+ */
 export async function loadDownloadDraft(context: common.Context, deviceId: string): Promise<DownloadDraft | undefined> {
   const storage = await preferences.getPreferences(context, { name: preferenceName });
   const saved = await storage.get(draftKey, '');
@@ -50,6 +61,9 @@ export async function loadDownloadDraft(context: common.Context, deviceId: strin
   return draft.deviceId === deviceId ? draft : undefined;
 }
 
+/**
+ * 持久化或清除下载草稿。
+ */
 export async function saveDownloadDraft(context: common.Context, draft: DownloadDraft | undefined): Promise<void> {
   const storage = await preferences.getPreferences(context, { name: preferenceName });
   if (draft === undefined) {
@@ -60,6 +74,9 @@ export async function saveDownloadDraft(context: common.Context, draft: Download
   await storage.flush();
 }
 
+/**
+ * 以下载模式唤起文档选择器，获取可直写的专属下载目录。
+ */
 export async function acquireDirectDownloadDirectory(context: common.Context): Promise<string | undefined> {
   try {
     const options = new picker.DocumentSaveOptions();
@@ -167,6 +184,10 @@ async function feedWholeDigest(md: cryptoFramework.Md, file: fileIo.File, endOff
   }
 }
 
+/**
+ * 分块接收主流程：复核分享、逐块哈希校验落盘、双层 SHA-256 验证，
+ * 直写目录下经同目录原子重命名产出最终文件。
+ */
 export async function receiveDownload(context: common.Context, draft: DownloadDraft, control: DownloadControl,
   progress: (offset: number) => void): Promise<string | undefined> {
   controlChannelManager().beginActiveTransfer();
@@ -269,6 +290,9 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
   }
 }
 
+/**
+ * 将校验通过的 .part 临时文件复制保存到用户指定位置。
+ */
 export async function saveDownloadedFile(context: common.Context, draft: DownloadDraft, uri: string): Promise<void> {
   const source = await fileIo.open(resolvePartPath(context, draft), fileIo.OpenMode.READ_ONLY);
   try {
@@ -298,6 +322,9 @@ export async function saveDownloadedFile(context: common.Context, draft: Downloa
   }
 }
 
+/**
+ * 清理 .part 临时文件并清除下载草稿。
+ */
 export async function clearDownload(context: common.Context, draft?: DownloadDraft): Promise<void> {
   const paths: string[] = [];
   if (draft !== undefined) {

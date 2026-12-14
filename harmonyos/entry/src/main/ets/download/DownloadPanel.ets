@@ -1,3 +1,8 @@
+/**
+ * @file 反向分享下载面板组件。
+ * 负责与 Windows 反向分享下载相关的完整交互：查找并展示分享元数据、
+ * 断点续传下载与进度反馈、取消与清理，以及完成后引导保存文件。
+ */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { DownloadOffer, findDownloadOffer, OfferChangedError } from './DownloadConnection';
@@ -19,6 +24,9 @@ function formatOfferBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB（${bytes} 字节）`;
 }
 
+/**
+ * 反向分享下载面板组件：管理分享查找、下载续传、校验与保存的界面状态与流程。
+ */
 @Component
 export struct DownloadPanel {
   @Prop @Watch('restoreDownload') deviceId: string = '';

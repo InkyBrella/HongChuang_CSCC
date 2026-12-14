@@ -1,3 +1,9 @@
+/**
+ * @file 屏幕投流模块（NAPI 原生实现）。
+ * 负责无声屏幕采集与硬件 TSVC 时间分层编码；编码帧封装 32 字节大端媒体头
+ * 后回调输出至 ArkTS 层，回调线程遵循零阻塞约束（仅做有界队列投递）；
+ * 支持运行中动态旋转与码控调节。
+ */
 #include <algorithm>
 #include <atomic>
 #include <chrono>

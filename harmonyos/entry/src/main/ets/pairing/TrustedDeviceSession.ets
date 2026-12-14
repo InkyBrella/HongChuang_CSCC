@@ -1,3 +1,9 @@
+/**
+ * @file 可信设备 HTTPS 会话池模块。
+ * 维护按完整信任域（端点 + CA 证书 + 公钥指纹）隔离的 rcp.Session LRU
+ * 会话池，供可信请求复用长连接；不同信任域的会话严格隔离，防止跨根 CA
+ * 的连接复用污染，池满后按最近最少使用策略淘汰。
+ */
 import { util } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { PairingPreview } from './PairingCode';
@@ -102,36 +108,60 @@ class TrustedSessionPool {
 let sessionReuseEnabled = true;
 const sessionPool = new TrustedSessionPool();
 
+/**
+ * 设置是否允许复用池化会话。
+ */
 export function setSessionReuseEnabled(enabled: boolean): void {
   sessionReuseEnabled = enabled;
 }
 
+/**
+ * 查询会话复用开关状态。
+ */
 export function isSessionReuseEnabled(): boolean {
   return sessionReuseEnabled;
 }
 
+/**
+ * 驱逐指定配对信任域对应的池化会话。
+ */
 export function evictTrustedSession(pairing: PairingPreview): void {
   sessionPool.removeByKey(buildPoolKey(pairing));
 }
 
+/**
+ * 驱逐指定端点下全部池化会话。
+ */
 export function evictTrustedSessionsByEndpoint(address: string, port: string): void {
   sessionPool.removeByKeyPrefix(address + ':' + port + '|');
 }
 
+/**
+ * 关闭并清空整个会话池。
+ */
 export function closeAllTrustedSessions(): void {
   sessionPool.closeAll();
 }
 
+/**
+ * 获取当前池内会话数量。
+ */
 export function getTrustedSessionPoolSize(): number {
   return sessionPool.getSize();
 }
 
+/**
+ * 将 Base64 编码的 DER 证书转换为 PEM 文本。
+ */
 export function buildCaPemFromDerBase64(caDer: string): string {
   const normalized = caDer.replace(/\s/g, '');
   const lines = normalized.match(/.{1,64}/g) ?? [];
   return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
 }
 
+/**
+ * 以信任域隔离方式发起 HTTPS 请求，按需复用或新建会话。
+ */
 export async function fetchWithTrustedSession(pairing: PairingPreview, method: rcp.HttpMethod, path: string,
   headers: rcp.RequestHeaders, data: string | ArrayBuffer | undefined, timeoutMs: number,
   binaryLimit: number, maxTextBytes: number = DEFAULT_MAX_TEXT_BYTES): Promise<TrustedFetchResult> {

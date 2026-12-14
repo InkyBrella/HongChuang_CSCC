@@ -1,3 +1,6 @@
+/**
+ * @file HUKS 硬件不可导出 ECDSA P-256 密钥对生成、双向随机数挑战签名与短期会话/票据交换。
+ */
 // Asymmetric ECDSA P-256 challenge-response authentication and single-use WebSocket ticket helper.
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';

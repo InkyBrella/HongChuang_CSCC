@@ -1,3 +1,8 @@
+/**
+ * @file 阶段 P1 屏幕采集能力探测模块（NAPI 原生实现）。
+ * 基于原生 AVScreenCapture 完成无声屏幕采集，经 AVCodec H.264 硬件编码器
+ * 进行能力探测，并将采集码流离线写盘，用于验证设备采集与硬编链路可用性。
+ */
 #include <chrono>
 #include <cstdint>
 #include <cstdio>

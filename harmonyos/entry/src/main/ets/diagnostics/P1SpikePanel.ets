@@ -1,3 +1,6 @@
+/**
+ * @file 阶段 P1 屏幕采集硬编与后台长时任务探针面板，含离开自动停止保护。
+ */
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { common, WantAgent, wantAgent } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';

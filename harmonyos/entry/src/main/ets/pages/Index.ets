@@ -1,3 +1,6 @@
+/**
+ * @file 应用主页面：状态编排、配对流程、控制通道事件与双端文件/消息协同入口。
+ */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
