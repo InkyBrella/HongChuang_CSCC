@@ -17,12 +17,12 @@ import { fileIo } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { common, WantAgent, wantAgent } from '@kit.AbilityKit';
+import { common } from '@kit.AbilityKit';
 import { hiTraceMeter } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
 import { ControlChannelManager } from '../discovery/ControlChannelManager';
 import { StoredPairing, loadStoredPairing } from '../pairing/PairingAsset';
+import { beginScreenKeepAlive, endScreenKeepAlive } from '../services/BackgroundTransferService';
 import { issueSingleUseWsTicket } from '../pairing/PairingConnection';
 import {
   CongestionSnapshot,
@@ -156,6 +156,7 @@ export class ScreenShareSessionManager {
   private context: common.UIAbilityContext | undefined = undefined;
   private activeDeviceId: string = '';
   private activeTransferBegun: boolean = false;
+  private screenKeepAliveBegun: boolean = false;
   private stopInFlight: boolean = false;
   private tsvcActive: boolean = false;
   private encodedFrames: number = 0;
@@ -242,6 +243,7 @@ export class ScreenShareSessionManager {
     this.context = context;
     this.activeDeviceId = pairing.deviceId;
     this.tsvcActive = false;
+    this.screenKeepAliveBegun = false;
     this.encodedFrames = 0;
     this.sentFrames = 0;
     this.lastMediaSendMs = 0;
@@ -321,12 +323,8 @@ export class ScreenShareSessionManager {
     }
     // 尽力启动 audioRecording 长时任务：重复启动或异常均不阻断投屏。
     try {
-      const agent: WantAgent = await this.buildWantAgent(context);
-      try {
-        await backgroundTaskManager.startBackgroundRunning(context,
-          backgroundTaskManager.BackgroundMode.AUDIO_RECORDING, agent);
-      } catch (_) {
-      }
+      await beginScreenKeepAlive(context);
+      this.screenKeepAliveBegun = true;
     } catch (_) {
     }
     // 探测 AVC 硬件编码器是否支持时间可分层编码（TSVC）。
@@ -429,10 +427,14 @@ export class ScreenShareSessionManager {
       }
       const context: common.UIAbilityContext | undefined = this.context;
       this.context = undefined;
-      if (context !== undefined) {
-        try {
-          await backgroundTaskManager.stopBackgroundRunning(context);
-        } catch (_) {
+      // 仅在本次会话确实启动过屏幕保活时才结束，避免与并发的文件传输长时任务互相误停。
+      if (this.screenKeepAliveBegun) {
+        this.screenKeepAliveBegun = false;
+        if (context !== undefined) {
+          try {
+            await endScreenKeepAlive(context);
+          } catch (_) {
+          }
         }
       }
       if (this.activeTransferBegun) {
@@ -632,18 +634,6 @@ export class ScreenShareSessionManager {
     }
     ws.send(text).catch(() => {
     });
-  }
-
-  private async buildWantAgent(context: common.UIAbilityContext): Promise<WantAgent> {
-    const info: wantAgent.WantAgentInfo = {
-      wants: [{
-        bundleName: context.abilityInfo.bundleName,
-        abilityName: context.abilityInfo.name
-      }],
-      operationType: wantAgent.OperationType.START_ABILITY,
-      requestCode: 0
-    };
-    return await wantAgent.getWantAgent(info);
   }
 
   /** 按 SHA-256(caDer) 前 12 位十六进制指纹写出的媒体通道专属根 CA PEM 文件路径。 */

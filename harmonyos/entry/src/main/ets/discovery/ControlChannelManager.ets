@@ -37,13 +37,15 @@ import {
 } from './DeviceSettingsStore';
 import {
   flushPendingMessages,
+  hasEventIdSeen,
   InboundComputerMessage,
   loadLastEventSeq,
+  markEventIdSeen,
   MessageContentKind,
   recordInboundComputerMessage,
   resetDeviceEventCursorOnly,
   saveLastEventSeq,
-  tryMarkEventIdSeen
+  syncServerEpoch
 } from '../messages/MessageClient';
 import { isWindowsEndpoint } from '../pairing/PairingCode';
 import { localPhoneDisplayName } from './PairRequestClient';
@@ -84,6 +86,7 @@ interface ControlInboundFrame {
   t1?: number;
   t2?: number;
   t3?: number;
+  serverEpoch?: string;
 }
 
 interface ServerEventItem {
@@ -101,6 +104,8 @@ interface EventsQueryResponse {
   latestSeq?: number;
   truncated?: boolean;
   events?: ServerEventItem[];
+  serverEpoch?: string;
+  hasMore?: boolean;
 }
 
 interface ControlMessageAckFrame {
@@ -221,6 +226,17 @@ export class ControlChannelManager {
   private readonly clockSnapshots: Map<string, ClockSyncSnapshot> = new Map<string, ClockSyncSnapshot>();
   private readonly recentEventIdsByDevice: Map<string, string[]> = new Map<string, string[]>();
   private readonly eventSyncingDevices: Set<string> = new Set<string>();
+  private readonly inboundChainByDevice: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+
+  private enqueueDeviceInboundWork(deviceId: string, work: () => Promise<void>): Promise<void> {
+    const prev: Promise<void> = this.inboundChainByDevice.get(deviceId) ?? Promise.resolve();
+    const next: Promise<void> = prev.then(async () => {
+      await work();
+    }).catch(() => {
+    });
+    this.inboundChainByDevice.set(deviceId, next);
+    return next;
+  }
 
   static shared(): ControlChannelManager {
     if (ControlChannelManager.instance === undefined) {
@@ -564,6 +580,7 @@ export class ControlChannelManager {
         return;
       }
       this.manuallyDisconnected.delete(deviceId);
+      this.recentEventIdsByDevice.delete(deviceId);
       const targetConn = this.connections.get(deviceId);
       if (targetConn !== undefined) {
         this.teardown(targetConn, true, true);
@@ -633,9 +650,16 @@ export class ControlChannelManager {
       }
       const syncContext = this.context;
       if (syncContext !== undefined) {
-        this.syncMissedEventsOnConnect(syncContext, deviceId,
-          typeof frame.latestSeq === 'number' ? frame.latestSeq : 0).catch(() => {
-          });
+        this.enqueueDeviceInboundWork(deviceId, async () => {
+          if (typeof frame.serverEpoch === 'string' && frame.serverEpoch.length > 0) {
+            const changed = await syncServerEpoch(syncContext, deviceId, frame.serverEpoch);
+            if (changed) {
+              this.recentEventIdsByDevice.delete(deviceId);
+            }
+          }
+          await this.syncMissedEventsOnConnect(syncContext, deviceId,
+            typeof frame.latestSeq === 'number' ? frame.latestSeq : 0);
+        });
         flushPendingMessages(syncContext, deviceId).catch(() => {
         });
       }
@@ -698,21 +722,23 @@ export class ControlChannelManager {
     frame: ControlInboundFrame): Promise<void> {
     const eventId: string = typeof frame.id === 'string' ? frame.id : '';
     const eventSeq: number = typeof frame.seq === 'number' ? frame.seq : 0;
-    await this.processServerEvent(context, deviceId, frame.type, eventId, eventSeq,
-      this.mergeFramePayload(frame));
+    await this.enqueueDeviceInboundWork(deviceId, async () => {
+      await this.processServerEvent(context, deviceId, frame.type, eventId, eventSeq,
+        this.mergeFramePayload(frame));
+    });
   }
 
   private async processServerEvent(context: common.Context, deviceId: string, eventType: string,
     eventId: string, eventSeq: number, payload: ControlEventPayload): Promise<void> {
+    const messageId: string = typeof payload.messageId === 'string' ? payload.messageId : '';
     if (eventId.length > 0) {
       const memory: string[] | undefined = this.recentEventIdsByDevice.get(deviceId);
-      if (memory !== undefined && memory.indexOf(eventId) >= 0) {
-        await this.advanceEventCursor(context, deviceId, eventSeq);
-        return;
-      }
-      const firstSeen: boolean = await tryMarkEventIdSeen(context, deviceId, eventId);
-      this.rememberRecentEventId(deviceId, eventId);
-      if (!firstSeen) {
+      const seenInMemory: boolean = memory !== undefined && memory.indexOf(eventId) >= 0;
+      const seen: boolean = seenInMemory ? true : await hasEventIdSeen(context, deviceId, eventId);
+      if (seen) {
+        if (eventType === 'message.new' && messageId.length > 0) {
+          this.sendMessageAck(deviceId, messageId, eventSeq);
+        }
         await this.advanceEventCursor(context, deviceId, eventSeq);
         return;
       }
@@ -722,7 +748,14 @@ export class ControlChannelManager {
     } else if (eventType === 'message.new') {
       await this.handleMessageNewEvent(context, deviceId, payload, eventSeq);
     }
+    if (eventId.length > 0) {
+      await markEventIdSeen(context, deviceId, eventId);
+      this.rememberRecentEventId(deviceId, eventId);
+    }
     await this.advanceEventCursor(context, deviceId, eventSeq);
+    if (eventType === 'message.new' && messageId.length > 0) {
+      this.sendMessageAck(deviceId, messageId, eventSeq);
+    }
   }
 
   private async handleMessageNewEvent(context: common.Context, deviceId: string,
@@ -750,6 +783,9 @@ export class ControlChannelManager {
       seq: eventSeq
     };
     await recordInboundComputerMessage(context, msg);
+  }
+
+  private sendMessageAck(deviceId: string, messageId: string, eventSeq: number): void {
     const ackConn = this.connections.get(deviceId);
     if (ackConn !== undefined && ackConn.authenticated && !ackConn.closed) {
       const ack: ControlMessageAckFrame = { type: 'message.ack', messageId: messageId, seq: eventSeq };
@@ -816,7 +852,7 @@ export class ControlChannelManager {
         await this.resetEventCursorToZero(context, deviceId).catch(() => {
         });
       }
-      for (let page = 0; page < 4; page++) {
+      for (let page = 0; page < 32; page++) {
         let response: PairedResponse;
         try {
           response = await pairedTransferRequest(pairing, http.RequestMethod.GET,
@@ -836,6 +872,16 @@ export class ControlChannelManager {
         if (parsed === null || parsed.events === undefined || !Array.isArray(parsed.events)) {
           return;
         }
+        if (typeof parsed.serverEpoch === 'string' && parsed.serverEpoch.length > 0) {
+          const epochChanged: boolean = await syncServerEpoch(context, deviceId, parsed.serverEpoch);
+          if (epochChanged) {
+            this.recentEventIdsByDevice.delete(deviceId);
+            if (cursor > 0) {
+              cursor = 0;
+              continue;
+            }
+          }
+        }
         const events: ServerEventItem[] = parsed.events;
         const latestSeq: number = typeof parsed.latestSeq === 'number' ? parsed.latestSeq : cursor;
         for (let index = 0; index < events.length; index++) {
@@ -849,7 +895,14 @@ export class ControlChannelManager {
             cursor = item.seq;
           }
         }
-        if (events.length < 100 || cursor >= latestSeq) {
+        if (events.length === 0) {
+          return;
+        }
+        if (parsed.hasMore === true) {
+          continue;
+        }
+        if (parsed.hasMore === false ||
+          (parsed.hasMore === undefined && (events.length < 100 || cursor >= latestSeq))) {
           return;
         }
       }

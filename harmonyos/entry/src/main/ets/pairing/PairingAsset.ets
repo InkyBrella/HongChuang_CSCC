@@ -186,7 +186,7 @@ async function writePairingAsset(alias: Uint8Array, secret: Uint8Array): Promise
     const attributes: asset.AssetMap = new Map<asset.Tag, asset.Value>();
     attributes.set(asset.Tag.ALIAS, alias);
     attributes.set(asset.Tag.SECRET, secret);
-    attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+    attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
     attributes.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
     attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
     await asset.add(attributes);

@@ -45,7 +45,8 @@ import {
   unsubscribeControlEvents
 } from '../services/DiscoveryUiBridge';
 import { prepareUpload } from '../upload/UploadFile';
-import { saveUploadDraft } from '../upload/UploadDraftStore';
+import { loadUploadDraft, saveUploadDraft } from '../upload/UploadDraftStore';
+import { cancelUpload } from '../upload/UploadClient';
 import {
   ScreenSessionUiState,
   ScreenShareSessionManager,
@@ -455,6 +456,15 @@ struct Index {
       }
       if (context !== undefined && summary !== undefined) {
         try {
+          // 载入新分享文件前，尽力取消该设备滞留的旧上传任务。
+          try {
+            const prevDraft = await loadUploadDraft(context, summary.deviceId);
+            if (prevDraft !== undefined && prevDraft.createAttempted) {
+              await cancelUpload(prevDraft);
+            }
+          } catch (_) {
+            // 旧任务取消失败不阻塞新分享文件的载入。
+          }
           const uploadDraft = await prepareUpload(payload.fileUri, summary.deviceId);
           await saveUploadDraft(context, uploadDraft);
         } catch (_) {
