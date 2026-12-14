@@ -276,6 +276,17 @@ struct Index {
     if (context === undefined) {
       return;
     }
+    const res = await this.getUIContext().getPromptAction().showDialog({
+      title: '确认清空待发队列',
+      message: '清空后所有待发送消息将被删除，且无法恢复。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '确认清空', color: '#D93026' }
+      ]
+    });
+    if (res.index !== 1) {
+      return;
+    }
     try {
       await clearPendingMessages(context);
     } catch (_) {
@@ -286,6 +297,17 @@ struct Index {
   private async clearInboundHistory(): Promise<void> {
     const context = this.hostContext();
     if (context === undefined) {
+      return;
+    }
+    const res = await this.getUIContext().getPromptAction().showDialog({
+      title: '确认清空接收记录',
+      message: '清空后所有已接收的电脑消息记录将被删除，且无法恢复。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '确认清空', color: '#D93026' }
+      ]
+    });
+    if (res.index !== 1) {
       return;
     }
     try {
@@ -401,16 +423,16 @@ struct Index {
     }
     this.draft.sendStatus = 'sending';
     this.draft.statusMessage = '正在发送文本到电脑…';
-    let pairing = await loadStoredPairingByDevice(this.savedPairing.deviceId);
-    if (pairing === undefined) {
-      pairing = await loadStoredPairing();
-    }
-    if (pairing === undefined) {
-      this.draft.sendStatus = 'failed';
-      this.draft.statusMessage = '配对信息已失效，请重新扫码配对后再发送。';
-      return;
-    }
     try {
+      let pairing = await loadStoredPairingByDevice(this.savedPairing.deviceId);
+      if (pairing === undefined) {
+        pairing = await loadStoredPairing();
+      }
+      if (pairing === undefined) {
+        this.draft.sendStatus = 'failed';
+        this.draft.statusMessage = '配对信息已失效，请重新扫码配对后再发送。';
+        return;
+      }
       const outcome = await sendOrQueueMessage(context, pairing, this.draft.content, this.draft.title);
       this.draft.sendStatus = outcome.status;
       this.draft.statusMessage = outcome.statusMessage;
@@ -509,7 +531,7 @@ struct Index {
     if (name === 'Settings') {
       return '设置与隐私';
     }
-    return '开发诊断（M0 探针）';
+    return '开发者与实验诊断';
   }
 
   @Builder
