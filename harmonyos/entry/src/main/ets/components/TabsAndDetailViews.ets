@@ -380,6 +380,17 @@ export struct DevicesTabView {
     if (context === undefined) {
       return;
     }
+    const confirm = await this.getUIContext().getPromptAction().showDialog({
+      title: '删除配对并撤销授权',
+      message: '确认删除该电脑配对并撤销本机授权？删除后需重新扫码或核验配对。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '确认删除', color: '#D93026' }
+      ]
+    });
+    if (confirm.index !== 1) {
+      return;
+    }
     const result = await removePairedComputer(context, deviceId);
     this.showActionStatus(result.statusText, result.isError, true);
     await this.reloadPaired();
@@ -453,7 +464,7 @@ export struct DevicesTabView {
   NearbyRow(item: NearbyComputerItem) {
     Row({ space: 10 }) {
       Column({ space: 3 }) {
-        Text(item.deviceName.length > 0 ? item.deviceName : '鸿蒙电脑')
+        Text(item.deviceName.length > 0 ? item.deviceName : 'Windows 电脑')
           .fontSize(14)
           .fontColor('#182431')
           .fontWeight(FontWeight.Medium)
@@ -537,12 +548,13 @@ export struct DevicesTabView {
           .width('100%')
       }
 
-      Row({ space: 8 }) {
+      Flex({ wrap: FlexWrap.Wrap }) {
         if (this.pairedComputers.length > 1 && !item.isDefault) {
           Button('设为默认')
             .id(`paired-default-${item.deviceId}`)
             .fontSize(12)
             .height(30)
+            .margin({ right: 8, bottom: 6 })
             .backgroundColor('#E6E8EB')
             .fontColor('#182431')
             .onClick(() => { this.makeDefault(item.deviceId); })
@@ -551,6 +563,7 @@ export struct DevicesTabView {
           .id('paired-edit-addr-' + item.deviceId)
           .fontSize(12)
           .height(30)
+          .margin({ right: 8, bottom: 6 })
           .backgroundColor('#E6E8EB')
           .fontColor('#182431')
           .onClick(() => { this.toggleEditEndpoint(item); })
@@ -558,12 +571,14 @@ export struct DevicesTabView {
           .id('paired-connect-' + item.deviceId)
           .fontSize(12)
           .height(30)
+          .margin({ right: 8, bottom: 6 })
           .enabled(!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
           .onClick(() => { this.connectPaired(item.deviceId); })
         Button('断开连接')
           .id('paired-disconnect-' + item.deviceId)
           .fontSize(12)
           .height(30)
+          .margin({ right: 8, bottom: 6 })
           .backgroundColor('#E6E8EB')
           .fontColor('#182431')
           .enabled(item.isOnline && this.connectingDeviceId.length === 0)
@@ -572,6 +587,7 @@ export struct DevicesTabView {
           .id('paired-delete-' + item.deviceId)
           .fontSize(12)
           .height(30)
+          .margin({ right: 8, bottom: 6 })
           .backgroundColor('#FDE8E4')
           .fontColor('#D93026')
           .onClick(() => { this.deletePairing(item.deviceId); })

@@ -362,8 +362,13 @@ export struct DiagnosticsView {
         if (this.preview !== undefined) {
           Text(`Windows ${this.preview.address}:${this.preview.port}`)
             .fontWeight(FontWeight.Medium)
-          Text(`公钥 PIN ${this.preview.pin}`)
-            .fontSize(14)
+          if (!this.pairingOnly) {
+            Text(`公钥 PIN ${this.preview.pin}`)
+              .fontSize(14)
+          } else {
+            Text('安全校验：已绑定 TLS 1.3 证书与公钥指纹')
+              .fontSize(14)
+          }
           Button(this.savedPairing !== undefined ? '确认更换配对' : '确认配对')
             .id('pairing-confirm')
             .width('100%')
@@ -389,9 +394,11 @@ export struct DiagnosticsView {
           Text(`已配对 Windows ${this.savedPairing.address}:${this.savedPairing.port}`)
             .id('pairing-saved')
             .fontWeight(FontWeight.Medium)
-          Text(`设备 ID ${this.savedPairing.deviceId}`)
-            .fontSize(14)
-            .fontColor('#465367')
+          if (!this.pairingOnly) {
+            Text(`设备 ID ${this.savedPairing.deviceId}`)
+              .fontSize(14)
+              .fontColor('#465367')
+          }
           Column({ space: 10 }) {
             Text('发送文件到电脑（鸿蒙 → Windows）')
               .fontSize(15)

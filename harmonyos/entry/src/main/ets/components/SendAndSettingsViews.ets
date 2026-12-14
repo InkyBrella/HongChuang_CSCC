@@ -57,18 +57,6 @@ export struct SendConfirmView {
         .fontSize(14)
         .fontColor(this.hasPairing ? '#333333' : '#D93026')
         .width('100%')
-      if (this.hasPairing && this.pairedDeviceId.length > 0) {
-        Text('设备 ID：' + this.pairedDeviceId)
-          .fontSize(11)
-          .fontColor('#999999')
-          .width('100%')
-      }
-      if (this.clockSyncSummary.length > 0) {
-        Text(this.clockSyncSummary)
-          .fontSize(11)
-          .fontColor('#999999')
-          .width('100%')
-      }
       PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
         .id('send-confirm-paste')
         .padding({ left: 16, right: 16, top: 10, bottom: 10 })
@@ -225,6 +213,7 @@ export struct SettingsPrivacyView {
   @State private discoveryStatus: string = '';
   @State private discoveryFailed: boolean = false;
   @State private savingPreferences: boolean = false;
+  @State private devSectionExpanded: boolean = false;
   private discoveryStatusTimer: number = -1;
 
   aboutToAppear(): void {
@@ -381,13 +370,38 @@ export struct SettingsPrivacyView {
         .fontSize(12)
         .fontColor('#999999')
         .width('100%')
-      Button('打开开发诊断（HTTPS/WSS 探针）')
-        .id('settings-open-diagnostics')
-        .fontSize(13)
+      Column({ space: 8 }) {
+        Row() {
+          Text('开发者与实验诊断')
+            .fontSize(13)
+            .fontColor('#333333')
+            .layoutWeight(1)
+          Text(this.devSectionExpanded ? '收起 ▲' : '展开 ▼')
+            .fontSize(12)
+            .fontColor('#666666')
+        }
         .width('100%')
-        .backgroundColor('#E8EAED')
-        .fontColor('#333333')
-        .onClick(() => { this.onOpenDiagnostics(); })
+        .onClick(() => { this.devSectionExpanded = !this.devSectionExpanded; })
+
+        if (this.devSectionExpanded) {
+          Text('用于网络连通性自检、信任上下文验证与吞吐量基准实验。')
+            .fontSize(12)
+            .fontColor('#999999')
+            .width('100%')
+          Button('进入开发者与实验诊断')
+            .id('settings-open-diagnostics')
+            .fontSize(13)
+            .width('100%')
+            .backgroundColor('#E8EAED')
+            .fontColor('#333333')
+            .onClick(() => { this.onOpenDiagnostics(); })
+        }
+      }
+      .width('100%')
+      .padding(12)
+      .borderRadius(8)
+      .backgroundColor('#F7F8FA')
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .padding(12)

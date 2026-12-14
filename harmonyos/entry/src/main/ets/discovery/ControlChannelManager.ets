@@ -11,6 +11,7 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { connection as netConnection, http, webSocket } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
@@ -173,6 +174,7 @@ const inboundTimeoutMs = 45000;
 const minBackoffMs = 1000;
 const maxBackoffMs = 30000;
 const clockSyncIntervalMs = 5000;
+const clockSyncConvergedIntervalMs = 60000;
 const maxClockSamples = 8;
 const maxMemoryEventIds = 64;
 /** 消息模块的事件游标首选项名与键前缀：游标回退时需直接写存储（常规保存接口仅允许前进）。 */
@@ -194,12 +196,24 @@ class ControlConnection {
   authenticated: boolean = false;
   isAutoConnect: boolean = false;
   clockSamples: ClockSample[] = [];
+  clockTimerSlowed: boolean = false;
+  pendingClockSendWallUs: number = 0;
+  pendingClockSendMonoUs: number = 0;
   onAuthenticated: (() => void) | undefined = undefined;
   onAuthFailed: (() => void) | undefined = undefined;
 
   constructor(deviceId: string, socket: webSocket.WebSocket) {
     this.deviceId = deviceId;
     this.socket = socket;
+  }
+}
+
+/** 获取微秒级单调时钟：优先使用系统启动以来的运行时间，失败时退化为壁钟。 */
+function monotonicMicros(): number {
+  try {
+    return Math.trunc(systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, true) / 1000);
+  } catch (_) {
+    return Date.now() * 1000;
   }
 }
 
@@ -490,7 +504,10 @@ export class ControlChannelManager {
     if (connection.closed || !connection.authenticated) {
       return;
     }
-    const frame: ControlClockSyncFrame = { type: 'clock.sync', t1: Date.now() * 1000 };
+    const wallT1: number = Date.now() * 1000;
+    connection.pendingClockSendWallUs = wallT1;
+    connection.pendingClockSendMonoUs = monotonicMicros();
+    const frame: ControlClockSyncFrame = { type: 'clock.sync', t1: wallT1 };
     connection.socket.send(JSON.stringify(frame)).catch(() => {
     });
   }
@@ -501,8 +518,14 @@ export class ControlChannelManager {
       return;
     }
     const t4: number = Date.now() * 1000;
-    const rttUs: number = Math.max(0, (t4 - frame.t1) - (frame.t3 - frame.t2));
-    const offsetUs: number = Math.trunc(((frame.t2 - frame.t1) + (frame.t3 - t4)) / 2);
+    let elapsedUs: number = t4 - frame.t1;
+    if (activeConn.pendingClockSendWallUs === frame.t1 && activeConn.pendingClockSendMonoUs > 0) {
+      // 优先使用单调时钟差计算流逝时间，彻底免疫壁钟 NTP 回拨导致的 RTT 失真
+      elapsedUs = Math.max(0, monotonicMicros() - activeConn.pendingClockSendMonoUs);
+    }
+    const t4Effective: number = frame.t1 + elapsedUs;
+    const rttUs: number = Math.max(0, elapsedUs - Math.max(0, frame.t3 - frame.t2));
+    const offsetUs: number = Math.trunc(((frame.t2 - frame.t1) + (frame.t3 - t4Effective)) / 2);
     const sample: ClockSample = { rttUs: rttUs, offsetUs: offsetUs, syncedAtMs: Date.now() };
     activeConn.clockSamples.push(sample);
     while (activeConn.clockSamples.length > maxClockSamples) {
@@ -518,6 +541,7 @@ export class ControlChannelManager {
     if (best === undefined) {
       return;
     }
+    const previous: ClockSyncSnapshot | undefined = this.clockSnapshots.get(deviceId);
     const snapshot: ClockSyncSnapshot = {
       sampleCount: activeConn.clockSamples.length,
       offsetUs: best.offsetUs,
@@ -525,7 +549,22 @@ export class ControlChannelManager {
       lastSyncedAtMs: Date.now()
     };
     this.clockSnapshots.set(deviceId, snapshot);
-    if (this.online.get(deviceId) === true) {
+    if (activeConn.clockSamples.length >= maxClockSamples && !activeConn.clockTimerSlowed) {
+      // 样本已收敛：降低同步频率为低功耗巡检，避免后台持续高频收发
+      activeConn.clockTimerSlowed = true;
+      if (activeConn.clockTimer >= 0) {
+        clearInterval(activeConn.clockTimer);
+        activeConn.clockTimer = -1;
+      }
+      activeConn.clockTimer = setInterval(() => {
+        this.sendClockSync(activeConn);
+      }, clockSyncConvergedIntervalMs);
+    }
+    const offsetShifted: boolean = previous === undefined ||
+      Math.abs(best.offsetUs - previous.offsetUs) > 1000;
+    if (this.online.get(deviceId) === true &&
+      (activeConn.clockSamples.length < maxClockSamples || offsetShifted)) {
+      // 样本未收敛或最佳偏移显著变化时才通知，避免后台无谓触发全局 UI 重绘
       this.notifyOnline(deviceId, true);
     }
   }
