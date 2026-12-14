@@ -54,7 +54,7 @@
     ```
   - WinUI 弹窗立即展示请求手机的名称与来源 IP，由电脑前操作员点击「允许此设备配对」或「拒绝」（60 秒未操作自动过期），防止旁人偷拍二维码在 2 分钟窗口内静默抢配。
 - **未开启二次确认时（一次性命令行测试宿主）**：直接返回 `201 Created` `{"deviceId":"...","credential":null}`。
-- 错误码：非法 JSON 返 `400 {"code":"invalid_json"}`；无效/过期/已兑付令牌返 `403 {"code":"invalid_invitation"}`；请求体超 1024 字节返 `413`。
+- 错误码：非法 JSON 返 `400 {"code":"invalid_json"}`；持久宿主缺少或提交无效 P-256 `clientPublicKey` 返 `400 {"code":"invalid_public_key"}`；无效/过期/已兑付令牌返 `403 {"code":"invalid_invitation"}`；请求体超 1024 字节返 `413`。
 
 ### 1.3 `GET /v1/pair/redemptions/{redemptionId}`（轮询扫码审批结果）
 
@@ -91,8 +91,11 @@
 }
 ```
 
-- 速率与配额限制：全局最多 8 个挂起请求，单源 IP 最多 2 个，超出返回 `429 {"code":"too_many_requests"}`；同源 IP + 同 `clientInstanceId` 重复发起时自动作废其旧挂起请求。
-- 成功返回 `201 Created`（宿主生成 32 字节随机数 $N_s$，此时**不弹窗**）：
+- **人工配对时间窗与三次异常尝试熔断**：
+  - 持久宿主默认关闭免扫码配对入口（未开启时调用直接返回 `403 {"code":"pairing_window_closed"}`），仅在电脑前操作员主动开启 **2 分钟免扫码配对时间窗**期间接受请求；请求一经创建，桌面端立即显示“正在协商配对”状态提示。
+  - 时间窗内凡已领走 $N_s$ 却未完成揭示（同源重发替换、超时过期）、承诺校验不匹配（`commit_mismatch`）或被操作员拒绝的请求均计为 1 次失败尝试；**累计达到 3 次立即自动熔断关闭配对窗口**并清除未揭示请求、弹出异常配对安全告警，防止中间人在揭示前反复重抽 $N_s$ 离线碰撞 6 位码。
+- **有界表与速率配额限制**：表总容量硬上限为 **64 条**（满额时按序淘汰最旧终态记录），全局最多 8 个挂起请求，单源 IP 最多 2 个，超出返回 `429 {"code":"too_many_requests"}`；同源 IP + 同 `clientInstanceId` 重复发起时直接移除旧挂起条目；缺少或无效 `clientPublicKey` 返回 `400 {"code":"invalid_public_key"}`。
+- 成功返回 `201 Created`（宿主生成 32 字节随机数 $N_s$，桌面端显示协商中状态，待揭示后展示 6 位核验码）：
   ```json
   {
     "requestId": "...",
@@ -125,8 +128,8 @@ sasCode = (UInt32BigEndian(digest[0..4]) % 1_000_000).ToString("D6")
 ### 2.3 `GET /v1/pair/requests/{requestId}` 与 `POST .../ack`（阶段三/四：双端确认与擦除）
 
 1. **双端人工核对**：电脑端弹窗显示 6 位码供操作员点击「允许连接」；**手机端同样展示本地计算的 6 位码，必须由用户点击确认号码一致**后才继续轮询与落盘。
-2. **串行轮询**：手机携带 `X-Pair-Token: <pollToken>` 串行轮询 `GET /v1/pair/requests/{requestId}`。电脑允许后状态变为 `approved`，返回 `deviceId`、`serverId`、`serverName`（非对称模式下 `credential: null`；兼容对称模式下在 30 秒幂等窗口内返回一次性 `credential`）。
-3. **确认擦除**：手机落盘信任锚与私钥后调用 `POST /v1/pair/requests/{requestId}/ack`（携带 `X-Pair-Token`），宿主立即擦除暂存凭据并将状态置为 `redeemed`。
+2. **串行轮询**：手机携带 `X-Pair-Token: <pollToken>` 串行轮询 `GET /v1/pair/requests/{requestId}`。电脑允许后状态变为 `approved`，返回 `deviceId`、`serverId`、`serverName`，且 `credential` 恒为 `null`。
+3. **确认完成**：手机落盘信任锚与私钥后调用 `POST /v1/pair/requests/{requestId}/ack`（携带 `X-Pair-Token`），宿主立即将状态置为 `redeemed`。
 
 ---
 
@@ -145,7 +148,7 @@ sasCode = (UInt32BigEndian(digest[0..4]) % 1_000_000).ToString("D6")
 }
 ```
 
-宿主按源 IP 限流（防挑战洪泛，超限返 `429`），生成 32 字节 `serverNonce`，并用服务端持久叶私钥对双向转录摘要签名后返回 `200 OK`（挑战 30 秒有效、单次消费）：
+宿主首先核验 `deviceId` 已存在于持久设备信任表（未知或已撤销设备直接返回 `401 {"code":"device_unknown"}`，格式非法返 `400 {"code":"invalid_challenge_request"}`），随后按源 IP 限流（防挑战洪泛，超限返 `429`），生成 32 字节 `serverNonce`，并用服务端持久叶私钥对双向转录摘要签名后返回 `200 OK`（挑战单次消费）：
 
 ```json
 {
@@ -179,7 +182,7 @@ $$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parall
 }
 ```
 
-宿主消费该 `challengeId`（重放必返 `401`），从 `DeviceStore` 取出该设备的 `clientPublicKey` 验签，通过后签发仅驻留内存的短期会话令牌与单次 WebSocket 升级票据：
+宿主在认证锁内单次摘除该 `challengeId`（若挑战不存在、已被淘汰或已过期，返回 `409 {"code":"challenge_expired"}`，客户端收到 `409` 自动透明重取挑战而不误判为失配），随后在**锁外**从 `DeviceStore` 取出该设备的 `clientPublicKey` 验签（若设备不存在或签名不匹配返回 `401 {"code":"unauthorized"}`），验签通过后签发仅驻留内存的短期会话令牌与单次 WebSocket 升级票据（持久宿主不接受任何长期对称凭据）：
 
 ```json
 {
@@ -210,8 +213,8 @@ $$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parall
 ## 4. 双端本地安全存储布局
 
 - **Windows 端（`%LOCALAPPDATA%\HongChuangLink\`）**：
-  - 根 CA 私钥按第 5.2 节的档位存放（TPM 2.0 或 DPAPI），叶证书仅在内存生成并在释放/轮换时显式删除临时 CNG 密钥容器（`%APPDATA%\Microsoft\Crypto\Keys` 零残留）。
-  - `devices.json` 仅保存设备元数据与客户端公钥 `ClientPublicKey`（兼容模式下只存 SHA-256 哈希），采用“写临时文件 → `Flush(true)` → 原子重命名”持久化；启动时若检测到文件损坏，自动重命名为 `.unreadable-<UTC时间>` 保留现场并告警，绝不静默覆盖。
+  - 根 CA 私钥按第 5.2 节的档位存放（TPM 2.0 或 DPAPI）；短期叶证书供 Windows Schannel TLS 1.3 握手加载，并在证书轮换及宿主正常关闭时显式删除临时 CNG 密钥容器。
+  - `devices.json` 仅保存设备元数据与客户端公钥 `ClientPublicKey`，采用“写临时文件 → `Flush(true)` → 原子重命名”持久化；启动时若检测到文件损坏，自动重命名为 `.unreadable-<UTC时间>` 保留现场并告警，绝不静默覆盖。
 - **HarmonyOS 端**：
   - `PairingAsset` 将紧凑机密材料 `{ deviceId, credential, privateKey }`（约 260 字节，远低于 `AssetStoreKit` 单条 1024 字节上限）存入系统受保护的 `AssetStoreKit`（别名 `hongchuang-link-win-dev-<deviceId>`）。
   - 体积较大的公开端点与 `caDer` 证书元数据分离存放于应用沙箱 `${filesDir}/pairing-meta/`，配对记录表与连接偏好由 `DeviceSettingsStore` 经 `runExclusive` 互斥串行队列在首选项 `hongchuang-link-discovery` 中维护。
