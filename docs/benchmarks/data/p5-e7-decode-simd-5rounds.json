@@ -1,0 +1,42 @@
+{
+  "experiment": "E7-StreamingMediaFoundationAndSimdColorConversion",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:17:11.7558372+00:00"
+  },
+  "rounds": 5,
+  "framesPerRound": 300,
+  "mftH264DecodeUs": {
+    "sampleCount": 1500,
+    "roundMean": 112.481,
+    "roundStdDev": 21.36,
+    "p50": 103,
+    "p95": 156.05,
+    "p99": 209.01,
+    "min": 65,
+    "max": 6694
+  },
+  "simdNv12ToBgra720x1280Us": {
+    "sampleCount": 500,
+    "roundMean": 2286.076,
+    "roundStdDev": 831.189,
+    "p50": 1889.5,
+    "p95": 3934.1,
+    "p99": 4688.47,
+    "min": 1196,
+    "max": 6633
+  },
+  "simdNv12ToBgra1088x1920Us": {
+    "sampleCount": 500,
+    "roundMean": 5165.716,
+    "roundStdDev": 1839.949,
+    "p50": 4349.5,
+    "p95": 8773.1,
+    "p99": 9963.64,
+    "min": 2731,
+    "max": 13362
+  }
+}

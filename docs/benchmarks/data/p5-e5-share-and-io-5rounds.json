@@ -1,0 +1,46 @@
+{
+  "experiment": "E5-LockFreeShareAndZeroRedundantIoLedger",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:17:07.7081338+00:00"
+  },
+  "rounds": 5,
+  "sharePayloadMiB": 32,
+  "singleReaderThroughputMiBps": {
+    "rounds": 5,
+    "mean": 993.093,
+    "stdDev": 79.689,
+    "p50": 992.956,
+    "p95": 1079.252,
+    "min": 882.834,
+    "max": 1087.237
+  },
+  "fourConcurrentReadersAggregateMiBps": {
+    "rounds": 5,
+    "mean": 3057.862,
+    "stdDev": 1020.748,
+    "p50": 3334.983,
+    "p95": 3983.02,
+    "min": 1411.375,
+    "max": 4076.978
+  },
+  "downloadIoByteLedger": {
+    "fileSizeBytes": 16777216,
+    "legacySandboxStaging": {
+      "bytesWritten": 33554432,
+      "bytesRead": 50331648,
+      "writeAmplification": 2,
+      "readAmplification": 3
+    },
+    "directPartAtomicRename": {
+      "bytesWritten": 16777216,
+      "bytesRead": 0,
+      "writeAmplification": 1,
+      "readAmplification": 0,
+      "atomicRenames": 1
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "experiment": "E10-CrossPlaneTokenBucketLimiter",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:18:31.4721327+00:00"
+  },
+  "rounds": 5,
+  "concurrentBulkBytes": 16777216,
+  "configuredRateMiBps": 8,
+  "limiterDisabled": {
+    "bulkTransferMbps": {
+      "rounds": 5,
+      "mean": 1735.4,
+      "stdDev": 290.756,
+      "p50": 1842.461,
+      "p95": 2000.711,
+      "min": 1270.043,
+      "max": 2036.07
+    },
+    "mediaFrameAckP95Ms": {
+      "rounds": 5,
+      "mean": 16.797,
+      "stdDev": 0.091,
+      "p50": 16.753,
+      "p95": 16.922,
+      "min": 16.73,
+      "max": 16.952
+    }
+  },
+  "limiterEnabled": {
+    "bulkTransferMbps": {
+      "rounds": 5,
+      "mean": 76.2,
+      "stdDev": 0.31,
+      "p50": 76.393,
+      "p95": 76.462,
+      "min": 75.792,
+      "max": 76.479
+    },
+    "mediaFrameAckP95Ms": {
+      "rounds": 5,
+      "mean": 16.73,
+      "stdDev": 0.074,
+      "p50": 16.696,
+      "p95": 16.831,
+      "min": 16.674,
+      "max": 16.854
+    }
+  }
+}

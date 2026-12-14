@@ -61,6 +61,11 @@ if (args.Length > 0 && args[0] == "--key-tier")
     return await RunKeyTierAsync(args);
 }
 
+if (args.Length > 0 && args[0] == "--run-benchmarks")
+{
+    return await RunBenchmarkSuiteCliAsync(args);
+}
+
 // 默认 M0 探针宿主模式：校验单播 IPv4 监听地址与可选的证书 SAN IP（用于验证客户端 IP SAN 不匹配拒绝行为），
 // 现场生成临时自签名 CA 与服务端证书并启动 HTTPS/WSS 端点。
 if (args.Length is not (4 or 6) ||
@@ -818,6 +823,39 @@ static void PrintUsage() => Console.WriteLine(
     "  HongChuangLink.Probe --virtual-phone send-message --state <state.json> --text <text>\n" +
     "  HongChuangLink.Probe --virtual-phone upload --state <state.json> --file <path>\n" +
     "  HongChuangLink.Probe --virtual-phone download-offer --state <state.json> --out <path>\n" +
-    "  HongChuangLink.Probe --virtual-phone stream-replay --state <state.json> --h264 <file.h264> [--fps <n>] [--bandwidth-kbps <n>] [--ack-window true|false] [--max-frames <n>] [--json <out.json>]");
+    "  HongChuangLink.Probe --virtual-phone stream-replay --state <state.json> --h264 <file.h264> [--fps <n>] [--bandwidth-kbps <n>] [--ack-window true|false] [--max-frames <n>] [--json <out.json>]\n" +
+    "  HongChuangLink.Probe --run-benchmarks --out <dir> [--rounds <n>]");
+
+// 运行全套可单机复现的多轮性能、崩溃一致性与弱网拥塞流控基准采集套件。
+static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
+{
+    string? outDir = null;
+    var rounds = 5;
+    for (var i = 1; i < args.Length; i++)
+    {
+        switch (args[i])
+        {
+            case "--out" when i + 1 < args.Length:
+                outDir = args[++i];
+                break;
+            case "--rounds" when i + 1 < args.Length && int.TryParse(args[i + 1], out var r) && r > 0:
+                rounds = r;
+                i++;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized option: {args[i]}");
+                PrintUsage();
+                return 2;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(outDir))
+    {
+        PrintUsage();
+        return 2;
+    }
+
+    return await BenchmarkSuiteRunner.RunAllAsync(outDir, rounds);
+}
 
 static JsonSerializerOptions CreateJsonOptions() => new(JsonSerializerDefaults.Web);

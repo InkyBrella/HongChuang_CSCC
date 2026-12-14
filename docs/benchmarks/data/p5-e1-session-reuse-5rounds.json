@@ -1,0 +1,69 @@
+{
+  "experiment": "E1-TrustDomainSessionReuse",
+  "environment": {
+    "osDescription": "Microsoft Windows 10.0.22631",
+    "frameworkDescription": ".NET 10.0.16",
+    "processArchitecture": "X64",
+    "processorCount": 16,
+    "measuredAtUtc": "2026-12-14T19:17:02.727707+00:00"
+  },
+  "rounds": 5,
+  "requestsPerRound": 20,
+  "shortLivedV1": {
+    "sampleCount": 100,
+    "roundMean": 11.973,
+    "roundStdDev": 0.453,
+    "p50": 11.587,
+    "p95": 14.196,
+    "p99": 17.014,
+    "min": 10.094,
+    "max": 32.353
+  },
+  "pooledReuseV2": {
+    "sampleCount": 100,
+    "roundMean": 0.306,
+    "roundStdDev": 0.05,
+    "p50": 0.295,
+    "p95": 0.462,
+    "p99": 0.496,
+    "min": 0.163,
+    "max": 0.565
+  },
+  "roundDetails": [
+    {
+      "round": 1,
+      "v1TcpDelta": 20,
+      "v1MeanMs": 12.48,
+      "v2TcpDelta": 0,
+      "v2MeanMs": 0.352
+    },
+    {
+      "round": 2,
+      "v1TcpDelta": 20,
+      "v1MeanMs": 11.627,
+      "v2TcpDelta": 0,
+      "v2MeanMs": 0.358
+    },
+    {
+      "round": 3,
+      "v1TcpDelta": 20,
+      "v1MeanMs": 12.437,
+      "v2TcpDelta": 0,
+      "v2MeanMs": 0.287
+    },
+    {
+      "round": 4,
+      "v1TcpDelta": 20,
+      "v1MeanMs": 11.788,
+      "v2TcpDelta": 0,
+      "v2MeanMs": 0.237
+    },
+    {
+      "round": 5,
+      "v1TcpDelta": 20,
+      "v1MeanMs": 11.533,
+      "v2TcpDelta": 0,
+      "v2MeanMs": 0.296
+    }
+  ]
+}
