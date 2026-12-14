@@ -4,6 +4,7 @@ import { detectDeviceKeyTier, DeviceKeyTier, probeHuksP256Support } from '../pai
 import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import { closeAllTrustedSessions, isSessionReuseEnabled, setSessionReuseEnabled } from '../pairing/TrustedDeviceSession';
+import { runLinkThroughputBenchmark, ThroughputResult } from './ThroughputBenchmark';
 
 interface ConnStatsRaw {
   tcpConnections?: number;
@@ -78,6 +79,9 @@ export struct P2DiagnosticsPanel {
   @State private e1Status: string = '';
   @State private e1Result: string = '';
   @State private isRunningE1: boolean = false;
+  @State private p4Status: string = '';
+  @State private p4Result: string = '';
+  @State private isRunningP4: boolean = false;
 
   aboutToAppear(): void {
     this.reuseEnabled = isSessionReuseEnabled();
@@ -267,6 +271,46 @@ export struct P2DiagnosticsPanel {
     }
   }
 
+  private async runThroughputBench(): Promise<void> {
+    if (this.isRunningP4) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext();
+    if (context === undefined) {
+      this.p4Status = '暂时无法运行吞吐测速。';
+      return;
+    }
+    let pairing: StoredPairing | undefined = undefined;
+    try {
+      pairing = await loadStoredPairing();
+    } catch (error) {
+      this.p4Status = '读取已保存配对失败：' + errorText(error as Error);
+      return;
+    }
+    if (pairing === undefined) {
+      this.p4Status = '尚未配对电脑。';
+      return;
+    }
+    this.isRunningP4 = true;
+    this.p4Result = '';
+    this.p4Status = '正在运行 16 MiB 上下行吞吐测速…';
+    try {
+      const result: ThroughputResult = await runLinkThroughputBenchmark(pairing, 4 * 1024 * 1024, 4);
+      try {
+        writeTextFile(context.filesDir + '/p4-link-throughput.json', JSON.stringify(result));
+      } catch (_) {
+      }
+      this.p4Result = `上行 ${result.uplinkMbps} MB/s（${result.uplinkMs} ms），` +
+        `下行 ${result.downlinkMbps} MB/s（${result.downlinkMs} ms），` +
+        `每向 ${result.totalBytesEachWay} 字节。`;
+      this.p4Status = '吞吐测速完成，结果已写入 p4-link-throughput.json。';
+    } catch (error) {
+      this.p4Status = '吞吐测速失败：' + errorText(error as Error);
+    } finally {
+      this.isRunningP4 = false;
+    }
+  }
+
   build() {
     Column({ space: 20 }) {
       Column({ space: 12 }) {
@@ -337,6 +381,34 @@ export struct P2DiagnosticsPanel {
         if (this.e1Result.length > 0) {
           Text(this.e1Result)
             .id('p2-e1-result')
+            .fontSize(13)
+            .fontColor('#465367')
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor('#FFFFFF')
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 12 }) {
+        Text('链路内存吞吐上限基线（零磁盘 I/O）')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+        Button('运行 16 MiB 上下行吞吐测速')
+          .id('p4-run-throughput')
+          .width('100%')
+          .enabled(!this.isRunningP4)
+          .onClick(() => {
+            this.runThroughputBench();
+          })
+        if (this.p4Status.length > 0) {
+          Text(this.p4Status)
+            .fontSize(14)
+        }
+        if (this.p4Result.length > 0) {
+          Text(this.p4Result)
+            .id('p4-throughput-result')
             .fontSize(13)
             .fontColor('#465367')
         }

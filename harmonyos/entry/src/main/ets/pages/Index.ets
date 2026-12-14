@@ -46,6 +46,11 @@ import {
 } from '../services/DiscoveryUiBridge';
 import { prepareUpload } from '../upload/UploadFile';
 import { saveUploadDraft } from '../upload/UploadDraftStore';
+import {
+  ScreenSessionUiState,
+  ScreenShareSessionManager,
+  ScreenStateListener
+} from '../media/ScreenShareSession';
 
 @Entry
 @Component
@@ -80,6 +85,7 @@ struct Index {
   private incomingShareHandler: (payload: IncomingSharePayload) => void =
     (payload: IncomingSharePayload) => {};
   private abilityForegroundHandler: () => void = () => {};
+  private screenStateListener: ScreenStateListener = (state: ScreenSessionUiState) => {};
 
   aboutToAppear(): void {
     this.controlEventHandler = () => {
@@ -105,6 +111,14 @@ struct Index {
       }
     };
     this.refreshSavedPairing();
+    this.screenStateListener = (state: ScreenSessionUiState) => {
+      this.shareStatus = state.phase;
+      this.shareReason = state.statusText;
+    };
+    const initialScreenState: ScreenSessionUiState = ScreenShareSessionManager.shared().getState();
+    this.shareStatus = initialScreenState.phase;
+    this.shareReason = initialScreenState.statusText;
+    ScreenShareSessionManager.shared().addStateListener(this.screenStateListener);
     subscribeControlEvents(this.controlEventHandler);
     subscribeConnectionNotices(this.connectionNoticeHandler);
     subscribeMessageQueueChanged(this.messageQueueHandler);
@@ -130,6 +144,7 @@ struct Index {
 
   aboutToDisappear(): void {
     unsubscribeControlEvents(this.controlEventHandler);
+    ScreenShareSessionManager.shared().removeStateListener(this.screenStateListener);
     unsubscribeConnectionNotices(this.connectionNoticeHandler);
     unsubscribeMessageQueueChanged(this.messageQueueHandler);
     unsubscribeIncomingShare(this.incomingShareHandler);
@@ -294,6 +309,21 @@ struct Index {
 
   private pairedEndpoint(): string {
     return this.savedPairing !== undefined ? `${this.savedPairing.address}:${this.savedPairing.port}` : '';
+  }
+
+  private requestScreenShare(): void {
+    const context = this.hostContext();
+    if (context === undefined) {
+      this.shareReason = '应用上下文未就绪，请稍后重试。';
+      return;
+    }
+    ScreenShareSessionManager.shared().startSession(context as common.UIAbilityContext).catch(() => {
+    });
+  }
+
+  private stopScreenShare(): void {
+    ScreenShareSessionManager.shared().stopSession().catch(() => {
+    });
   }
 
   private pairedDeviceId(): string {
@@ -540,11 +570,10 @@ struct Index {
               shareStatus: this.shareStatus,
               shareReason: this.shareReason,
               onRequestShare: () => {
-                this.shareReason = '无声屏幕采集与媒体推流通道将在 M3 阶段接入。';
+                this.requestScreenShare();
               },
               onStopShare: () => {
-                this.shareStatus = 'stopped';
-                this.shareReason = '已停止屏幕共享。';
+                this.stopScreenShare();
               }
             })
           } else if (name === 'Settings') {

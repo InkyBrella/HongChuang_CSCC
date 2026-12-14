@@ -1,0 +1,440 @@
+/**
+ * 投屏媒体发送窗口与 0-3 级带回滞拥塞控制器。
+ *
+ * 32 字节大端 HL 媒体帧头布局（跨端统一规范）：
+ *   [0..1]   魔数 'H','L'（0x48, 0x4C）
+ *   [2]      版本号 version（uint8，当前必须为 1）
+ *   [3]      标志位 flags（uint8：关键帧 / 编码配置 / 可丢弃 / 隐私遮罩）
+ *   [4..7]   帧序号 seq（uint32 大端）
+ *   [8..15]  采集时间戳 captureTsUs（int64 大端，微秒）
+ *   [16..23] 编码完成时间戳 encodeDoneTsUs（int64 大端，微秒）
+ *   [24..25] 视频宽度 width（uint16 大端）
+ *   [26..27] 视频高度 height（uint16 大端）
+ *   [28..29] 旋转角度 rotation（uint16 大端）
+ *   [30]     时域层号 temporalLayer（uint8）
+ *   [31]     降级等级 degradationLevel（uint8）：编码侧回显 + 实时降级等级写回位，
+ *            发送前更新，供电脑端 HUD 直接展示
+ */
+
+export const MEDIA_HEADER_BYTES: number = 32;
+export const FLAG_KEY_FRAME: number = 0x01;
+export const FLAG_CODEC_CONFIG: number = 0x02;
+export const FLAG_DROPPABLE: number = 0x04;
+export const FLAG_PRIVACY_MASK: number = 0x08;
+
+/** 待发队列硬上限：超窗积压必须严格截留在应用层，绝不塞进底层 Socket 缓冲。 */
+const PENDING_QUEUE_HARD_LIMIT: number = 8;
+/** 关闭在途窗口的对照模式下，仅保留一个宽松的安全上限防止内存无限增长。 */
+const PENDING_QUEUE_SAFETY_LIMIT: number = 32;
+
+/** 等级 0 基线编码参数。 */
+const BASE_MAX_FPS: number = 30;
+const BASE_QP_MIN: number = 22;
+/** 各级降级参数。 */
+const LEVEL1_QP_MIN: number = 24;
+const LEVEL2_QP_MIN: number = 34;
+const LEVEL3_QP_MIN: number = 36;
+const LEVEL3_MAX_FPS: number = 15;
+const TSVC_MAX_FPS: number = 30;
+const NON_TSVC_MAX_FPS: number = 15;
+const LEVEL2_BITRATE_FACTOR: number = 0.6;
+const LEVEL3_BITRATE_FACTOR: number = 0.5;
+
+export interface ParsedMediaHeader {
+  valid: boolean;
+  flags: number;
+  seq: number;
+  width: number;
+  height: number;
+  rotation: number;
+  temporalLayer: number;
+  degradationLevel: number;
+}
+
+export interface ScreenAckPayload {
+  type?: string;
+  seq?: number;
+  recvTsUs?: number;
+  decodeUs?: number;
+  convertUs?: number;
+  droppedRender?: boolean;
+}
+
+export interface DegradationAction {
+  changed: boolean;
+  level: number;
+  maxFps: number;
+  qpMin: number;
+  targetBitrate: number;
+  requestKeyFrame: boolean;
+}
+
+export interface CongestionSnapshot {
+  level: number;
+  inFlightFrames: number;
+  pendingQueueFrames: number;
+  oldestUnackedAgeMs: number;
+  droppedFrames: number;
+  keyFrameRequests: number;
+  lastAckSeq: number;
+  lastDecodeUs: number;
+  ackWindowEnabled: boolean;
+}
+
+export function parseMediaHeader(frame: ArrayBuffer): ParsedMediaHeader {
+  if (frame.byteLength < MEDIA_HEADER_BYTES) {
+    return {
+      valid: false,
+      flags: 0,
+      seq: 0,
+      width: 0,
+      height: 0,
+      rotation: 0,
+      temporalLayer: 0,
+      degradationLevel: 0
+    };
+  }
+  const view = new DataView(frame);
+  if (view.getUint8(0) !== 0x48 || view.getUint8(1) !== 0x4C) {
+    return {
+      valid: false,
+      flags: 0,
+      seq: 0,
+      width: 0,
+      height: 0,
+      rotation: 0,
+      temporalLayer: 0,
+      degradationLevel: 0
+    };
+  }
+  const version = view.getUint8(2);
+  if (version !== 1) {
+    return {
+      valid: false,
+      flags: 0,
+      seq: 0,
+      width: 0,
+      height: 0,
+      rotation: 0,
+      temporalLayer: 0,
+      degradationLevel: 0
+    };
+  }
+  return {
+    valid: true,
+    flags: view.getUint8(3),
+    seq: view.getUint32(4, false),
+    width: view.getUint16(24, false),
+    height: view.getUint16(26, false),
+    rotation: view.getUint16(28, false),
+    temporalLayer: view.getUint8(30),
+    degradationLevel: view.getUint8(31)
+  };
+}
+
+export function writeDegradationLevelToFrame(frame: ArrayBuffer, level: number): void {
+  if (frame.byteLength < MEDIA_HEADER_BYTES) {
+    return;
+  }
+  new Uint8Array(frame)[31] = level & 0xFF;
+}
+
+export class ScreenCongestionController {
+  readonly baseBitrate: number;
+  readonly tsvcSupported: boolean;
+  readonly maxInFlight: number;
+  readonly ackWindowEnabled: boolean;
+  /** 应用层有界待发队列（硬上限 8 帧），超窗积压在此截留。 */
+  pendingQueue: ArrayBuffer[] = [];
+  /** 在途已发帧时间表：seq -> 发送时刻（毫秒）。 */
+  inFlightSentMs: Map<number, number> = new Map<number, number>();
+  currentLevel: number = 0;
+  level1EnteredAtMs: number = 0;
+  lowInFlightSinceMs: number = 0;
+  /** 等级 0 拥塞防抖计时起点（毫秒），0 表示当前无持续拥塞计时。 */
+  congestionSinceMs: number = 0;
+  awaitingKeyFrame: boolean = false;
+  droppedFrames: number = 0;
+  keyFrameRequests: number = 0;
+  lastAckSeq: number = 0;
+  lastDecodeUs: number = 0;
+
+  constructor(baseBitrate: number = 4000000, tsvcSupported: boolean = true,
+    maxInFlight: number = 4, ackWindowEnabled: boolean = true) {
+    this.baseBitrate = baseBitrate;
+    this.tsvcSupported = tsvcSupported;
+    this.maxInFlight = maxInFlight;
+    this.ackWindowEnabled = ackWindowEnabled;
+  }
+
+  enqueueEncodedFrame(frame: ArrayBuffer, nowMs: number): DegradationAction {
+    const hdr = parseMediaHeader(frame);
+    if (!hdr.valid) {
+      this.droppedFrames++;
+      return this.buildCurrentAction(false, false);
+    }
+    if (this.awaitingKeyFrame) {
+      const isKeyFrame = (hdr.flags & FLAG_KEY_FRAME) !== 0;
+      const isPurePrivacyMask = hdr.flags === FLAG_PRIVACY_MASK;
+      if (!isKeyFrame && !isPurePrivacyMask) {
+        // 等待关键帧期间，非关键帧且非纯隐私遮罩帧一律丢弃，尽快排干积压。
+        this.droppedFrames++;
+        return this.buildCurrentAction(false, false);
+      }
+      if (isKeyFrame) {
+        this.awaitingKeyFrame = false;
+      }
+    }
+    if (!this.ackWindowEnabled) {
+      // 对照实验：关闭在途控制模式，直接入队并维持等级 0。
+      while (this.pendingQueue.length >= PENDING_QUEUE_SAFETY_LIMIT) {
+        this.pendingQueue.shift();
+        this.droppedFrames++;
+      }
+      this.pendingQueue.push(frame);
+      this.currentLevel = 0;
+      return this.buildCurrentAction(false, false);
+    }
+    if (this.currentLevel >= 1 && this.tsvcSupported && (hdr.flags & FLAG_DROPPABLE) !== 0
+      && (this.inFlightSentMs.size >= 3 || this.pendingQueue.length >= 2)) {
+      // 拥塞期间且在途与队列均已明显积压时，才在发送前直接无损丢弃可丢弃的增强层帧。
+      this.droppedFrames++;
+      return this.buildCurrentAction(false, false);
+    }
+    while (this.pendingQueue.length >= PENDING_QUEUE_HARD_LIMIT) {
+      const dropped = this.pendingQueue.shift();
+      if (dropped === undefined) {
+        break;
+      }
+      this.droppedFrames++;
+    }
+    this.pendingQueue.push(frame);
+    return this.evaluate(nowMs);
+  }
+
+  popSendableFrames(nowMs: number): ArrayBuffer[] {
+    const sendable: ArrayBuffer[] = [];
+    if (!this.ackWindowEnabled) {
+      while (this.pendingQueue.length > 0) {
+        const frame = this.pendingQueue.shift();
+        if (frame === undefined) {
+          break;
+        }
+        const hdr = parseMediaHeader(frame);
+        if (!hdr.valid) {
+          this.droppedFrames++;
+          continue;
+        }
+        writeDegradationLevelToFrame(frame, this.currentLevel);
+        this.inFlightSentMs.set(hdr.seq, nowMs);
+        sendable.push(frame);
+      }
+      return sendable;
+    }
+    while (this.inFlightSentMs.size < this.maxInFlight && this.pendingQueue.length > 0) {
+      const frame = this.pendingQueue.shift();
+      if (frame === undefined) {
+        break;
+      }
+      const hdr = parseMediaHeader(frame);
+      if (!hdr.valid) {
+        this.droppedFrames++;
+        continue;
+      }
+      writeDegradationLevelToFrame(frame, this.currentLevel);
+      this.inFlightSentMs.set(hdr.seq, nowMs);
+      sendable.push(frame);
+    }
+    return sendable;
+  }
+
+  onAckReceived(ack: ScreenAckPayload, nowMs: number): DegradationAction {
+    if (typeof ack.seq === 'number') {
+      const ackSeq = ack.seq;
+      const ackedSeqs: number[] = [];
+      this.inFlightSentMs.forEach((sentAtMs: number, seq: number) => {
+        if (seq <= ackSeq) {
+          ackedSeqs.push(seq);
+        }
+      });
+      for (const seq of ackedSeqs) {
+        this.inFlightSentMs.delete(seq);
+      }
+      this.lastAckSeq = ackSeq;
+    }
+    if (typeof ack.decodeUs === 'number') {
+      this.lastDecodeUs = ack.decodeUs;
+    }
+    return this.evaluate(nowMs);
+  }
+
+  evaluate(nowMs: number): DegradationAction {
+    if (!this.ackWindowEnabled) {
+      return this.buildCurrentAction(false, false);
+    }
+    const entryLevel = this.currentLevel;
+    const inFlight = this.inFlightSentMs.size;
+    const oldestAgeMs = this.oldestUnackedAgeMs(nowMs);
+
+    // 重度（等级 3）：在途打满且队列严重积压，或仅在在途窗口确有积压且最老未确认帧超时。
+    // 后者要求 inFlight >= 3，防止应用横竖屏切换主线程短暂繁忙未消费 ACK 时，
+    // 在 inFlight = 1 下从 L0 一步误跳至 L3 压低帧率。
+    if ((inFlight >= this.maxInFlight && this.pendingQueue.length >= 4)
+      || (inFlight >= 3 && oldestAgeMs > 450)) {
+      this.droppedFrames += this.pendingQueue.length;
+      this.pendingQueue = [];
+      this.awaitingKeyFrame = true;
+      this.keyFrameRequests++;
+      this.currentLevel = 3;
+      this.congestionSinceMs = 0;
+      this.lowInFlightSinceMs = 0;
+      return {
+        changed: entryLevel !== 3,
+        level: 3,
+        maxFps: LEVEL3_MAX_FPS,
+        qpMin: LEVEL3_QP_MIN,
+        targetBitrate: Math.floor(this.baseBitrate * LEVEL3_BITRATE_FACTOR),
+        requestKeyFrame: true
+      };
+    }
+
+    if (this.currentLevel === 0) {
+      // 轻度（等级 1）进入判定：持续拥塞满 200ms 防抖，避免瞬时抖动误升级。
+      if (inFlight >= this.maxInFlight || oldestAgeMs > 120) {
+        if (this.congestionSinceMs === 0) {
+          this.congestionSinceMs = nowMs;
+        }
+        if (nowMs - this.congestionSinceMs >= 200) {
+          this.currentLevel = 1;
+          this.level1EnteredAtMs = nowMs;
+          this.congestionSinceMs = 0;
+          this.lowInFlightSinceMs = 0;
+        }
+      } else {
+        this.congestionSinceMs = 0;
+      }
+    } else if (this.currentLevel === 1) {
+      // 中度（等级 2）升级判定：连续保持拥塞满 600ms 才升级。
+      if (inFlight >= 3 || oldestAgeMs > 120) {
+        if (this.level1EnteredAtMs === 0) {
+          this.level1EnteredAtMs = nowMs;
+        }
+        if (nowMs - this.level1EnteredAtMs >= 600) {
+          this.currentLevel = 2;
+          this.lowInFlightSinceMs = 0;
+        }
+      } else if (inFlight <= 2 && oldestAgeMs <= 100) {
+        // 链路已恢复宽松，重置升级计时，避免历史偶发抖动累加误升 L2。
+        this.level1EnteredAtMs = 0;
+      }
+    }
+
+    // 回滞恢复判定：链路持续空闲满 1500ms 才回退一级，避免等级抖动。
+    if (this.currentLevel > 0) {
+      if (inFlight <= 2 && oldestAgeMs <= 100) {
+        if (this.lowInFlightSinceMs === 0) {
+          this.lowInFlightSinceMs = nowMs;
+        }
+        if (nowMs - this.lowInFlightSinceMs >= 1500) {
+          this.currentLevel = this.currentLevel - 1;
+          if (this.currentLevel > 0) {
+            this.lowInFlightSinceMs = nowMs;
+            if (this.currentLevel === 1) {
+              this.level1EnteredAtMs = 0;
+            }
+          } else {
+            this.lowInFlightSinceMs = 0;
+            this.congestionSinceMs = 0;
+          }
+        }
+      } else {
+        this.lowInFlightSinceMs = 0;
+      }
+    }
+
+    return this.buildCurrentAction(this.currentLevel !== entryLevel, false);
+  }
+
+  getSnapshot(nowMs: number): CongestionSnapshot {
+    return {
+      level: this.currentLevel,
+      inFlightFrames: this.inFlightSentMs.size,
+      pendingQueueFrames: this.pendingQueue.length,
+      oldestUnackedAgeMs: this.oldestUnackedAgeMs(nowMs),
+      droppedFrames: this.droppedFrames,
+      keyFrameRequests: this.keyFrameRequests,
+      lastAckSeq: this.lastAckSeq,
+      lastDecodeUs: this.lastDecodeUs,
+      ackWindowEnabled: this.ackWindowEnabled
+    };
+  }
+
+  reset(): void {
+    this.pendingQueue = [];
+    this.inFlightSentMs.clear();
+    this.currentLevel = 0;
+    this.level1EnteredAtMs = 0;
+    this.lowInFlightSinceMs = 0;
+    this.congestionSinceMs = 0;
+    this.awaitingKeyFrame = false;
+    this.droppedFrames = 0;
+    this.keyFrameRequests = 0;
+    this.lastAckSeq = 0;
+    this.lastDecodeUs = 0;
+  }
+
+  private buildCurrentAction(changed: boolean, requestKeyFrame: boolean): DegradationAction {
+    if (this.currentLevel === 3) {
+      return {
+        changed: changed,
+        level: 3,
+        maxFps: LEVEL3_MAX_FPS,
+        qpMin: LEVEL3_QP_MIN,
+        targetBitrate: Math.floor(this.baseBitrate * LEVEL3_BITRATE_FACTOR),
+        requestKeyFrame: requestKeyFrame
+      };
+    }
+    if (this.currentLevel === 2) {
+      return {
+        changed: changed,
+        level: 2,
+        maxFps: this.tsvcSupported ? TSVC_MAX_FPS : NON_TSVC_MAX_FPS,
+        qpMin: LEVEL2_QP_MIN,
+        targetBitrate: Math.floor(this.baseBitrate * LEVEL2_BITRATE_FACTOR),
+        requestKeyFrame: requestKeyFrame
+      };
+    }
+    if (this.currentLevel === 1) {
+      return {
+        changed: changed,
+        level: 1,
+        maxFps: this.tsvcSupported ? TSVC_MAX_FPS : NON_TSVC_MAX_FPS,
+        qpMin: LEVEL1_QP_MIN,
+        targetBitrate: this.baseBitrate,
+        requestKeyFrame: requestKeyFrame
+      };
+    }
+    return {
+      changed: changed,
+      level: 0,
+      maxFps: BASE_MAX_FPS,
+      qpMin: BASE_QP_MIN,
+      targetBitrate: this.baseBitrate,
+      requestKeyFrame: requestKeyFrame
+    };
+  }
+
+  private oldestUnackedAgeMs(nowMs: number): number {
+    let oldestSentMs = 0;
+    this.inFlightSentMs.forEach((sentAtMs: number) => {
+      if (oldestSentMs === 0 || sentAtMs < oldestSentMs) {
+        oldestSentMs = sentAtMs;
+      }
+    });
+    if (oldestSentMs === 0) {
+      return 0;
+    }
+    const ageMs = nowMs - oldestSentMs;
+    return ageMs > 0 ? ageMs : 0;
+  }
+}
