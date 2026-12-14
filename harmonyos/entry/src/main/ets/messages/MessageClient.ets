@@ -142,6 +142,63 @@ const flushingDevices: Set<string> = new Set<string>();
 /** 消息首选项缓存实例。 */
 let cachedMessageStore: preferences.Preferences | undefined = undefined;
 
+function serverEpochKey(deviceId: string): string {
+  return 'server-epoch-' + deviceId;
+}
+
+/** 消息存储串行链，保证读-改-写操作互斥执行。 */
+let messageStoreChain: Promise<void> = Promise.resolve();
+
+/**
+ * 以串行方式独占执行消息存储相关操作，避免并发读写造成数据丢失。
+ *
+ * @param work 需要互斥执行的异步工作
+ * @returns 工作函数的返回值
+ */
+async function runMessageStoreExclusive<T>(work: () => Promise<T>): Promise<T> {
+  const previous: Promise<void> = messageStoreChain;
+  let release: () => void = (): void => {};
+  messageStoreChain = new Promise<void>((resolve: () => void) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * 按请求 ID 原子移除单条待发项，读-改-写全程持有串行锁。
+ *
+ * @param context 应用上下文
+ * @param requestId 请求标识
+ * @returns 移除后队列剩余条数
+ */
+async function removePendingByRequestId(context: common.Context, requestId: string): Promise<number> {
+  let changed: boolean = false;
+  const remaining: number = await runMessageStoreExclusive<number>(async (): Promise<number> => {
+    const queue: OutboundMessageItem[] = await readPendingQueue(context);
+    const kept: OutboundMessageItem[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].requestId === requestId) {
+        changed = true;
+      } else {
+        kept.push(queue[i]);
+      }
+    }
+    if (changed) {
+      await writePendingQueue(context, kept);
+    }
+    return kept.length;
+  });
+  if (changed) {
+    notifyQueueChanged();
+  }
+  return remaining;
+}
+
 /**
  * 在监听器列表中查找指定监听器的下标。
  *
@@ -363,33 +420,36 @@ async function readInboundMessages(context: common.Context): Promise<InboundComp
 async function enqueueOutboundItem(context: common.Context, deviceId: string, requestId: string,
   kind: MessageContentKind, title: string, content: string,
   createdAtMs: number): Promise<SendMessageOutcome> {
-  const queue = await readPendingQueue(context);
-  const kept: OutboundMessageItem[] = [];
-  for (let i = 0; i < queue.length; i++) {
-    if (queue[i].requestId !== requestId) {
-      kept.push(queue[i]);
+  const queuedCount: number = await runMessageStoreExclusive<number>(async (): Promise<number> => {
+    const queue = await readPendingQueue(context);
+    const kept: OutboundMessageItem[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].requestId !== requestId) {
+        kept.push(queue[i]);
+      }
     }
-  }
-  const item: OutboundMessageItem = {
-    requestId: requestId,
-    deviceId: deviceId,
-    kind: kind,
-    title: title,
-    content: content,
-    createdAtMs: createdAtMs
-  };
-  kept.push(item);
-  while (kept.length > maxPendingOutbound) {
-    kept.shift();
-  }
-  await writePendingQueue(context, kept);
+    const item: OutboundMessageItem = {
+      requestId: requestId,
+      deviceId: deviceId,
+      kind: kind,
+      title: title,
+      content: content,
+      createdAtMs: createdAtMs
+    };
+    kept.push(item);
+    while (kept.length > maxPendingOutbound) {
+      kept.shift();
+    }
+    await writePendingQueue(context, kept);
+    return kept.length;
+  });
   notifyQueueChanged();
   const outcome: SendMessageOutcome = {
     status: 'queued',
     messageId: '',
     duplicate: false,
-    queuedCount: kept.length,
-    statusMessage: '当前无法直连电脑，已加入离线待发队列（待发 ' + String(kept.length) +
+    queuedCount: queuedCount,
+    statusMessage: '当前无法直连电脑，已加入离线待发队列（待发 ' + String(queuedCount) +
       ' 条），恢复连接后将自动送达。'
   };
   return outcome;
@@ -551,27 +611,14 @@ export async function sendOrQueueMessage(context: common.Context, pairing: Store
       } catch (_) {
       }
     }
-    const queue = await readPendingQueue(context);
-    const kept: OutboundMessageItem[] = [];
-    let removed = false;
-    for (let i = 0; i < queue.length; i++) {
-      if (queue[i].requestId === requestId) {
-        removed = true;
-      } else {
-        kept.push(queue[i]);
-      }
-    }
-    if (removed) {
-      await writePendingQueue(context, kept);
-    }
-    notifyQueueChanged();
+    const remainingCount: number = await removePendingByRequestId(context, requestId);
     flushPendingMessages(context, pairing.deviceId).catch((): void => {
     });
     const sentOutcome: SendMessageOutcome = {
       status: 'sent',
       messageId: messageId,
       duplicate: duplicate,
-      queuedCount: kept.length,
+      queuedCount: remainingCount,
       statusMessage: '已发送到电脑收件箱。'
     };
     return sentOutcome;
@@ -626,7 +673,6 @@ export async function flushPendingMessages(context: common.Context, deviceId: st
     if (pairing === undefined) {
       return 0;
     }
-    const removedRequestIds: string[] = [];
     let deliveredCount = 0;
     for (let i = 0; i < targets.length; i++) {
       const item = targets[i];
@@ -645,27 +691,16 @@ export async function flushPendingMessages(context: common.Context, deviceId: st
         break;
       }
       if (response.responseCode === 200 || response.responseCode === 201) {
-        removedRequestIds.push(item.requestId);
+        await removePendingByRequestId(context, item.requestId);
         deliveredCount += 1;
         continue;
       }
       if (response.responseCode === 400 || response.responseCode === 409 || response.responseCode === 413) {
-        removedRequestIds.push(item.requestId);
+        await removePendingByRequestId(context, item.requestId);
         continue;
       }
       break;
     }
-    if (removedRequestIds.length === 0) {
-      return deliveredCount;
-    }
-    const kept: OutboundMessageItem[] = [];
-    for (let i = 0; i < queue.length; i++) {
-      if (removedRequestIds.indexOf(queue[i].requestId) < 0) {
-        kept.push(queue[i]);
-      }
-    }
-    await writePendingQueue(context, kept);
-    notifyQueueChanged();
     return deliveredCount;
   } finally {
     flushingDevices.delete(deviceId);
@@ -702,18 +737,22 @@ export async function loadPendingMessages(context: common.Context,
  */
 export async function clearPendingMessages(context: common.Context, deviceId: string = ''): Promise<void> {
   if (deviceId.length === 0) {
-    await writePendingQueue(context, []);
+    await runMessageStoreExclusive(async (): Promise<void> => {
+      await writePendingQueue(context, []);
+    });
     notifyQueueChanged();
     return;
   }
-  const queue = await readPendingQueue(context);
-  const kept: OutboundMessageItem[] = [];
-  for (let i = 0; i < queue.length; i++) {
-    if (queue[i].deviceId !== deviceId) {
-      kept.push(queue[i]);
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const queue = await readPendingQueue(context);
+    const kept: OutboundMessageItem[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].deviceId !== deviceId) {
+        kept.push(queue[i]);
+      }
     }
-  }
-  await writePendingQueue(context, kept);
+    await writePendingQueue(context, kept);
+  });
   notifyQueueChanged();
 }
 
@@ -726,22 +765,27 @@ export async function clearPendingMessages(context: common.Context, deviceId: st
  */
 export async function recordInboundComputerMessage(context: common.Context,
   msg: InboundComputerMessage): Promise<boolean> {
-  const messages = await readInboundMessages(context);
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i].messageId === msg.messageId) {
-      return false;
+  const isNew: boolean = await runMessageStoreExclusive<boolean>(async (): Promise<boolean> => {
+    const messages = await readInboundMessages(context);
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i].messageId === msg.messageId) {
+        return false;
+      }
     }
+    messages.unshift(msg);
+    while (messages.length > maxRetainedInbound) {
+      messages.pop();
+    }
+    const store = await getMessageStore(context);
+    await store.put(inboundMessagesKey, JSON.stringify(messages));
+    await store.flush();
+    return true;
+  });
+  if (isNew) {
+    notifyInboundListeners(msg);
+    notifyQueueChanged();
   }
-  messages.unshift(msg);
-  while (messages.length > maxRetainedInbound) {
-    messages.pop();
-  }
-  const store = await getMessageStore(context);
-  await store.put(inboundMessagesKey, JSON.stringify(messages));
-  await store.flush();
-  notifyInboundListeners(msg);
-  notifyQueueChanged();
-  return true;
+  return isNew;
 }
 
 /**
@@ -761,9 +805,11 @@ export async function loadInboundComputerMessages(
  * @param context 应用上下文
  */
 export async function clearInboundComputerMessages(context: common.Context): Promise<void> {
-  const store = await getMessageStore(context);
-  await store.put(inboundMessagesKey, '[]');
-  await store.flush();
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    await store.put(inboundMessagesKey, '[]');
+    await store.flush();
+  });
   notifyQueueChanged();
 }
 
@@ -789,14 +835,16 @@ export async function loadLastEventSeq(context: common.Context, deviceId: string
  */
 export async function saveLastEventSeq(context: common.Context, deviceId: string,
   seq: number): Promise<void> {
-  const store = await getMessageStore(context);
-  const raw = await store.get(lastSeqKey(deviceId), 0);
-  const current = typeof raw === 'number' ? raw : 0;
-  if (seq <= current) {
-    return;
-  }
-  await store.put(lastSeqKey(deviceId), seq);
-  await store.flush();
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    const raw = await store.get(lastSeqKey(deviceId), 0);
+    const current = typeof raw === 'number' ? raw : 0;
+    if (seq <= current) {
+      return;
+    }
+    await store.put(lastSeqKey(deviceId), seq);
+    await store.flush();
+  });
 }
 
 /**
@@ -809,21 +857,23 @@ export async function saveLastEventSeq(context: common.Context, deviceId: string
  */
 export async function tryMarkEventIdSeen(context: common.Context, deviceId: string,
   eventId: string): Promise<boolean> {
-  const store = await getMessageStore(context);
-  const key = seenEventIdsKey(deviceId);
-  const raw = await store.get(key, '[]');
-  const text = typeof raw === 'string' ? raw : '[]';
-  const seen = parseEventIdArray(text);
-  if (seen.indexOf(eventId) >= 0) {
-    return false;
-  }
-  seen.push(eventId);
-  while (seen.length > maxRecentEventIds) {
-    seen.shift();
-  }
-  await store.put(key, JSON.stringify(seen));
-  await store.flush();
-  return true;
+  return await runMessageStoreExclusive<boolean>(async (): Promise<boolean> => {
+    const store = await getMessageStore(context);
+    const key = seenEventIdsKey(deviceId);
+    const raw = await store.get(key, '[]');
+    const text = typeof raw === 'string' ? raw : '[]';
+    const seen = parseEventIdArray(text);
+    if (seen.indexOf(eventId) >= 0) {
+      return false;
+    }
+    seen.push(eventId);
+    while (seen.length > maxRecentEventIds) {
+      seen.shift();
+    }
+    await store.put(key, JSON.stringify(seen));
+    await store.flush();
+    return true;
+  });
 }
 
 /**
@@ -834,10 +884,13 @@ export async function tryMarkEventIdSeen(context: common.Context, deviceId: stri
  * @param deviceId 电脑设备 ID
  */
 export async function resetDeviceEventCursorOnly(context: common.Context, deviceId: string): Promise<void> {
-  const store = await getMessageStore(context);
-  await store.delete(lastSeqKey(deviceId));
-  await store.delete(seenEventIdsKey(deviceId));
-  await store.flush();
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    await store.delete(lastSeqKey(deviceId));
+    await store.delete(seenEventIdsKey(deviceId));
+    await store.delete(serverEpochKey(deviceId));
+    await store.flush();
+  });
 }
 
 /**
@@ -848,16 +901,103 @@ export async function resetDeviceEventCursorOnly(context: common.Context, device
  * @param deviceId 电脑设备 ID
  */
 export async function resetDeviceEventSync(context: common.Context, deviceId: string): Promise<void> {
-  const store = await getMessageStore(context);
-  await store.delete(lastSeqKey(deviceId));
-  await store.delete(seenEventIdsKey(deviceId));
-  const queue = await readPendingQueue(context);
-  const kept: OutboundMessageItem[] = [];
-  for (let i = 0; i < queue.length; i++) {
-    if (queue[i].deviceId !== deviceId) {
-      kept.push(queue[i]);
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    await store.delete(lastSeqKey(deviceId));
+    await store.delete(seenEventIdsKey(deviceId));
+    await store.delete(serverEpochKey(deviceId));
+    const queue = await readPendingQueue(context);
+    const kept: OutboundMessageItem[] = [];
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i].deviceId !== deviceId) {
+        kept.push(queue[i]);
+      }
     }
-  }
-  await writePendingQueue(context, kept);
+    await writePendingQueue(context, kept);
+  });
   notifyQueueChanged();
+}
+
+/**
+ * 只读查询指定事件 ID 是否已被标记为已见。
+ *
+ * @param context 应用上下文
+ * @param deviceId 电脑设备 ID
+ * @param eventId 事件 ID
+ * @returns 是否已见（true 表示重复事件）
+ */
+export async function hasEventIdSeen(context: common.Context, deviceId: string,
+  eventId: string): Promise<boolean> {
+  const store = await getMessageStore(context);
+  const raw = await store.get(seenEventIdsKey(deviceId), '[]');
+  const text = typeof raw === 'string' ? raw : '[]';
+  const seen = parseEventIdArray(text);
+  return seen.indexOf(eventId) >= 0;
+}
+
+/**
+ * 幂等标记事件 ID 为已见（在串行锁内执行，超限淘汰最旧项）。
+ *
+ * @param context 应用上下文
+ * @param deviceId 电脑设备 ID
+ * @param eventId 事件 ID
+ */
+export async function markEventIdSeen(context: common.Context, deviceId: string,
+  eventId: string): Promise<void> {
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    const key = seenEventIdsKey(deviceId);
+    const raw = await store.get(key, '[]');
+    const text = typeof raw === 'string' ? raw : '[]';
+    const seen = parseEventIdArray(text);
+    if (seen.indexOf(eventId) < 0) {
+      seen.push(eventId);
+      while (seen.length > maxRecentEventIds) {
+        seen.shift();
+      }
+      await store.put(key, JSON.stringify(seen));
+    }
+    await store.flush();
+  });
+}
+
+/**
+ * 同步服务端纪元：纪元变化时重置补拉游标与事件去重表。
+ *
+ * @param context 应用上下文
+ * @param deviceId 电脑设备 ID
+ * @param serverEpoch 服务端纪元
+ * @returns 纪元是否发生变化（true 表示已触发游标重置）
+ */
+export async function syncServerEpoch(context: common.Context, deviceId: string,
+  serverEpoch: string): Promise<boolean> {
+  const trimmed = serverEpoch.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return await runMessageStoreExclusive<boolean>(async (): Promise<boolean> => {
+    const store = await getMessageStore(context);
+    const raw = await store.get(serverEpochKey(deviceId), '');
+    const stored = typeof raw === 'string' ? raw : '';
+    if (stored === trimmed) {
+      return false;
+    }
+    await store.put(serverEpochKey(deviceId), trimmed);
+    if (stored.length === 0) {
+      const seqRaw = await store.get(lastSeqKey(deviceId), 0);
+      const lastSeq = typeof seqRaw === 'number' ? seqRaw : 0;
+      if (lastSeq > 0) {
+        await store.put(lastSeqKey(deviceId), 0);
+        await store.delete(seenEventIdsKey(deviceId));
+        await store.flush();
+        return true;
+      }
+      await store.flush();
+      return false;
+    }
+    await store.put(lastSeqKey(deviceId), 0);
+    await store.delete(seenEventIdsKey(deviceId));
+    await store.flush();
+    return true;
+  });
 }

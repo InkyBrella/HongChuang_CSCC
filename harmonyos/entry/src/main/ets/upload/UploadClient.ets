@@ -34,6 +34,7 @@ interface UploadStatus {
 
 interface UploadError {
   code?: string;
+  activeUploadId?: string;
 }
 
 async function uploadConnection(deviceId: string): Promise<StoredPairing> {
@@ -58,10 +59,25 @@ function uploadErrorCode(response: PairedResponse): string {
   return '';
 }
 
+function uploadActiveConflictId(response: PairedResponse): string {
+  if (typeof response.result === 'string') {
+    try {
+      const body = JSON.parse(response.result) as UploadError | null;
+      if (body !== null && typeof body.activeUploadId === 'string' && isUploadIdentifier(body.activeUploadId)) {
+        return body.activeUploadId;
+      }
+    } catch (_) {
+      // 健康检查服务器可能返回纯文本响应，此处忽略解析失败。
+    }
+  }
+  return '';
+}
+
 function uploadErrorMessage(response: PairedResponse): string {
   switch (uploadErrorCode(response)) {
     case 'unauthorized': return '设备凭证已失效，请重新配对。';
     case 'upload_in_progress': return 'Windows 当前有一项上传任务。';
+    case 'upload_busy': return 'Windows 正在校验该上传任务，请稍候重试。';
     case 'upload_not_found': return 'Windows 找不到该上传任务。';
     case 'integrity_check_failed': return '文件校验失败。请取消这项任务并重新选择文件。';
     case 'chunk_integrity_check_failed': return '分块传输校验不一致，请继续上传以自动重传该分块。';
@@ -104,7 +120,19 @@ async function openUpload(pairing: StoredPairing, draft: UploadDraft, remember?:
   if (remember !== undefined) {
     await remember();
   }
-  const response = await uploadRequest(pairing, http.RequestMethod.POST, uploadsPath, JSON.stringify(draft.metadata));
+  let response = await uploadRequest(pairing, http.RequestMethod.POST, uploadsPath, JSON.stringify(draft.metadata));
+  if (response.responseCode === 409 && uploadErrorCode(response) === 'upload_in_progress') {
+    // 远端滞留旧活动上传时，尽力清理后自动重试一次创建。
+    const conflictId = uploadActiveConflictId(response);
+    if (conflictId.length > 0) {
+      try {
+        await uploadRequest(pairing, http.RequestMethod.DELETE, `${uploadsPath}/${conflictId}`);
+      } catch (_) {
+        // 清理失败时继续重试创建，由后续状态解析兜底。
+      }
+      response = await uploadRequest(pairing, http.RequestMethod.POST, uploadsPath, JSON.stringify(draft.metadata));
+    }
+  }
   if (response.responseCode >= 400 && response.responseCode < 500) {
     draft.createAttempted = false;
     if (remember !== undefined) {

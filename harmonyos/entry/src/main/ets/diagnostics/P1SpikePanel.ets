@@ -227,6 +227,18 @@ export struct P1SpikePanel {
       clearInterval(this.statsTimerId);
       this.statsTimerId = -1;
     }
+    if (this.isSpiking) {
+      // 离开预研页时兜底清理屏幕采集与长时任务，避免后台遗留。
+      this.isSpiking = false;
+      try {
+        hclScreenSpike.stopScreenSpike();
+      } catch (_) {
+      }
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx !== undefined) {
+        this.stopBackgroundTaskQuietly(ctx);
+      }
+    }
   }
 
   private delayMs(ms: number): Promise<void> {

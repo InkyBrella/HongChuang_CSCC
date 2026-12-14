@@ -75,6 +75,14 @@ export struct UploadPanel {
         this.draft = restored;
         this.status = '已验证原文件，可直接从断点继续上传。';
       } else {
+        if (this.draft !== undefined && this.draft.createAttempted) {
+          // 覆盖旧草稿前先尽力通知电脑取消旧任务，避免远端滞留。
+          try {
+            await cancelUpload(this.draft);
+          } catch (_) {
+            // 取消失败不阻塞新文件选择流程。
+          }
+        }
         this.status = '正在计算文件 SHA-256…';
         const selectedDraft = await prepareUpload(selected[0], this.deviceId);
         await saveUploadDraft(context, selectedDraft);
@@ -106,7 +114,7 @@ export struct UploadPanel {
         this.confirmed = offset;
         this.offsetKnown = true;
       }, async () => { await saveUploadDraft(context, draft); }, context.applicationInfo.debug, context);
-      await saveUploadDraft(context, undefined);
+      await saveUploadDraft(context, undefined, draft.deviceId);
       this.clearSelection();
       this.status = `Windows 已校验并保存 ${name}。`;
     } catch (error) {
@@ -125,7 +133,7 @@ export struct UploadPanel {
     this.working = true;
     try {
       await cancelUpload(draft);
-      await saveUploadDraft(context, undefined);
+      await saveUploadDraft(context, undefined, draft.deviceId);
       this.clearSelection();
       this.status = '已取消上传。';
     } catch (error) {
