@@ -1,3 +1,6 @@
+/**
+ * @file 底部导航页签、设备列表自适应配对卡片与设备详情视图。
+ */
 import { common } from '@kit.AbilityKit';
 import { DownloadPanel } from '../download/DownloadPanel';
 import {

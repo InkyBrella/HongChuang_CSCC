@@ -1,3 +1,8 @@
+/**
+ * @file 应用入口 Ability：管理 UIAbility 生命周期。
+ * 冷热启动（onCreate / onNewWant）时拦截启动 Want 中的系统分享内容；
+ * 前后台切换时联动配对资产目录、后台传输标记与发现服务的挂起/恢复。
+ */
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -7,29 +12,34 @@ import { stopDiscoveryResponder, suspendControlForBackground } from '../services
 import { captureIncomingShareWant, notifyAbilityForeground } from '../services/SystemShareBridge';
 
 export default class EntryAbility extends UIAbility {
+  /** 冷启动：初始化配对资产目录、清除后台标记，并拦截启动 Want 中的系统分享内容。 */
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     setPairingFilesDir(this.context.filesDir);
     setAbilityInBackground(false);
     captureIncomingShareWant(want).catch(() => {});
   }
 
+  /** 热启动：Ability 已在运行时接收新 Want，处理方式与冷启动一致。 */
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     setPairingFilesDir(this.context.filesDir);
     setAbilityInBackground(false);
     captureIncomingShareWant(want).catch(() => {});
   }
 
+  /** 回到前台：清除后台标记并通知分享桥接层恢复。 */
   onForeground(): void {
     setAbilityInBackground(false);
     notifyAbilityForeground();
   }
 
+  /** 退到后台：标记后台状态、停止发现应答并挂起控制通道，与传输保活服务联动。 */
   onBackground(): void {
     setAbilityInBackground(true);
     stopDiscoveryResponder();
     suspendControlForBackground();
   }
 
+  /** 创建主窗口并加载首页。 */
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.loadContent('pages/Index', (error) => {
       if (error.code) {

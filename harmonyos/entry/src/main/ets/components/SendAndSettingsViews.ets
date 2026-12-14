@@ -1,3 +1,6 @@
+/**
+ * @file 文本/文件发送交互视图与默认折叠开发者诊断区的设置页
+ */
 import { common } from '@kit.AbilityKit';
 import { AutoConnectOption, createAutoConnectOptions, SendDraft } from '../model/FrontendModels';
 import { InboundComputerMessage } from '../messages/MessageClient';

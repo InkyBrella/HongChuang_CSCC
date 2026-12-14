@@ -1,3 +1,8 @@
+/**
+ * @file P2 诊断面板：提供 HUKS 能力探测、设备密钥等级检查、会话复用开关、
+ * E1 双模式连接基准与链路吞吐基准等自检入口，用于验证配对信任链路与
+ * 传输协议的一致性表现。
+ */
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { detectDeviceKeyTier, DeviceKeyTier, probeHuksP256Support } from '../pairing/DeviceKeyAuth';
@@ -5,6 +10,7 @@ import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import { closeAllTrustedSessions, isSessionReuseEnabled, setSessionReuseEnabled } from '../pairing/TrustedDeviceSession';
 import { runLinkThroughputBenchmark, ThroughputResult } from './ThroughputBenchmark';
+import { runCrossPlatformVectorSelfTest, VectorSelfTestReport } from './ProtocolVectorSelfTest';
 
 interface ConnStatsRaw {
   tcpConnections?: number;
@@ -69,6 +75,7 @@ function percentile(sortedLatencies: number[], p: number): number {
   return sortedLatencies[index];
 }
 
+/** P2 诊断面板组件：聚合密钥体系自检、连接池策略开关与各基准测试操作。 */
 @Component
 export struct P2DiagnosticsPanel {
   @State private huksResult: string = '';
@@ -82,9 +89,38 @@ export struct P2DiagnosticsPanel {
   @State private p4Status: string = '';
   @State private p4Result: string = '';
   @State private isRunningP4: boolean = false;
+  @State private p5Status: string = '';
+  @State private p5Result: string = '';
+  @State private isRunningP5: boolean = false;
 
   aboutToAppear(): void {
     this.reuseEnabled = isSessionReuseEnabled();
+  }
+
+  private async runVectorSelfTest(): Promise<void> {
+    if (this.isRunningP5) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext();
+    if (context === undefined) {
+      this.p5Status = '暂时无法运行协议向量自检。';
+      return;
+    }
+    this.isRunningP5 = true;
+    try {
+      const report: VectorSelfTestReport = await runCrossPlatformVectorSelfTest();
+      this.p5Status = '自检完成：' + report.passedChecks + '/' + report.totalChecks + ' 项通过'
+        + (report.passed ? '，跨端向量全部一致。' : '，存在不一致项。');
+      this.p5Result = report.details.join('\n');
+      try {
+        writeTextFile(context.filesDir + '/p5-vector-selftest.json', JSON.stringify(report));
+      } catch (_) {
+      }
+    } catch (error) {
+      this.p5Status = '协议向量自检失败：' + errorText(error as Error);
+    } finally {
+      this.isRunningP5 = false;
+    }
   }
 
   private async probeHuksKey(): Promise<void> {
@@ -409,6 +445,34 @@ export struct P2DiagnosticsPanel {
         if (this.p4Result.length > 0) {
           Text(this.p4Result)
             .id('p4-throughput-result')
+            .fontSize(13)
+            .fontColor('#465367')
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor('#FFFFFF')
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 12 }) {
+        Text('跨端共享协议测试向量自检')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+        Button('运行协议向量自检')
+          .id('p5-run-vector-selftest')
+          .width('100%')
+          .enabled(!this.isRunningP5)
+          .onClick(() => {
+            this.runVectorSelfTest();
+          })
+        if (this.p5Status.length > 0) {
+          Text(this.p5Status)
+            .fontSize(14)
+        }
+        if (this.p5Result.length > 0) {
+          Text(this.p5Result)
+            .id('p5-vector-selftest-result')
             .fontSize(13)
             .fontColor('#465367')
         }

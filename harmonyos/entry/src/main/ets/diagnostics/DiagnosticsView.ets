@@ -1,3 +1,6 @@
+/**
+ * @file M0/M1/P1/P2/P5 开发者实验与连通性诊断总视图。
+ */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';

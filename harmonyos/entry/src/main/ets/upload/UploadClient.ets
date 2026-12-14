@@ -1,3 +1,9 @@
+/**
+ * @file 上传客户端：与 Windows 端执行分块上传协议。
+ * 按 1 MiB 粒度分块上传并携带 X-Chunk-Sha256 单块校验；分块失败时按退避序列
+ * 重试并向远端对账已提交偏移，从断点继续；创建任务遇 409 孤儿冲突时自动清理
+ * 远端滞留任务后重试；全程持有长时任务保活，退后台不中断传输。
+ */
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
@@ -147,6 +153,10 @@ async function openUpload(pairing: StoredPairing, draft: UploadDraft, remember?:
   return status;
 }
 
+/**
+ * 执行完整上传流程：打开/创建远端任务 → 分块循环（单块校验、退避重试与状态对账）
+ * → complete 落盘；期间通过长时任务保活并持续回报 Windows 已确认的偏移量。
+ */
 export async function sendUpload(draft: UploadDraft, progress: (committedOffset: number) => void,
   remember: () => Promise<void>, traceChunks: boolean, context?: common.Context): Promise<string> {
   controlChannelManager().beginActiveTransfer();
@@ -263,6 +273,7 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
   }
 }
 
+/** 取消远端上传任务，并要求 Windows 确认任务已进入 cancelled 状态。 */
 export async function cancelUpload(draft: UploadDraft): Promise<void> {
   if (!draft.createAttempted) {
     return;

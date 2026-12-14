@@ -1,8 +1,14 @@
+/**
+ * @file 上传面板组件：承载文件选择与断点续传的交互状态。
+ * 负责从本地恢复未完成草稿、重选原文件核验、上传/继续上传/取消的
+ * 按钮可用性控制，以及 Windows 已确认偏移量的进度展示。
+ */
 import { picker } from '@kit.CoreFileKit';
 import { cancelUpload, sendUpload } from './UploadClient';
 import { loadUploadDraft, saveUploadDraft } from './UploadDraftStore';
 import { prepareUpload, resumeUploadFromReselectedFile, UploadDraft } from './UploadFile';
 
+/** 上传面板：以 draft / attempted / offsetKnown 等状态驱动断点续传交互与进度展示。 */
 @Component
 export struct UploadPanel {
   @Prop @Watch('restoreSelection') deviceId: string = '';
@@ -19,6 +25,7 @@ export struct UploadPanel {
     this.restoreSelection();
   }
 
+  /** 设备切换或组件出现时，从本地恢复该设备的未完成上传草稿。 */
   private async restoreSelection(): Promise<void> {
     this.clearSelection();
     this.restoring = true;
@@ -54,6 +61,7 @@ export struct UploadPanel {
     this.offsetKnown = true;
   }
 
+  /** 选择新文件，或重选原文件：重选时先快速核验一致以沿用原断点任务。 */
   private async chooseFile(original?: UploadDraft): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (this.working || this.pairingBusy || this.restoring || context === undefined) {
@@ -100,6 +108,7 @@ export struct UploadPanel {
     }
   }
 
+  /** 发起或继续上传，完成后清除本地草稿并展示 Windows 落盘结果。 */
   private async startUpload(): Promise<void> {
     const draft = this.draft;
     const context = this.getUIContext().getHostContext();
@@ -124,6 +133,7 @@ export struct UploadPanel {
     }
   }
 
+  /** 取消远端上传任务并清除本地草稿。 */
   private async discardUpload(): Promise<void> {
     const draft = this.draft;
     const context = this.getUIContext().getHostContext();

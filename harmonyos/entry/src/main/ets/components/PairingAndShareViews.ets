@@ -1,3 +1,6 @@
+/**
+ * @file 扫码与免扫码配对弹窗及系统分享预览视图
+ */
 import { ScreenShareStatus } from '../model/FrontendModels';
 import {
   ScreenResolutionPreset,
