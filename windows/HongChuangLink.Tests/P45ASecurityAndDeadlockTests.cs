@@ -567,19 +567,22 @@ public sealed class P45ASecurityAndDeadlockTests
                 }
 
                 using var durationCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                durationCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                durationCts.CancelAfter(TimeSpan.FromSeconds(3));
                 var stopToken = durationCts.Token;
 
                 long authLoops = 0;
                 long mutateLoops = 0;
                 long listLoops = 0;
                 var tasks = new List<Task>(6);
+                Task StartStressWorker(Action work) =>
+                    Task.Factory.StartNew(work, CancellationToken.None, TaskCreationOptions.LongRunning,
+                        TaskScheduler.Default);
 
                 // 3 tasks hammering IssueChallenge + ExchangeSessionDetailed
                 for (var worker = 0; worker < 3; worker++)
                 {
                     var workerIndex = worker;
-                    tasks.Add(Task.Run(() =>
+                    tasks.Add(StartStressWorker(() =>
                     {
                         var clientNonce = RandomNumberGenerator.GetBytes(32);
                         var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
@@ -614,7 +617,7 @@ public sealed class P45ASecurityAndDeadlockTests
                 for (var worker = 0; worker < 2; worker++)
                 {
                     var workerIndex = worker;
-                    tasks.Add(Task.Run(() =>
+                    tasks.Add(StartStressWorker(() =>
                     {
                         var step = 0;
                         while (!stopToken.IsCancellationRequested)
@@ -630,20 +633,23 @@ public sealed class P45ASecurityAndDeadlockTests
                 }
 
                 // 1 task hammering GetDevices (ListDevices)
-                tasks.Add(Task.Run(() =>
+                tasks.Add(StartStressWorker(() =>
                 {
                     while (!stopToken.IsCancellationRequested)
                     {
                         var list = devices.GetDevices();
                         _ = list.Count;
                         Interlocked.Increment(ref listLoops);
+                        Thread.Yield();
                     }
                 }));
 
                 await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(15), token);
                 Assert(Interlocked.Read(ref authLoops) > 0 && Interlocked.Read(ref mutateLoops) > 0 &&
                        Interlocked.Read(ref listLoops) > 0,
-                    "All 6 concurrent stress workers must complete iterations without deadlock or unhandled exceptions.");
+                    $"All 6 concurrent stress workers must complete iterations without deadlock or unhandled exceptions. " +
+                    $"Completed iterations: auth={Interlocked.Read(ref authLoops)}, " +
+                    $"mutation={Interlocked.Read(ref mutateLoops)}, list={Interlocked.Read(ref listLoops)}.");
             }
             finally
             {
