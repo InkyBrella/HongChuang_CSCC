@@ -6,11 +6,22 @@ using Vortice.MediaFoundation;
 
 namespace HongChuangLink.Media;
 
+/// <summary>
+/// 解码器输出的紧凑 NV12 视频帧（YUV 4:2:0 半平面布局：前 Width * Height 字节为亮度 Y 平面，后接宽高减半的交错 UV 色度平面）。
+/// </summary>
 public sealed record Nv12Frame(int Width, int Height, ReadOnlyMemory<byte> Pixels);
 
+/// <summary>
+/// Annex B H.264 裸流离线语法剖析与抽样解码检验报告，记录字节长度、各类关键 NALU（SPS/PPS/IDR/非 IDR VCL）计数、
+/// 访问单元（AU）总数、Media Foundation 实际解码输出帧数、画面分辨率以及亮度平面非全零校验结果。
+/// </summary>
 public sealed record H264StreamInspection(int TotalBytes, int NaluCount, int SpsCount, int PpsCount, int IdrCount,
     int NonIdrVclCount, int AccessUnitCount, int DecodedFrameCount, int Width, int Height, bool HasNonZeroLuma);
 
+/// <summary>
+/// 基于 Windows Media Foundation 系统内置 H.264 MFT 解码器（CLSID_CMSH264DecoderMFT）的离线码流检查器与 Annex B 语法切分器。
+/// 负责在不依赖第三方编解码库的前提下完成原始起始码扫描、访问单元（Access Unit）边界重组、有限帧离线解码验证及首帧位图导出。
+/// </summary>
 public static class MediaFoundationH264
 {
     private static readonly Guid DecoderClass = new("62CE7E72-4C71-4D20-B15D-452831A87D9D");
@@ -20,7 +31,10 @@ public static class MediaFoundationH264
 
     private readonly record struct NaluRange(int Start, int HeaderOffset, int End);
 
-    // M0 probe for a finite 30 fps Annex B stream, submitted one access unit at a time.
+    /// <summary>
+    /// 使用进程内 Windows Media Foundation H.264 MFT 同步解码一组已切分的 Annex B 访问单元序列（默认按 30 fps 合成采样时间戳）。
+    /// 自动管理当前线程 COM 套间与 MF 运行时生命周期（兼容调用线程已处于不同 COM 套间模式的 RPC_E_CHANGED_MODE 场景）。
+    /// </summary>
     [SupportedOSPlatform("windows")]
     public static IReadOnlyList<Nv12Frame> Decode(IReadOnlyList<byte[]> accessUnits)
     {
@@ -58,9 +72,10 @@ public static class MediaFoundationH264
     }
 
     /// <summary>
-    /// Splits a raw Annex B byte stream into self-contained access units. Prefix NALUs (AUD, SEI, SPS, PPS)
-    /// stay attached to the picture they precede, and each new picture starts a fresh unit. Start codes are
-    /// preserved verbatim so the units can be submitted one at a time to a decoder.
+    /// 扫描 3 字节（00 00 01）或 4 字节（00 00 00 01）起始码，将连续 Annex B H.264 裸字节流切分为自包含的访问单元（Access Unit）：
+    /// AUD（Type 9）、SEI、SPS（Type 7）、PPS（Type 8）等前缀非 VCL 单元保持附着在其后紧邻的图像帧上；
+    /// 当遇到新的 AUD、在已有 VCL 后出现非 VCL 单元、或下一个 VCL 切片头中的首宏块地址（first_mb_in_slice）为 0 时触发切分，
+    /// 并原样保留起始码以便逐帧独立送入 MFT 解码器。
     /// </summary>
     public static IReadOnlyList<byte[]> SplitAccessUnits(ReadOnlySpan<byte> annexB)
     {
@@ -125,6 +140,11 @@ public static class MediaFoundationH264
         units.Add(unit);
     }
 
+    /// <summary>
+    /// 对 Annex B H.264 字节流执行离线结构剖析与抽样解码检验：
+    /// 统计 SPS/PPS/IDR/非 IDR 切片分布，自动对齐至首个包含 SPS 或 IDR 的解码同步点截取最多 maxFramesToDecode 个访问单元进行 MFT 解码，
+    /// 校验输出帧亮度平面是否包含有效非零像素，并可选将首帧转换为标准 24 位顶向下 BMP 文件落盘核验。
+    /// </summary>
     [SupportedOSPlatform("windows")]
     public static H264StreamInspection InspectAnnexBStream(ReadOnlySpan<byte> annexB, int maxFramesToDecode = 60,
         string? firstFrameBmpPath = null)
@@ -251,6 +271,7 @@ public static class MediaFoundationH264
                 ReadAvailableFrames(decoder, frames, ref dimensions);
             }
 
+            // 流末尾发送 EndOfStream 与 Drain 命令，强制 MFT 排空内部重排队列中缓存的延迟输出帧。
             decoder.ProcessMessage(TMessageType.MessageNotifyEndOfStream, 0);
             decoder.ProcessMessage(TMessageType.MessageCommandDrain, 0);
             ReadAvailableFrames(decoder, frames, ref dimensions);
@@ -308,6 +329,7 @@ public static class MediaFoundationH264
             {
                 return;
             }
+            // 当 SPS 参数集触发解码器输出分辨率或表面格式动态变更时，重新枚举并绑定 NV12 输出媒体类型。
             if (result == ResultCode.TransformStreamChange)
             {
                 dimensions = SelectNv12(decoder);
@@ -367,7 +389,7 @@ public static class MediaFoundationH264
                 throw new InvalidDataException("The decoder returned an NV12 surface without a stride.");
             }
 
-            // Both planes stride by the same pitch; a negative pitch simply walks toward lower addresses.
+            // Y 亮度平面与交错 UV 色度平面共享同一行步幅（pitch），逐行按实际画面宽度拷贝以剥离硬件解码表面的内存对齐填充字节；负步幅表示自底向上布局。
             CopyPlane(scanline0, pitch, 0, height, width, pixels, 0);
             CopyPlane(scanline0, pitch, height, height / 2, width, pixels, width * height);
         }
@@ -475,6 +497,7 @@ public static class MediaFoundationH264
         return false;
     }
 
+    // 扫描字节流中的 00 00 01 起始码前缀（若前一字节为 00 则合并为 4 字节 00 00 00 01 起始码），定位全部 NALU 起止区间。
     private static List<NaluRange> ParseNalus(ReadOnlySpan<byte> data)
     {
         var result = new List<NaluRange>();
@@ -522,12 +545,14 @@ public static class MediaFoundationH264
         }
     }
 
+    // 解析 VCL 切片头首字段 first_mb_in_slice（无符号指数哥伦布编码 ue(v)）：值为 0 代表新帧首个宏块切片，大于 0 代表同一帧的分片续接。
     private static bool StartsNewPicture(ReadOnlySpan<byte> data, NaluRange range)
     {
         var firstMb = ReadUnsignedExpGolomb(data, range.HeaderOffset + 1, range.End);
         return firstMb <= 0;
     }
 
+    // 按 H.264 规范 9.1 节读取单个无符号零阶指数哥伦布码元 ue(v)：统计前导零比特数 M 后再读取 M 位尾数，编码值为 (2^M - 1) + 尾数。
     private static int ReadUnsignedExpGolomb(ReadOnlySpan<byte> data, int start, int end)
     {
         var bitPosition = 0;

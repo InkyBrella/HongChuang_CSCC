@@ -12,12 +12,31 @@ using HongChuangLink.Host;
 using HongChuangLink.Media;
 using HongChuangLink.Probe;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
-internal static class P4MediaAndVirtualPhoneTests
+/// <summary>
+/// P4 32 字节大端媒体帧头编解码、流式 Media Foundation H.264 解码与 SIMD NV12 转 BGRA 转换、
+/// 跨平面传输令牌桶限流器以及虚拟手机客户端全链路传输与滑动确认窗口集成测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class P4MediaAndVirtualPhoneTests
 {
-    public static async Task RunAsync(CancellationToken token = default)
+    /// <summary>
+    /// 运行 P4 媒体帧头、流式解码色彩转换、传输限流及虚拟手机端到端投屏与文件传输测试。
+    /// </summary>
+    [Fact]
+    public async Task MediaHeaderStreamingDecoderTrafficLimiterAndVirtualPhoneEndToEndAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行 P4 媒体管线与虚拟手机集成内部测试流程。
+    /// </summary>
+    internal static async Task RunAsync(CancellationToken token = default)
     {
         VerifyMediaFrameHeader();
         if (OperatingSystem.IsWindows())
@@ -31,6 +50,9 @@ internal static class P4MediaAndVirtualPhoneTests
         Console.WriteLine("PASS: P4 32-byte media header, streaming MF H.264 + SIMD NV12->BGRA, cross-plane token bucket, virtual-phone G7 client, and ACK window.");
     }
 
+    /// <summary>
+    /// 验证 32 字节大端 <see cref="MediaFrameHeader"/> 的序列化布局、完整往返解析以及非法魔数/版本号/短包拒绝逻辑。
+    /// </summary>
     private static void VerifyMediaFrameHeader()
     {
         var header = new MediaFrameHeader
@@ -59,6 +81,9 @@ internal static class P4MediaAndVirtualPhoneTests
         Assert(!MediaFrameHeader.TryParse(packet.AsSpan(0, 31), out _, out _), "A 31-byte buffer is shorter than the header and must be rejected.");
     }
 
+    /// <summary>
+    /// 验证 Windows 平台流式 H.264 解码器连续访问单元解码、NV12 转不透明 BGRA 像素转换及 <c>Reset</c> 重置恢复。
+    /// </summary>
     [SupportedOSPlatform("windows")]
     private static void VerifyStreamingDecoder()
     {
@@ -86,6 +111,9 @@ internal static class P4MediaAndVirtualPhoneTests
         Assert(replay.Width == 64 && replay.Height == 64, "The post-reset frame must still decode to 64x64.");
     }
 
+    /// <summary>
+    /// 验证跨平面传输令牌桶限流器在无投屏会话时零延迟放行、投屏活跃时按设定速率节流及会话结束后自动解除节流。
+    /// </summary>
     private static async Task VerifyTransferTrafficLimiterAsync(CancellationToken token)
     {
         var limiter = new TransferTrafficLimiter();
@@ -107,6 +135,9 @@ internal static class P4MediaAndVirtualPhoneTests
         Assert(!limiter.IsThrottlingActive, "Ending the last screen session must clear IsThrottlingActive.");
     }
 
+    /// <summary>
+    /// 启动持久化宿主并驱动 <see cref="VirtualPhoneClient"/> 完成扫码配对、非对称会话鉴权、幂等消息、上下行文件传输、诊断端点及带确认窗口的 H.264 投屏流验证。
+    /// </summary>
     private static async Task RunVirtualPhoneEndToEndAsync(CancellationToken token)
     {
         var root = CreateTempDir();
@@ -193,6 +224,9 @@ internal static class P4MediaAndVirtualPhoneTests
         }
     }
 
+    /// <summary>
+    /// 验证媒体节流与吞吐诊断端点对未授权请求的 401 拦截及对有效会话令牌的正常响应。
+    /// </summary>
     private static async Task VerifyDiagnosticsEndpointsAsync(Uri origin, ProbeIdentity identity, VirtualPhoneClient vphone, CancellationToken token)
     {
         using var client = new HttpClient(CreateHandler(identity.Authority));

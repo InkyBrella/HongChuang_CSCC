@@ -8,8 +8,15 @@ using Windows.Storage.Streams;
 
 namespace HongChuangLink.App.Dialogs;
 
+/// <summary>
+/// 构建电脑端二维码配对邀请弹窗，负责渲染带外邀请码、展示倒计时与防偷拍安全提醒，
+/// 并在手机端扫码提交兑换请求后驱动电脑操作员二次确认审批与批准后自动收起流程。
+/// </summary>
 public static class PairingQrDialogBuilder
 {
+    /// <summary>
+    /// 创建绑定到当前宿主配对会话的二维码邀请与人工二次确认对话框。
+    /// </summary>
     public static ContentDialog Create(XamlRoot xamlRoot, string pcDisplayName, DiagnosticsHostService host,
         PairingSession pairing)
     {

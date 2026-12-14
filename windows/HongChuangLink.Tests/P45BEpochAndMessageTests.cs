@@ -10,6 +10,7 @@ using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
@@ -17,13 +18,24 @@ namespace HongChuangLink.Tests;
 /// 验证 P4.5-B 服务端事件纪元（<c>serverEpoch</c>）、宿主重启未送达电脑外发消息自动重挂、
 /// 中文消息原生 UTF-8 序列化不膨胀以及 <c>/v1/events</c> 累计 UTF-8 字节预算分页机制。
 /// </summary>
-public static class P45BEpochAndMessageTests
+[Collection("SerialHostSuite")]
+public sealed class P45BEpochAndMessageTests
 {
     /// <summary>
-    /// 执行 P4.5-B 事件纪元、未送达消息重挂与字节预算分页全部测试套件。
+    /// 运行 P4.5-B 服务端事件纪元轮换、未送达消息重启重挂与 UTF-8 字节预算分页全量测试。
+    /// </summary>
+    [Fact]
+    public async Task ServerEpochRotationUndeliveredMessageRehydrationAndUtf8ByteBudgetPagingAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行 P4.5-B 事件纪元、未送达消息重挂与字节预算分页内部测试流程。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    public static async Task RunAsync(CancellationToken cancellationToken = default)
+    internal static async Task RunAsync(CancellationToken cancellationToken = default)
     {
         TestByteBudgetPagingAndUtf8Sizing();
         await TestEpochRotationAndUndeliveredRehydrationEndToEndAsync(cancellationToken);

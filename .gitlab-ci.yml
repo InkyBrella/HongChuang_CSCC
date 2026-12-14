@@ -12,4 +12,4 @@ dotnet-core-host-tests:
     - dotnet build windows/HongChuangLink.Host/HongChuangLink.Host.csproj -c Release -warnaserror
     - dotnet build windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -warnaserror
     - dotnet build windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release -warnaserror
-    - dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build
+    - dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"

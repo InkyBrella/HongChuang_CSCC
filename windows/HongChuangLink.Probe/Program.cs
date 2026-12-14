@@ -9,6 +9,12 @@ using HongChuangLink.Media;
 using HongChuangLink.Probe;
 using Microsoft.Extensions.Hosting;
 
+// HongChuangLink.Probe 多模式诊断探针与实验驱动入口：
+// 1. 默认模式（--host / --port）：启动 M0 最小 TLS 1.3 + WSS 握手探针服务端，输出临时根 CA 与 SPKI 公钥 PIN；
+// 2. --virtual-phone：在无鸿蒙真机的实验环境中驱动 .NET 虚拟手机参考客户端，执行消息发送、分块上传、反向拉取与 H.264 弱网流控回放；
+// 3. --crash-enumerate：运行受 ALICE 启发的文件系统持久化屏障崩溃状态枚举器，对比正常实现与顺序/原子性故障变异的恢复一致性；
+// 4. --trust-matrix-host / --key-tier：提供双身份证书钉扎信任矩阵验证靶机与 TPM/CNG 硬件密钥层级探测；
+// 5. --inspect-h264 / --offline-play-h264 / --tcp-bench-*：提供 H.264 码流离线解码性能剖析与原生 TCP 吞吐基线测量。
 if (args is ["--help"])
 {
     PrintUsage();
@@ -55,6 +61,8 @@ if (args.Length > 0 && args[0] == "--key-tier")
     return await RunKeyTierAsync(args);
 }
 
+// 默认 M0 探针宿主模式：校验单播 IPv4 监听地址与可选的证书 SAN IP（用于验证客户端 IP SAN 不匹配拒绝行为），
+// 现场生成临时自签名 CA 与服务端证书并启动 HTTPS/WSS 端点。
 if (args.Length is not (4 or 6) ||
     args[0] != "--host" ||
     args[2] != "--port" ||
@@ -101,6 +109,7 @@ catch (IOException error)
     return 1;
 }
 
+// 离线检查 Annex B H.264 裸流文件：统计 NALU 结构并调用 Windows Media Foundation 解码前 N 帧，验证画面非全黑且可选导出首帧 BMP。
 static async Task<int> RunInspectAsync(string[] args)
 {
     string? file = null;
@@ -157,6 +166,8 @@ static async Task<int> RunInspectAsync(string[] args)
     return inspection.DecodedFrameCount > 0 ? 0 : 1;
 }
 
+// 启动证书信任矩阵验证靶机：同时生成两套独立自签名身份（Identity A 用于服务端监听，Identity B 作为非匹配对照），
+// 输出 JSON 参数供测试套件验证真假 CA 与真假 SPKI PIN 组合下的 TLS 拦截矩阵。
 static async Task<int> RunTrustMatrixHostAsync(string[] args)
 {
     string? host = null;
@@ -229,6 +240,8 @@ static async Task<int> RunTrustMatrixHostAsync(string[] args)
     }
 }
 
+// 运行上传存储引擎崩溃一致性状态枚举实验：遍历正常路径（None）与三种典型持久化违规变异（漏刷盘、先写元数据、原地非原子覆写）
+// 在不同刷盘间隔下的全部崩溃快照，验证正常实现零违规且所有故障变异均能被枚举器捕获。
 static async Task<int> RunCrashEnumerateAsync(string[] args)
 {
     string? jsonOut = null;
@@ -296,6 +309,7 @@ static async Task<int> RunCrashEnumerateAsync(string[] args)
     return allValid ? 0 : 1;
 }
 
+// 探测当前 Windows 主机的持久化身份密钥存储层级（硬件 TPM/PCP 或 DPAPI 保护的软件密钥回退），并在非保留模式下清理测试密钥句柄。
 static Task<int> RunKeyTierAsync(string[] args)
 {
     string? stateArg = null;
@@ -364,6 +378,7 @@ static Task<int> RunKeyTierAsync(string[] args)
     }
 }
 
+// 原生 TCP 吞吐基准服务端：接收连接并排空字节流，计算端到端传输耗时与有效吞吐率（Mbps），作为应用层协议开销的物理对照基线。
 static async Task<int> RunTcpBenchServerAsync(string[] args)
 {
     string? host = null;
@@ -444,6 +459,7 @@ static async Task<int> RunTcpBenchServerAsync(string[] args)
     return 0;
 }
 
+// 原生 TCP 吞吐基准客户端：向指定基准服务端连续推送固定字节数的伪随机负载并半关闭写通道，输出发送端吞吐统计 JSON。
 static async Task<int> RunTcpBenchClientAsync(string[] args)
 {
     string? host = null;
@@ -529,6 +545,8 @@ static async Task<int> RunTcpBenchClientAsync(string[] args)
     }
 }
 
+// 离线流式 H.264 解码与色彩空间转换基准：逐个访问单元驱动 StreamingH264Decoder 解码输出 NV12 并执行 NV12 转 BGRA，
+// 统计单帧硬件/软件 MFT 解码耗时与色彩转换耗时的 P50/P95/P99 微秒分位数。
 static async Task<int> RunOfflinePlayH264Async(string[] args)
 {
     string? file = null;
@@ -628,6 +646,8 @@ static async Task<int> RunOfflinePlayH264Async(string[] args)
     return decodedFrames > 0 ? 0 : 1;
 }
 
+// 虚拟手机命令行驱动入口：从指定状态文件恢复已配对的 VirtualPhoneClient 身份，执行消息投递、分块文件上传、
+// 反向分享下载或带带宽限速与 ACK 窗口开关的 H.264 投屏码流回放实验。
 static async Task<int> RunVirtualPhoneAsync(string[] args)
 {
     if (args.Length < 2)
@@ -760,6 +780,7 @@ static async Task<int> RunVirtualPhoneAsync(string[] args)
     }
 }
 
+// 对已升序排列的样本序列采用线性插值计算指定分位数（percentile 取值 0.0 至 1.0）。
 static double PercentileOfSorted(List<double> sortedSamples, double percentile)
 {
     if (sortedSamples.Count == 0)
@@ -779,6 +800,7 @@ static double PercentileOfSorted(List<double> sortedSamples, double percentile)
     return sortedSamples[lower] + (sortedSamples[upper] - sortedSamples[lower]) * weight;
 }
 
+// 校验候选地址是否为合法单播 IPv4 地址（首字节位于 1..223，排除 0.0.0.0 未指定地址与 224.0.0.0/4 组播及保留段）。
 static bool IsUnicastIpv4(IPAddress candidate) =>
     candidate.AddressFamily == AddressFamily.InterNetwork &&
     candidate.GetAddressBytes()[0] is > 0 and < 224;

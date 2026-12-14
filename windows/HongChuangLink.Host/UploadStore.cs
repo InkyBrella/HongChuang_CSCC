@@ -4,6 +4,9 @@ using System.Text.Json;
 
 namespace HongChuangLink.Host;
 
+/// <summary>
+/// 上传会话对外返回的一致性状态视图；仅当状态收敛为 completed 时暴露收件箱最终文件名 FileName。
+/// </summary>
 public sealed record UploadStatus(string UploadId, string State, long CommittedOffset, int ChunkSize, string? FileName);
 
 /// <summary>
@@ -35,6 +38,14 @@ public sealed class UploadException : Exception
     public string? ActiveUploadId { get; }
 }
 
+/// <summary>
+/// 支持幂等创建、断点续传、周期刷盘批处理与断电崩溃恢复的分块文件上传存储引擎。
+/// 核心持久化与并发不变式：
+/// 1. 顺序持久化屏障：meta.json 中持久化的 CommittedOffset 绝不超过 data.part 已通过 FlushToDiskAsync 刷入稳定介质的有效前缀；
+/// 2. 原子状态跃迁：meta.json 始终通过写透同目录 .tmp 文件再经 MoveFileWriteThrough 同卷原子替换更新，杜绝断电半截元数据；
+/// 3. 锁外重 I/O 与 IsBusy 互斥：全局异步锁 _gate 仅在内存状态校验与快速提交时短暂持有；网络流读取、续传前缀哈希重建与全量文件校验
+/// 均在锁外执行，并通过单记录 IsBusy 标志阻止针对同一会话的并发修改，防止慢速连接或大文件哈希阻塞全局其他设备。
+/// </summary>
 public sealed class UploadStore : IDisposable
 {
     public const int ChunkUnit = 1024 * 1024;
@@ -73,6 +84,8 @@ public sealed class UploadStore : IDisposable
     private readonly Func<long, IOException?>? _writeFaultInjector;
     private readonly IStorageFileSystem _fileSystem;
     private readonly TimeProvider _clock;
+    // _gate 保护 _byId、_byRequestId 字典以及各 UploadRecord 的状态字段与 ActiveStream 生命周期；
+    // 任何需要在锁外对某条 UploadRecord 执行耗时磁盘读取的操作，必须在释放 _gate 前将其 IsBusy 置为 true，并在重新获取 _gate 后复位。
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, UploadRecord> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _byRequestId = new(StringComparer.Ordinal);
@@ -83,6 +96,9 @@ public sealed class UploadStore : IDisposable
     /// </summary>
     public event Action<UploadCompletedNotification>? UploadCompleted;
 
+    /// <summary>
+    /// 初始化上传存储目录并立即扫描磁盘现有元数据执行崩溃一致性自检与状态恢复。
+    /// </summary>
     public UploadStore(string root, string? inbox = null, int commitIntervalChunks = 1,
         Action<string>? faultHook = null, Func<long, IOException?>? writeFaultInjector = null,
         IStorageFileSystem? fileSystem = null, TimeProvider? clock = null)
@@ -105,6 +121,10 @@ public sealed class UploadStore : IDisposable
         Recover();
     }
 
+    /// <summary>
+    /// 幂等创建或复用上传会话：校验请求标识符、文件名白名单（拦截路径穿越与 Windows DOS 保留设备名）及卷剩余空间；
+    /// 实施单设备单活动会话约束（静默超时且非 IsBusy 的陈旧会话将被自动取消回收），预创建空 data.part 刷盘后再原子持久化初始 meta.json。
+    /// </summary>
     public async Task<(UploadStatus Status, bool Created)> CreateAsync(string? requestId, string? fileName,
         long? size, string? sha256, CancellationToken cancellationToken, string? ownerDeviceId = null)
     {
@@ -217,6 +237,10 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 查询上传会话最新状态与已提交偏移量，供客户端在网络闪断或服务端重启后定位续传起点；
+    /// 若会话归属于其他已配对设备，统一返回 404 以防止跨设备枚举探测。
+    /// </summary>
     public async Task<UploadStatus> GetAsync(string? uploadId, CancellationToken cancellationToken,
         string? ownerDeviceId = null)
     {
@@ -231,6 +255,11 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 顺序写入指定偏移量的文件分块：
+    /// 先在锁内完成偏移与状态预检，随后释放全局锁读取网络请求体并校验可选的 X-Chunk-Sha256 单块摘要；
+    /// 重获锁后按需在锁外（受 IsBusy 保护）重建断点续传增量哈希上下文，最后写入数据流并按 _commitIntervalChunks 批处理间隔执行“先刷数据、后原子替换元数据”的持久化屏障。
+    /// </summary>
     public async Task<UploadStatus> PutChunkAsync(string? uploadId, long offset, long? contentLength,
         Stream body, CancellationToken cancellationToken, string? expectedChunkSha256 = null,
         string? ownerDeviceId = null)
@@ -272,6 +301,7 @@ public sealed class UploadStore : IDisposable
             _gate.Release();
         }
 
+        // 锁外接收网络分块负载并校验单块 SHA-256：多试读 1 字节以拦截实际字节流长于声明长度的越界负载，避免慢速网络长时间占用全局锁 _gate。
         var expectedLen = (int)expected;
         var rented = ArrayPool<byte>.Shared.Rent(expectedLen);
         try
@@ -346,6 +376,8 @@ public sealed class UploadStore : IDisposable
                     }
                     else
                     {
+                        // 服务端重启恢复后的首次续传：内存中尚无 RunningHash，需在锁外流式读取已落盘的 [0, offset) 前缀预热增量哈希。
+                        // 释放 _gate 前必须先关闭独占写句柄并置 IsBusy = true，防止并发 PutChunk/Complete/Cancel 在锁外读取期间介入。
                         DisposeActiveStreamQuietly(record);
                         record.IsBusy = true;
                         _gate.Release();
@@ -436,6 +468,8 @@ public sealed class UploadStore : IDisposable
                 record.UnflushedChunks = previousUnflushed + 1;
                 record.UpdatedAtUtc = _clock.GetUtcNow();
 
+                // 持久化顺序不变式核心屏障：仅当到达文件末尾或攒满 _commitIntervalChunks 个分块时触发磁盘刷盘；
+                // 必须严格先调用 ActiveStream.FlushToDiskAsync 确保数据落盘，再调用 Persist 原子推进 meta.json 中的 CommittedOffset。
                 var shouldFlush = nextOffset == record.Size || record.UnflushedChunks >= _commitIntervalChunks;
                 if (shouldFlush)
                 {
@@ -482,6 +516,12 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 完成分块上传并将文件交付至收件箱：
+    /// 1. 刷盘所有残余未持久化分块并验证整文件 SHA-256（若无内存增量哈希则在 IsBusy 保护下锁外流式重算）；
+    /// 2. 先将消解重名后的目标文件名 FinalName 持久化至 meta.json，再通过 MoveFileWriteThrough 同卷写透移入收件箱并附加 NTFS Zone.Identifier 标记；
+    /// 3. 若上次执行在文件移入收件箱后、completed 状态落盘前发生崩溃，重入时通过锁外核对收件箱目标文件哈希实现无损前滚幂等恢复。
+    /// </summary>
     public async Task<UploadStatus> CompleteAsync(string? uploadId, CancellationToken cancellationToken,
         string? ownerDeviceId = null)
     {
@@ -761,6 +801,9 @@ public sealed class UploadStore : IDisposable
         return resultStatus;
     }
 
+    /// <summary>
+    /// 取消进行中的上传会话：先将 cancelled 状态持久化至 meta.json（若刷盘失败则回滚内存状态），随后释放流句柄并删除临时 data.part。
+    /// </summary>
     public async Task<UploadStatus> CancelAsync(string? uploadId, CancellationToken cancellationToken,
         string? ownerDeviceId = null)
     {
@@ -806,6 +849,9 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 清除指定设备名下所有未完成的上传记录与磁盘临时目录（用于设备解绑吊销时的级联清理，不影响已交付至收件箱的已完成文件）。
+    /// </summary>
     public int PurgeDeviceUploads(string? ownerDeviceId)
     {
         var owner = NormalizeOwner(ownerDeviceId);
@@ -839,6 +885,9 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 释放存储引擎持有的全部活动写入流、增量哈希实例与异步互斥锁。
+    /// </summary>
     public void Dispose()
     {
         if (_disposed)
@@ -855,6 +904,11 @@ public sealed class UploadStore : IDisposable
         _gate.Dispose();
     }
 
+    // 启动崩溃自愈流程：
+    // 1. 清理残留的 meta.json.tmp 临时文件、格式损坏目录以及超过 RetentionPeriod 的过期记录；
+    // 2. 对 receiving 状态执行数据与元数据对齐修复：若 data.part 因未提交写入而长于 CommittedOffset，则精确截断并刷盘回退至 CommittedOffset；
+    //    若 data.part 已迁走但收件箱对应 FinalName 文件大小与 SHA-256 完全匹配，则前滚收敛为 completed；否则降级为 failed；
+    // 3. 强制修复单设备至多存在一个 receiving 活动会话的不变式。
     private void Recover()
     {
         foreach (var directory in _fileSystem.EnumerateDirectories(_uploads))
@@ -1156,6 +1210,9 @@ public sealed class UploadStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 将底层 I/O 异常转换为协议层 UploadException：识别 POSIX ENOSPC（28）及 Win32 磁盘满错误码（0x70 / 0x27）并映射为 HTTP 507。
+    /// </summary>
     public static UploadException MapIoException(IOException error)
     {
         var diskFull = error.HResult == 28 || (error.HResult & 0xFFFF) is 0x70 or 0x27;
@@ -1189,6 +1246,8 @@ public sealed class UploadStore : IDisposable
         return $"upload-{Guid.NewGuid():N}.bin";
     }
 
+    // 两阶段原子持久化 meta.json：先以 WriteThroughFile 写透并刷盘同目录临时文件 meta.json.tmp，
+    // 再调用 MoveFileWriteThrough 在同卷上写透原子替换正式 meta.json，确保任意时刻断电均不会产生半截 JSON。
     private void Persist(UploadRecord record)
     {
         var directory = UploadDirectory(record.UploadId);
@@ -1276,6 +1335,7 @@ public sealed class UploadStore : IDisposable
     private static bool IsSha256(string? value) =>
         value is { Length: 64 } && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    // 严格校验单段安全文件名：拒绝路径分隔符、控制字符、冒号（阻断注入 NTFS 备用数据流）、尾随空格或句点以及 CON/NUL/COM1 等 Windows 保留设备名。
     private static bool IsSafeFileName(string? fileName)
     {
         if (string.IsNullOrEmpty(fileName) || fileName.Length > 255 || fileName is "." or "..")

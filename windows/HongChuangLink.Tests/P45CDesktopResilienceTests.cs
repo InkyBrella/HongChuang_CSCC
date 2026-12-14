@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HongChuangLink.Core;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
@@ -13,12 +14,22 @@ namespace HongChuangLink.Tests;
 /// 验证 P4.5-C 桌面端网卡智能分类与虚拟/代理降权排序、宿主启动失败中文原因分类，
 /// 以及崩溃遗留孤儿叶证书 CNG 容器账本自动清扫与正常退出零残留机制。
 /// </summary>
-public static class P45CDesktopResilienceTests
+[Collection("SerialHostSuite")]
+public sealed class P45CDesktopResilienceTests
 {
     /// <summary>
-    /// 同步执行全部 P4.5-C 桌面端健壮性单元测试。
+    /// 运行 P4.5-C 桌面端网卡分类降权、宿主启动失败中文诊断与孤儿叶证书 CNG 容器自动清扫全量测试。
     /// </summary>
-    public static void Run()
+    [Fact]
+    public void NetworkInterfaceClassificationStartFailureDiagnosticsAndOrphanCngSweep()
+    {
+        Run();
+    }
+
+    /// <summary>
+    /// 同步执行全部 P4.5-C 桌面端健壮性内部单元测试。
+    /// </summary>
+    internal static void Run()
     {
         VerifyNetworkInterfaceClassificationAndSorting();
         VerifyStartFailureClassification();
@@ -31,7 +42,7 @@ public static class P45CDesktopResilienceTests
     /// <summary>
     /// 异步包装入口，便于与异步测试管线统一衔接。
     /// </summary>
-    public static Task RunAsync(CancellationToken cancellationToken = default)
+    internal static Task RunAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Run();
