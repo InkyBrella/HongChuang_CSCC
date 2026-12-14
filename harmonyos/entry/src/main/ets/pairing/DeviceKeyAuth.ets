@@ -430,9 +430,14 @@ async function postPinnedJson(pairing: PairingPreview, path: string, jsonBody: s
 }
 
 async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchangeResult> {
+  return await exchangeChallengeAttempt(pairing, true);
+}
+
+async function exchangeChallengeAttempt(pairing: StoredPairing,
+  allowRetry: boolean): Promise<SessionExchangeResult> {
   const privateKey = pairing.privateKey;
   if (privateKey === undefined || privateKey.length === 0) {
-    throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
   const clientNonce = randomBytes(32);
   const challengeBody: ChallengeRequestBody = {
@@ -441,6 +446,9 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
   };
   const challengeResponse = await postPinnedJson(pairing, '/v1/auth/challenge', JSON.stringify(challengeBody));
   if (challengeResponse.statusCode === 401 || challengeResponse.statusCode === 403) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
     throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
   }
   if (challengeResponse.statusCode !== 200) {
@@ -468,7 +476,16 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
     signature: signature
   };
   const sessionResponse = await postPinnedJson(pairing, '/v1/auth/session', JSON.stringify(sessionBody));
+  if (sessionResponse.statusCode === 409) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
+    throw new Error('认证挑战已过期，请稍后重试。');
+  }
   if (sessionResponse.statusCode === 401 || sessionResponse.statusCode === 403) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
     throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
   }
   if (sessionResponse.statusCode !== 200) {
@@ -495,8 +512,8 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
 
 export async function getValidSessionToken(pairing: StoredPairing,
   forceRefresh: boolean = false): Promise<string> {
-  if (pairing.credential.length === 43 || pairing.privateKey === undefined || pairing.privateKey.length === 0) {
-    return pairing.credential;
+  if (pairing.privateKey === undefined || pairing.privateKey.length === 0) {
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
   const key = sessionCacheKey(pairing.deviceId, pairing);
   if (!forceRefresh) {
@@ -526,32 +543,37 @@ export function invalidateSessionToken(deviceId: string): void {
 }
 
 export async function acquireWsTicket(pairing: StoredPairing): Promise<WsTicketGrant> {
-  if (pairing.credential.length === 0 && pairing.privateKey !== undefined && pairing.privateKey.length > 0) {
-    const result = await exchangeChallenge(pairing);
-    return {
-      wsTicket: result.wsTicket,
-      clientNonce: result.clientNonce,
-      serverNonce: result.serverNonce
-    };
+  if (pairing.privateKey === undefined || pairing.privateKey.length === 0) {
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
-  const clientNonce = randomBytes(32);
-  const ticketBody: WsTicketRequestBody = { clientNonce: bytesToHex(clientNonce) };
-  const ticketResponse = await postPinnedJson(pairing, '/v1/auth/ws-ticket', JSON.stringify(ticketBody),
-    pairing.credential);
-  if (ticketResponse.statusCode === 401 || ticketResponse.statusCode === 403) {
-    throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
+  const key = sessionCacheKey(pairing.deviceId, pairing);
+  const cached = sessionCache.get(key);
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    const clientNonce = randomBytes(32);
+    const ticketBody: WsTicketRequestBody = { clientNonce: bytesToHex(clientNonce) };
+    const ticketResponse = await postPinnedJson(pairing, '/v1/auth/ws-ticket', JSON.stringify(ticketBody),
+      cached.sessionToken);
+    if (ticketResponse.statusCode === 200) {
+      const payload = parseWsTicketPayload(ticketResponse.body);
+      if (payload === undefined) {
+        throw new Error('WebSocket 票据响应无效。');
+      }
+      return {
+        wsTicket: payload.wsTicket,
+        clientNonce: clientNonce,
+        serverNonce: hexToBytes(payload.serverNonce)
+      };
+    }
+    if (ticketResponse.statusCode !== 401) {
+      throw new Error('获取 WebSocket 票据失败。');
+    }
+    sessionCache.delete(key);
   }
-  if (ticketResponse.statusCode !== 200) {
-    throw new Error('获取 WebSocket 票据失败。');
-  }
-  const payload = parseWsTicketPayload(ticketResponse.body);
-  if (payload === undefined) {
-    throw new Error('WebSocket 票据响应无效。');
-  }
+  const result = await exchangeChallenge(pairing);
   return {
-    wsTicket: payload.wsTicket,
-    clientNonce: clientNonce,
-    serverNonce: hexToBytes(payload.serverNonce)
+    wsTicket: result.wsTicket,
+    clientNonce: result.clientNonce,
+    serverNonce: result.serverNonce
   };
 }
 

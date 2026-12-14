@@ -41,7 +41,7 @@ import {
   loadLastEventSeq,
   MessageContentKind,
   recordInboundComputerMessage,
-  resetDeviceEventSync,
+  resetDeviceEventCursorOnly,
   saveLastEventSeq,
   tryMarkEventIdSeen
 } from '../messages/MessageClient';
@@ -353,7 +353,7 @@ export class ControlChannelManager {
           this.notifyOnline(deviceId, false);
           await markPairedComputerNeedsRepairing(context, deviceId, true).catch(() => {
           });
-          resetDeviceEventSync(context, deviceId).catch(() => {
+          resetDeviceEventCursorOnly(context, deviceId).catch(() => {
           });
           this.notifyRevoked(deviceId);
           return 'revoked';
@@ -575,7 +575,7 @@ export class ControlChannelManager {
       if (this.context !== undefined) {
         markPairedComputerNeedsRepairing(this.context, deviceId, true).catch(() => {
         });
-        resetDeviceEventSync(this.context, deviceId).catch(() => {
+        resetDeviceEventCursorOnly(this.context, deviceId).catch(() => {
         });
       }
       this.notifyRevoked(deviceId);
