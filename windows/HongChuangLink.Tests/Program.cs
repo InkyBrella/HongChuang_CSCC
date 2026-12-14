@@ -154,6 +154,7 @@ await P4MediaAndVirtualPhoneTests.RunAsync(token);
 await P45ASecurityAndDeadlockTests.RunAsync(token);
 await P45BStorageTests.RunAsync(token);
 await P45BEpochAndMessageTests.RunAsync(token);
+await P45CDesktopResilienceTests.RunAsync(token);
 
 if (OperatingSystem.IsWindows())
 {

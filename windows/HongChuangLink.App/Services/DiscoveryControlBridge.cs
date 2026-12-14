@@ -51,7 +51,7 @@ public static class DiscoveryControlBridge
         }
 
         return new ConnectionPreferencesSnapshot(
-            host.HasAuthorizedPairedDevice,
+            host.HasSavedPairedDevice,
             host.AutoScanEnabled,
             mode);
     }

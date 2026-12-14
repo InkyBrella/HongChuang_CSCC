@@ -333,11 +333,46 @@ public sealed partial class MainWindow
 
     private void OnRefreshMessagesClick(object sender, RoutedEventArgs e) => RefreshMessagesUi();
 
-    private void OnClearMessagesClick(object sender, RoutedEventArgs e)
+    private async void OnClearMessagesClick(object sender, RoutedEventArgs e)
     {
-        if (_messagesBusy || _isClosingCleanedUp)
+        if (_messagesBusy || _isClosingCleanedUp || _pairDialogOpen || _confirmDialogOpen)
         {
             return;
+        }
+
+        var hasMessages = _diagnostics.GetStoredMessages(null, 1).Count > 0;
+        if (!hasMessages)
+        {
+            OutboundMessageStatusText.Text = "当前没有可清空的文本与链接消息记录。";
+            return;
+        }
+
+        if (RootLayout.XamlRoot is { } xamlRoot)
+        {
+            _confirmDialogOpen = true;
+            ContentDialogResult result;
+            try
+            {
+                var confirmDialog = new ContentDialog
+                {
+                    XamlRoot = xamlRoot,
+                    Title = "清空消息记录",
+                    Content = "确认清空全部收发文本与链接消息记录？此操作不可撤销。",
+                    PrimaryButtonText = "确认清空",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                result = await confirmDialog.ShowAsync();
+            }
+            finally
+            {
+                _confirmDialogOpen = false;
+            }
+
+            if (result != ContentDialogResult.Primary || _isClosingCleanedUp || _messagesBusy)
+            {
+                return;
+            }
         }
 
         _diagnostics.ClearStoredMessages();
@@ -413,7 +448,7 @@ public sealed partial class MainWindow
         }
         catch (Exception)
         {
-            // Unpackaged desktop sessions without a registered AUMID fall back to the in-window banner.
+            // 未打包桌面会话缺少已注册 AUMID 时静默回退至窗口内通知浮层。
         }
     }
 }
