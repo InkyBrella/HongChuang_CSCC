@@ -3,12 +3,21 @@ using System.Text;
 
 namespace HongChuangLink.Host;
 
+public readonly record struct PairWindowStatus(
+    bool IsOpen,
+    int RemainingSeconds,
+    int FailureCount,
+    bool LockedOutByAnomaly,
+    int NegotiatingCount,
+    string? LatestNegotiatingClient);
+
 public sealed record PairRequestResponse(string RequestId, string Status, string? DeviceId, string? Credential,
     string ServerId, string ServerName);
 
 public enum PairCreateOutcome
 {
     Created,
+    WindowClosed,
     InvalidCommit,
     InvalidInstanceId,
     InvalidPublicKey,
@@ -36,9 +45,8 @@ public enum PairPollOutcome
 /// <summary>
 /// In-memory registry of verification-code pairing requests using a Commit-Reveal short authentication string
 /// (SAS). The phone first commits to a nonce, the host answers with its own nonce, the phone reveals its nonce,
-/// and both ends derive and compare the same 6-digit code. Each approved credential is claimable for a short
-/// window by the holder of the poll token until acknowledged, then scrubbed. Requests arrive unauthenticated,
-/// so the store bounds what one sender can hold and forgets finished requests.
+/// and both ends derive and compare the same 6-digit code. Requests are accepted only while the operator's
+/// pairing window is open, and repeated negotiation failures trip an anomaly lockout that closes the window.
 /// </summary>
 public sealed class PairRequestStore
 {
@@ -50,11 +58,17 @@ public sealed class PairRequestStore
     /// </summary>
     public const int MaxPendingPerSource = 2;
 
+    public const int MaxStoredEntries = 64;
+
+    public const int MaxWindowFailures = 3;
+
+    public static TimeSpan PairingWindowDuration { get; } = TimeSpan.FromMinutes(2);
+
     public static TimeSpan Lifetime { get; } = TimeSpan.FromSeconds(120);
 
     /// <summary>
-    /// Window during which an approved credential remains re-readable by the holder of the poll token before it is
-    /// auto-scrubbed to <see cref="StatusRedeemed"/> if no acknowledgement was received.
+    /// Window during which an approved device identifier remains re-readable by the holder of the poll token
+    /// before transitioning to <see cref="StatusRedeemed"/> if no acknowledgement was received.
     /// </summary>
     public static TimeSpan ClaimWindow { get; } = TimeSpan.FromSeconds(30);
 
@@ -67,101 +81,256 @@ public sealed class PairRequestStore
     private readonly object _gate = new();
     private readonly TimeProvider _clock;
     private readonly Dictionary<string, Entry> _byId = new(StringComparer.Ordinal);
+    private bool _requireExplicitWindow = true;
+    private DateTimeOffset? _windowExpiresAtUtc;
+    private int _windowFailures;
+    private bool _lockedOutByAnomaly;
+    private long _nextSequence;
+
+    public event Action? WindowStateChanged;
 
     public PairRequestStore(TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
     }
 
-    public (PairCreateOutcome Outcome, PairCreateTicket? Ticket) Create(string? clientName, string? platform,
-        string remoteIp, string? clientInstanceId, string? commitHex, string? clientPublicKeyBase64 = null,
-        string? clientKeyTier = null)
+    public bool RequireExplicitWindow
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _requireExplicitWindow;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _requireExplicitWindow = value;
+            }
+        }
+    }
+
+    public int StoredCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _byId.Count;
+            }
+        }
+    }
+
+    public void OpenPairingWindow(TimeSpan? duration = null)
+    {
+        var windowSpan = duration is { Ticks: > 0 } custom ? custom : PairingWindowDuration;
+        lock (_gate)
+        {
+            _windowFailures = 0;
+            _lockedOutByAnomaly = false;
+            _windowExpiresAtUtc = _clock.GetUtcNow() + windowSpan;
+            PruneLocked();
+        }
+
+        RaiseWindowStateChanged();
+    }
+
+    public void ClosePairingWindow()
     {
         lock (_gate)
         {
+            _windowExpiresAtUtc = null;
+            RemoveAwaitingRevealLocked();
             PruneLocked();
+        }
 
-            var instanceId = clientInstanceId?.Trim();
-            if (string.IsNullOrEmpty(instanceId) || instanceId.Length > 128 || instanceId.Contains('\0'))
-            {
-                return (PairCreateOutcome.InvalidInstanceId, null);
-            }
+        RaiseWindowStateChanged();
+    }
 
-            if (!TryParseHex32(commitHex, out var commitBytes))
-            {
-                return (PairCreateOutcome.InvalidCommit, null);
-            }
+    public PairWindowStatus GetWindowStatus()
+    {
+        bool windowChanged;
+        PairWindowStatus snapshot;
+        lock (_gate)
+        {
+            windowChanged = PruneLocked();
+            var now = _clock.GetUtcNow();
+            var isOpen = IsWindowOpenLocked(now);
+            var remainingSeconds = isOpen && _windowExpiresAtUtc is { } expiresAt
+                ? Math.Max(1, (int)Math.Ceiling((expiresAt - now).TotalSeconds))
+                : 0;
 
-            var publicKey = clientPublicKeyBase64 ?? string.Empty;
-            if (publicKey.Length > 512 || publicKey.Contains('\0'))
-            {
-                return (PairCreateOutcome.InvalidCommit, null);
-            }
-
-            if (!string.IsNullOrEmpty(publicKey))
-            {
-                if (!DeviceSessionAuth.TryNormalizeP256Spki(publicKey, out var normalizedKey))
-                {
-                    return (PairCreateOutcome.InvalidPublicKey, null);
-                }
-
-                publicKey = normalizedKey;
-            }
-
-            // A phone that asks again (same source and instance) replaces its own earlier request instead of
-            // stacking up prompts.
+            var negotiatingCount = 0;
+            Entry? latestNegotiating = null;
             foreach (var entry in _byId.Values)
             {
-                if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) &&
-                    string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
-                    string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
-                {
-                    entry.Status = StatusExpired;
-                }
-            }
-
-            var pendingTotal = 0;
-            var pendingFromSource = 0;
-            foreach (var entry in _byId.Values)
-            {
-                if (entry.Status != StatusPending && entry.Status != StatusAwaitingReveal)
+                if (entry.Status != StatusAwaitingReveal)
                 {
                     continue;
                 }
 
-                pendingTotal++;
-                if (string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal))
+                negotiatingCount++;
+                if (latestNegotiating is null || entry.Sequence > latestNegotiating.Sequence)
                 {
-                    pendingFromSource++;
+                    latestNegotiating = entry;
                 }
             }
 
-            if (pendingTotal >= MaxPending || pendingFromSource >= MaxPendingPerSource)
+            string? latestClient = null;
+            if (latestNegotiating is not null)
             {
-                return (PairCreateOutcome.TooManyRequests, null);
+                latestClient = !string.IsNullOrWhiteSpace(latestNegotiating.RemoteIp) &&
+                               !string.Equals(latestNegotiating.RemoteIp, "unknown", StringComparison.OrdinalIgnoreCase)
+                    ? $"{latestNegotiating.ClientName} ({latestNegotiating.RemoteIp})"
+                    : latestNegotiating.ClientName;
             }
 
-            var requestId = NewSecret(16);
-            var pollToken = NewSecret(24);
-            var nsBytes = RandomNumberGenerator.GetBytes(32);
-            var nsHex = Convert.ToHexString(nsBytes).ToLowerInvariant();
-            _byId[requestId] = new Entry
+            snapshot = new PairWindowStatus(
+                isOpen,
+                remainingSeconds,
+                _windowFailures,
+                _lockedOutByAnomaly,
+                negotiatingCount,
+                latestClient);
+        }
+
+        if (windowChanged)
+        {
+            RaiseWindowStateChanged();
+        }
+
+        return snapshot;
+    }
+
+    public (PairCreateOutcome Outcome, PairCreateTicket? Ticket) Create(string? clientName, string? platform,
+        string remoteIp, string? clientInstanceId, string? commitHex, string? clientPublicKeyBase64 = null,
+        string? clientKeyTier = null)
+    {
+        var notifyWindowChanged = false;
+        try
+        {
+            lock (_gate)
             {
-                RequestId = requestId,
-                ClientName = CleanName(clientName, platform),
-                Platform = NormalizePlatform(platform),
-                ClientInstanceId = instanceId,
-                ClientPublicKeyBase64 = publicKey,
-                ClientKeyTier = clientKeyTier,
-                RemoteIp = remoteIp,
-                VerificationCode = string.Empty,
-                CommitBytes = commitBytes,
-                NsBytes = nsBytes,
-                PollToken = pollToken,
-                ExpiresAtUtc = _clock.GetUtcNow() + Lifetime,
-                Status = StatusAwaitingReveal
-            };
-            return (PairCreateOutcome.Created, new PairCreateTicket(requestId, nsHex, pollToken));
+                notifyWindowChanged = PruneLocked();
+                var now = _clock.GetUtcNow();
+
+                if (_requireExplicitWindow && !IsWindowOpenLocked(now))
+                {
+                    return (PairCreateOutcome.WindowClosed, null);
+                }
+
+                var instanceId = clientInstanceId?.Trim();
+                if (string.IsNullOrEmpty(instanceId) || instanceId.Length > 128 || instanceId.Contains('\0'))
+                {
+                    return (PairCreateOutcome.InvalidInstanceId, null);
+                }
+
+                if (!TryParseHex32(commitHex, out var commitBytes))
+                {
+                    return (PairCreateOutcome.InvalidCommit, null);
+                }
+
+                if (string.IsNullOrWhiteSpace(clientPublicKeyBase64) ||
+                    clientPublicKeyBase64.Length > 512 ||
+                    clientPublicKeyBase64.Contains('\0') ||
+                    !DeviceSessionAuth.TryNormalizeP256Spki(clientPublicKeyBase64, out var publicKey))
+                {
+                    return (PairCreateOutcome.InvalidPublicKey, null);
+                }
+
+                // A phone that asks again (same source and instance) replaces its earlier active request
+                // immediately so abandoned entries never pile up for the full retention window.
+                List<(string RequestId, bool WasAwaitingReveal)>? superseded = null;
+                foreach (var entry in _byId.Values)
+                {
+                    if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) &&
+                        string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
+                        string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
+                    {
+                        (superseded ??= []).Add((entry.RequestId, entry.Status == StatusAwaitingReveal));
+                    }
+                }
+
+                if (superseded is not null)
+                {
+                    notifyWindowChanged = true;
+                    foreach (var (oldId, wasAwaitingReveal) in superseded)
+                    {
+                        _byId.Remove(oldId);
+                        if (wasAwaitingReveal)
+                        {
+                            RecordWindowFailureLocked(now);
+                        }
+                    }
+
+                    if ((_requireExplicitWindow || _lockedOutByAnomaly) && !IsWindowOpenLocked(now))
+                    {
+                        return (PairCreateOutcome.WindowClosed, null);
+                    }
+                }
+
+                var pendingTotal = 0;
+                var pendingFromSource = 0;
+                foreach (var entry in _byId.Values)
+                {
+                    if (entry.Status != StatusPending && entry.Status != StatusAwaitingReveal)
+                    {
+                        continue;
+                    }
+
+                    pendingTotal++;
+                    if (string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal))
+                    {
+                        pendingFromSource++;
+                    }
+                }
+
+                if (pendingTotal >= MaxPending || pendingFromSource >= MaxPendingPerSource)
+                {
+                    return (PairCreateOutcome.TooManyRequests, null);
+                }
+
+                while (_byId.Count >= MaxStoredEntries)
+                {
+                    if (!EvictOldestTerminalLocked())
+                    {
+                        return (PairCreateOutcome.TooManyRequests, null);
+                    }
+                }
+
+                var requestId = NewSecret(16);
+                var pollToken = NewSecret(24);
+                var nsBytes = RandomNumberGenerator.GetBytes(32);
+                var nsHex = Convert.ToHexString(nsBytes).ToLowerInvariant();
+                _byId[requestId] = new Entry
+                {
+                    Sequence = ++_nextSequence,
+                    RequestId = requestId,
+                    ClientName = CleanName(clientName, platform),
+                    Platform = NormalizePlatform(platform),
+                    ClientInstanceId = instanceId,
+                    ClientPublicKeyBase64 = publicKey,
+                    ClientKeyTier = clientKeyTier,
+                    RemoteIp = remoteIp,
+                    VerificationCode = string.Empty,
+                    CommitBytes = commitBytes,
+                    NsBytes = nsBytes,
+                    PollToken = pollToken,
+                    ExpiresAtUtc = now + Lifetime,
+                    Status = StatusAwaitingReveal
+                };
+                notifyWindowChanged = true;
+                return (PairCreateOutcome.Created, new PairCreateTicket(requestId, nsHex, pollToken));
+            }
+        }
+        finally
+        {
+            if (notifyWindowChanged)
+            {
+                RaiseWindowStateChanged();
+            }
         }
     }
 
@@ -195,154 +364,221 @@ public sealed class PairRequestStore
     public PairRevealOutcome Reveal(string? requestId, string? pollToken, string? npHex, string caDerBase64,
         string spkiSha256Base64)
     {
-        lock (_gate)
+        var notifyWindowChanged = false;
+        try
         {
-            PruneLocked();
-            if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+            lock (_gate)
             {
-                return PairRevealOutcome.NotFound;
-            }
+                notifyWindowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+                {
+                    return PairRevealOutcome.NotFound;
+                }
 
-            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+                if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+                {
+                    return PairRevealOutcome.Forbidden;
+                }
+
+                if (entry.Status != StatusAwaitingReveal)
+                {
+                    return PairRevealOutcome.InvalidState;
+                }
+
+                if (!TryParseHex32(npHex, out var npBytes) ||
+                    !CryptographicOperations.FixedTimeEquals(SHA256.HashData(npBytes), entry.CommitBytes))
+                {
+                    _byId.Remove(requestId);
+                    RecordWindowFailureLocked(_clock.GetUtcNow());
+                    notifyWindowChanged = true;
+                    return PairRevealOutcome.CommitMismatch;
+                }
+
+                entry.VerificationCode = ComputeSasCode(caDerBase64, spkiSha256Base64, entry.ClientInstanceId!,
+                    entry.ClientPublicKeyBase64 ?? string.Empty, entry.NsBytes, npBytes);
+                entry.Status = StatusPending;
+                notifyWindowChanged = true;
+                return PairRevealOutcome.Revealed;
+            }
+        }
+        finally
+        {
+            if (notifyWindowChanged)
             {
-                return PairRevealOutcome.Forbidden;
+                RaiseWindowStateChanged();
             }
-
-            if (entry.Status != StatusAwaitingReveal)
-            {
-                return PairRevealOutcome.InvalidState;
-            }
-
-            if (!TryParseHex32(npHex, out var npBytes) ||
-                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(npBytes), entry.CommitBytes))
-            {
-                entry.Status = StatusRejected;
-                return PairRevealOutcome.CommitMismatch;
-            }
-
-            entry.VerificationCode = ComputeSasCode(caDerBase64, spkiSha256Base64, entry.ClientInstanceId!,
-                entry.ClientPublicKeyBase64 ?? string.Empty, entry.NsBytes, npBytes);
-            entry.Status = StatusPending;
-            return PairRevealOutcome.Revealed;
         }
     }
 
     public IReadOnlyList<PendingPairRequestInfo> GetPending()
     {
+        bool windowChanged;
+        PendingPairRequestInfo[] result;
         lock (_gate)
         {
-            PruneLocked();
-            return _byId.Values
+            windowChanged = PruneLocked();
+            result = _byId.Values
                 .Where(entry => entry.Status == StatusPending)
                 .OrderBy(entry => entry.ExpiresAtUtc)
                 .Select(entry => new PendingPairRequestInfo(entry.RequestId, entry.ClientName, entry.Platform,
                     entry.RemoteIp, entry.VerificationCode, entry.ExpiresAtUtc))
                 .ToArray();
         }
+
+        if (windowChanged)
+        {
+            RaiseWindowStateChanged();
+        }
+
+        return result;
     }
 
     public bool Approve(string? requestId)
     {
+        bool windowChanged;
+        bool approved;
         lock (_gate)
         {
-            PruneLocked();
+            windowChanged = PruneLocked();
             if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
             {
-                return false;
+                approved = false;
             }
-
-            entry.Status = StatusApproved;
-            return true;
+            else
+            {
+                entry.Status = StatusApproved;
+                approved = true;
+            }
         }
+
+        if (windowChanged)
+        {
+            RaiseWindowStateChanged();
+        }
+
+        return approved;
     }
 
     public bool Reject(string? requestId)
     {
-        lock (_gate)
+        var notifyWindowChanged = false;
+        try
         {
-            PruneLocked();
-            if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
+            lock (_gate)
             {
-                return false;
-            }
+                notifyWindowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
+                {
+                    return false;
+                }
 
-            entry.Status = StatusRejected;
-            return true;
+                entry.Status = StatusRejected;
+                RecordWindowFailureLocked(_clock.GetUtcNow());
+                notifyWindowChanged = true;
+                return true;
+            }
+        }
+        finally
+        {
+            if (notifyWindowChanged)
+            {
+                RaiseWindowStateChanged();
+            }
         }
     }
 
     /// <summary>
     /// Resolves the current status for the poll-token holder. When approved and unclaimed, invokes
-    /// <paramref name="issue"/> to mint the device credential once, keeps it re-readable for
-    /// <see cref="ClaimWindow"/>, and returns it until the phone acknowledges.
+    /// <paramref name="issue"/> once to register the asymmetric device record, keeps the approved device
+    /// identifier re-readable for <see cref="ClaimWindow"/>, and never emits a symmetric credential.
     /// </summary>
     public (PairPollOutcome Outcome, PairRequestResponse? Response) Poll(string? requestId, string? pollToken,
         Func<(string DeviceId, string? Credential)> issue, string serverId, string serverName)
     {
-        lock (_gate)
+        var windowChanged = false;
+        try
         {
-            PruneLocked();
-            if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+            lock (_gate)
             {
-                return (PairPollOutcome.NotFound, null);
-            }
-
-            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
-            {
-                return (PairPollOutcome.Forbidden, null);
-            }
-
-            if (entry.Status == StatusApproved)
-            {
-                if (!entry.Issued)
+                windowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
                 {
-                    var issued = issue();
-                    entry.Issued = true;
-                    entry.Claimable = true;
-                    entry.DeviceId = issued.DeviceId;
-                    entry.ClaimableCredential = string.IsNullOrEmpty(issued.Credential) ? null : issued.Credential;
-                    entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
+                    return (PairPollOutcome.NotFound, null);
                 }
 
-                if (entry.Claimable)
+                if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
                 {
-                    return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
-                        entry.DeviceId, entry.ClaimableCredential, serverId, serverName));
+                    return (PairPollOutcome.Forbidden, null);
                 }
 
-                return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusRedeemed,
-                    entry.DeviceId, null, serverId, serverName));
-            }
+                if (entry.Status == StatusApproved)
+                {
+                    if (!entry.Issued)
+                    {
+                        var issued = issue();
+                        entry.Issued = true;
+                        entry.Claimable = true;
+                        entry.DeviceId = issued.DeviceId;
+                        entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
+                    }
 
-            return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, entry.Status, entry.DeviceId,
-                null, serverId, serverName));
+                    if (entry.Claimable)
+                    {
+                        return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
+                            entry.DeviceId, null, serverId, serverName));
+                    }
+
+                    return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusRedeemed,
+                        entry.DeviceId, null, serverId, serverName));
+                }
+
+                return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, entry.Status, entry.DeviceId,
+                    null, serverId, serverName));
+            }
+        }
+        finally
+        {
+            if (windowChanged)
+            {
+                RaiseWindowStateChanged();
+            }
         }
     }
 
     public bool Acknowledge(string? requestId, string? pollToken)
     {
-        lock (_gate)
+        var windowChanged = false;
+        try
         {
-            PruneLocked();
-            if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+            lock (_gate)
             {
+                windowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+                {
+                    return false;
+                }
+
+                if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+                {
+                    return false;
+                }
+
+                if (entry.Issued)
+                {
+                    entry.Claimable = false;
+                    entry.Status = StatusRedeemed;
+                    return true;
+                }
+
                 return false;
             }
-
-            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+        }
+        finally
+        {
+            if (windowChanged)
             {
-                return false;
+                RaiseWindowStateChanged();
             }
-
-            if (entry.Issued)
-            {
-                entry.Claimable = false;
-                entry.ClaimableCredential = null;
-                entry.Status = StatusRedeemed;
-                return true;
-            }
-
-            return false;
         }
     }
 
@@ -384,13 +620,99 @@ public sealed class PairRequestStore
         }
     }
 
-    private void PruneLocked()
+    private bool IsWindowOpenLocked(DateTimeOffset now)
     {
-        var now = _clock.GetUtcNow();
-        List<string>? forgotten = null;
+        if (_windowExpiresAtUtc is not { } expiresAt)
+        {
+            return false;
+        }
+
+        if (now >= expiresAt)
+        {
+            _windowExpiresAtUtc = null;
+            return false;
+        }
+
+        return true;
+    }
+
+    private void RecordWindowFailureLocked(DateTimeOffset now)
+    {
+        if (!IsWindowOpenLocked(now))
+        {
+            return;
+        }
+
+        _windowFailures++;
+        if (_windowFailures >= MaxWindowFailures)
+        {
+            _windowExpiresAtUtc = null;
+            _lockedOutByAnomaly = true;
+            RemoveAwaitingRevealLocked();
+        }
+    }
+
+    private void RemoveAwaitingRevealLocked()
+    {
+        List<string>? ids = null;
         foreach (var entry in _byId.Values)
         {
-            if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) && now >= entry.ExpiresAtUtc)
+            if (entry.Status == StatusAwaitingReveal)
+            {
+                (ids ??= []).Add(entry.RequestId);
+            }
+        }
+
+        if (ids is not null)
+        {
+            foreach (var id in ids)
+            {
+                _byId.Remove(id);
+            }
+        }
+    }
+
+    private bool EvictOldestTerminalLocked()
+    {
+        Entry? oldestTerminal = null;
+        foreach (var entry in _byId.Values)
+        {
+            if (entry.Status is not (StatusExpired or StatusRejected or StatusRedeemed))
+            {
+                continue;
+            }
+
+            if (oldestTerminal is null || entry.Sequence < oldestTerminal.Sequence)
+            {
+                oldestTerminal = entry;
+            }
+        }
+
+        if (oldestTerminal is null)
+        {
+            return false;
+        }
+
+        _byId.Remove(oldestTerminal.RequestId);
+        return true;
+    }
+
+    private bool PruneLocked()
+    {
+        var now = _clock.GetUtcNow();
+        var windowChanged = false;
+        List<string>? expiredAwaitingReveal = null;
+        List<string>? forgotten = null;
+
+        foreach (var entry in _byId.Values)
+        {
+            if (entry.Status == StatusAwaitingReveal && now >= entry.ExpiresAtUtc)
+            {
+                (expiredAwaitingReveal ??= []).Add(entry.RequestId);
+                continue;
+            }
+
+            if (entry.Status == StatusPending && now >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
             }
@@ -398,7 +720,6 @@ public sealed class PairRequestStore
             if (entry.Claimable && now >= entry.ClaimExpiresAtUtc)
             {
                 entry.Claimable = false;
-                entry.ClaimableCredential = null;
                 entry.Status = StatusRedeemed;
             }
 
@@ -408,12 +729,49 @@ public sealed class PairRequestStore
             }
         }
 
+        if (expiredAwaitingReveal is not null)
+        {
+            windowChanged = true;
+            foreach (var requestId in expiredAwaitingReveal)
+            {
+                _byId.Remove(requestId);
+                RecordWindowFailureLocked(now);
+            }
+        }
+
+        if (_windowExpiresAtUtc is { } windowExpiry && now >= windowExpiry)
+        {
+            _windowExpiresAtUtc = null;
+            windowChanged = true;
+        }
+
         if (forgotten is not null)
         {
             foreach (var requestId in forgotten)
             {
                 _byId.Remove(requestId);
             }
+        }
+
+        while (_byId.Count > MaxStoredEntries)
+        {
+            if (!EvictOldestTerminalLocked())
+            {
+                break;
+            }
+        }
+
+        return windowChanged;
+    }
+
+    private void RaiseWindowStateChanged()
+    {
+        try
+        {
+            WindowStateChanged?.Invoke();
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -474,6 +832,7 @@ public sealed class PairRequestStore
 
     private sealed class Entry
     {
+        public long Sequence { get; init; }
         public string RequestId { get; init; } = string.Empty;
         public string ClientName { get; init; } = string.Empty;
         public string Platform { get; init; } = "harmonyos";
@@ -490,7 +849,6 @@ public sealed class PairRequestStore
         public bool Issued { get; set; }
         public bool Claimable { get; set; }
         public string? DeviceId { get; set; }
-        public string? ClaimableCredential { get; set; }
         public DateTimeOffset ClaimExpiresAtUtc { get; set; }
     }
 }

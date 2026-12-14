@@ -189,6 +189,47 @@
                             </Grid>
                         </Border>
 
+                        <!-- 免扫码配对安全窗口控制：默认关闭以阻断静默探测，按需开启 2 分钟时间窗 -->
+                        <Border x:Name="SasPairingWindowCard"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="10"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16,14">
+                            <Grid ColumnSpacing="16" RowSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Spacing="6" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <TextBlock Text="免扫码配对安全窗口" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Border x:Name="SasWindowStateBadgeBorder"
+                                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                CornerRadius="4"
+                                                Padding="8,2"
+                                                VerticalAlignment="Center">
+                                            <TextBlock x:Name="SasWindowStateBadgeText" Text="默认已关闭" FontSize="11" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock x:Name="SasWindowStatusText"
+                                               Text="免扫码配对窗口默认关闭，可防止局域网内未经授权的配对探测。需要免扫码连接时，请点击右侧按钮开启 2 分钟配对窗口。"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <Button x:Name="ToggleSasWindowButton"
+                                        Grid.Column="1"
+                                        MinWidth="196"
+                                        VerticalAlignment="Center"
+                                        Content="允许附近手机配对 (2分钟)"
+                                        AutomationProperties.Name="开启或关闭免扫码配对安全窗口"
+                                        Click="OnToggleSasWindowClick" />
+                            </Grid>
+                        </Border>
+
                         <!-- 待审批手机连接请求横幅：仅在有挂起请求时展开 -->
                         <Border x:Name="PendingPairRequestBanner"
                                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
