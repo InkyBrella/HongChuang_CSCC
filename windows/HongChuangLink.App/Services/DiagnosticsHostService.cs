@@ -11,6 +11,18 @@ using Microsoft.AspNetCore.Builder;
 
 namespace HongChuangLink.App.Services;
 
+/// <summary>
+/// 可供桌面端宿主监听绑定的本机 IPv4 网卡候选项。
+/// </summary>
+public sealed record NetworkInterfaceCandidate(
+    string IpAddress,
+    string DisplayLabel,
+    bool IsVirtualOrTunnel,
+    int SortPriority)
+{
+    public override string ToString() => DisplayLabel;
+}
+
 public sealed class DiagnosticsHostService : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -76,6 +88,27 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public bool HasAuthorizedPairedDevice =>
         _app is not null && (_deviceStore is { HasAnyDevice: true } || Pairing is { IsPaired: true });
 
+    /// <summary>
+    /// 无论宿主当前是否运行，只要持久化存储中存在已配对设备记录或当前会话已完成配对即返回 <see langword="true"/>。
+    /// </summary>
+    public bool HasSavedPairedDevice => ReadDeviceStore(store => store.HasAnyDevice, false) ||
+        (_app is not null && Pairing is { IsPaired: true });
+
+    /// <summary>
+    /// 最近一次连接服务启动失败的中文分类标题；未发生错误或已停止时为空字符串。
+    /// </summary>
+    public string LastStartErrorTitle { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// 最近一次连接服务启动失败的中文原因与解决指引；未发生错误或已停止时为空字符串。
+    /// </summary>
+    public string LastStartErrorDetail { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// 手机端文件上传完成校验并交付至本地收件箱时触发。
+    /// </summary>
+    public event Action<UploadCompletedNotification>? FileUploadCompleted;
+
     public bool AutoScanEnabled => ReadDeviceStore(store => store.AutoScanEnabled, true);
 
     public string AutoConnectMode => ReadDeviceStore(store => store.AutoConnectMode, DeviceStore.ModeDefaultOnly);
@@ -123,49 +156,49 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public static string DefaultStateDirectory() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HongChuangLink");
 
-    public static IReadOnlyList<string> GetCandidateIpv4Addresses()
+    /// <summary>
+    /// 枚举本机活动单播 IPv4 网卡候选项，自动对虚拟/代理网卡降权并在末尾附带本机回环项。
+    /// </summary>
+    public static IReadOnlyList<NetworkInterfaceCandidate> GetCandidateNetworkInterfaces() =>
+        NetworkInterfaceClassifier.GetSystemCandidateInterfaces()
+            .Select(item => new NetworkInterfaceCandidate(
+                item.IpAddress,
+                item.DisplayLabel,
+                item.IsVirtualOrTunnel,
+                item.SortPriority))
+            .ToList();
+
+    /// <summary>
+    /// 对单个网卡及其单播 IPv4 地址计算物理/虚拟分类、排序优先级与友好显示标签。
+    /// </summary>
+    public static NetworkInterfaceCandidate ClassifyNetworkAddress(string adapterName, string adapterDescription,
+        NetworkInterfaceType interfaceType, IPAddress address, bool hasIpv4Gateway)
     {
-        var list = new List<string> { "127.0.0.1" };
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-            {
-                continue;
-            }
-
-            foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
-            {
-                if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
-                {
-                    continue;
-                }
-
-                var bytes = unicast.Address.GetAddressBytes();
-                if (bytes[0] is 0 or >= 224 || (bytes[0] == 169 && bytes[1] == 254))
-                {
-                    continue;
-                }
-
-                var text = unicast.Address.ToString();
-                if (!list.Contains(text, StringComparer.Ordinal))
-                {
-                    list.Add(text);
-                }
-            }
-        }
-
-        return list;
+        var classified = NetworkInterfaceClassifier.ClassifyAddress(
+            adapterName, adapterDescription, interfaceType, address, hasIpv4Gateway);
+        return new NetworkInterfaceCandidate(
+            classified.IpAddress,
+            classified.DisplayLabel,
+            classified.IsVirtualOrTunnel,
+            classified.SortPriority);
     }
+
+    public static IReadOnlyList<string> GetCandidateIpv4Addresses() =>
+        GetCandidateNetworkInterfaces().Select(c => c.IpAddress).ToList();
 
     public async Task<bool> StartAsync(string ipText, int port, string? receiveRoot = null)
     {
+        LastStartErrorTitle = string.Empty;
+        LastStartErrorDetail = string.Empty;
+
         if (!IPAddress.TryParse(ipText, out var address) ||
             address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224 ||
             port is < 1 or > 65535)
         {
             StatusMessage = "请选择有效的单播 IPv4 地址和 1–65535 端口。";
+            LastStartErrorTitle = "连接服务启动失败";
+            LastStartErrorDetail = StatusMessage;
             return false;
         }
 
@@ -220,7 +253,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         Events = eventStore,
                         Messages = messageStore,
                         StorageRoot = storageRoot,
-                        Pairing = pairing
+                        Pairing = pairing,
+                        OnUploadCompleted = OnFileUploadCompleted
                     };
                     var newApp = ProbeHost.BuildForPersistent(address, port, hostContext);
                     discovery = new LanDiscoveryService(identity.ServerId, _deviceName, port,
@@ -299,7 +333,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 }
 
                 identity?.Dispose();
-                StatusMessage = $"无法在 {address}:{port} 启动诊断宿主：{ex.Message}";
+                ClassifyStartFailure(address, port, ex);
+                StatusMessage = $"{LastStartErrorTitle}：{LastStartErrorDetail}";
                 return false;
             }
         }
@@ -315,6 +350,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         try
         {
             await StopCoreAsync();
+            LastStartErrorTitle = string.Empty;
+            LastStartErrorDetail = string.Empty;
             StatusMessage = "Kestrel 诊断宿主已停止并释放证书身份。";
         }
         finally
@@ -588,6 +625,25 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         }
     }
 
+    private void OnFileUploadCompleted(UploadCompletedNotification notice)
+    {
+        try
+        {
+            FileUploadCompleted?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响文件上传完成回调。
+        }
+    }
+
+    private void ClassifyStartFailure(IPAddress address, int port, Exception ex)
+    {
+        var (title, detail) = NetworkInterfaceClassifier.ClassifyHostStartFailure(address, port, ex);
+        LastStartErrorTitle = title;
+        LastStartErrorDetail = detail;
+    }
+
     private void SubscribeScreenMedia(ScreenMediaHub hub)
     {
         hub.SessionStarted += OnScreenSessionStarted;
@@ -822,12 +878,13 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task<bool> DisconnectPairedDeviceAsync(string deviceId, CancellationToken cancellationToken = default)
     {
-        if (_control is null || string.IsNullOrWhiteSpace(deviceId))
+        var control = _control;
+        if (control is null || string.IsNullOrWhiteSpace(deviceId))
         {
             return false;
         }
 
-        var disconnected = await _control.DisconnectAsync(deviceId, cancellationToken);
+        var disconnected = await control.DisconnectAsync(deviceId, cancellationToken);
         if (disconnected)
         {
             RaiseDevicesStateChanged();
@@ -838,31 +895,36 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task<bool> ConnectPairedDeviceAsync(string deviceId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(deviceId) || _control is null)
+        var app = _app;
+        var control = _control;
+        var discovery = _discovery;
+        var identity = _identity;
+        if (string.IsNullOrWhiteSpace(deviceId) || app is null || control is null || discovery is null ||
+            identity is null)
         {
             return false;
         }
 
-        if (_control.IsOnline(deviceId))
+        if (control.IsOnline(deviceId))
         {
             return true;
-        }
-
-        if (_discovery is null || _identity is null)
-        {
-            return false;
         }
 
         var matched = GetPairedDevices().FirstOrDefault(device =>
             string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
         var targetIp = matched?.LastKnownIp;
-        var serverId = _identity.ServerId;
+        var serverId = identity.ServerId;
 
-        await _discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
+        await discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
         for (var attempt = 0; attempt < 14; attempt++)
         {
             await Task.Delay(250, cancellationToken);
-            if (_control.IsOnline(deviceId))
+            if (_app is null || !ReferenceEquals(_app, app) || !ReferenceEquals(_control, control))
+            {
+                return false;
+            }
+
+            if (control.IsOnline(deviceId))
             {
                 RaiseDevicesStateChanged();
                 return true;
@@ -870,11 +932,16 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
             if (attempt == 4)
             {
-                await _discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
+                await discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
             }
         }
 
-        return _control.IsOnline(deviceId);
+        if (_app is null || !ReferenceEquals(_app, app) || !ReferenceEquals(_control, control))
+        {
+            return false;
+        }
+
+        return control.IsOnline(deviceId);
     }
 
     public async Task UpdateConnectionPreferencesAsync(bool autoScanEnabled, string autoConnectMode,
@@ -916,10 +983,14 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task ScanNowAsync(CancellationToken cancellationToken = default)
     {
-        if (_discovery is not null)
+        var discovery = _discovery;
+        if (discovery is not null)
         {
-            await _discovery.ScanNowAsync(cancellationToken);
-            RaiseDevicesStateChanged();
+            await discovery.ScanNowAsync(cancellationToken);
+            if (ReferenceEquals(_discovery, discovery))
+            {
+                RaiseDevicesStateChanged();
+            }
         }
     }
 

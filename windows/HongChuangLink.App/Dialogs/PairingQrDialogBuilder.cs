@@ -43,6 +43,7 @@ public static class PairingQrDialogBuilder
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         var issuedAt = 0L;
         var closed = false;
+        var approving = false;
         var currentPendingId = string.Empty;
 
         void UpdateStatus()
@@ -52,6 +53,8 @@ public static class PairingQrDialogBuilder
             {
                 currentPendingId = pending.RedemptionId;
                 pendingText.Text = $"收到扫码配对请求：{pending.ClientName}（来源 IP：{pending.RemoteIp}）";
+                allowButton.IsEnabled = !approving;
+                rejectButton.IsEnabled = !approving;
                 approvalPanel.Visibility = Visibility.Visible;
                 qr.Visibility = Visibility.Collapsed;
                 refresh.IsEnabled = false;
@@ -129,18 +132,6 @@ public static class PairingQrDialogBuilder
             }
         }
 
-        timer.Tick += (_, _) => UpdateStatus();
-        refresh.Click += async (_, _) => await IssueAsync();
-        allowButton.Click += async (_, _) =>
-        {
-            await host.ApproveQrPairingAsync(currentPendingId);
-            UpdateStatus();
-        };
-        rejectButton.Click += (_, _) =>
-        {
-            host.RejectQrPairing(currentPendingId);
-            UpdateStatus();
-        };
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
@@ -158,6 +149,63 @@ public static class PairingQrDialogBuilder
                     status,
                     refresh
                 }
+            }
+        };
+
+        timer.Tick += (_, _) => UpdateStatus();
+        refresh.Click += async (_, _) => await IssueAsync();
+        allowButton.Click += async (_, _) =>
+        {
+            if (approving || closed)
+            {
+                return;
+            }
+
+            approving = true;
+            allowButton.IsEnabled = false;
+            rejectButton.IsEnabled = false;
+            var approved = false;
+            try
+            {
+                approved = await host.ApproveQrPairingAsync(currentPendingId);
+            }
+            finally
+            {
+                approving = false;
+            }
+
+            if (approved)
+            {
+                if (!closed)
+                {
+                    dialog.Hide();
+                }
+
+                return;
+            }
+
+            allowButton.IsEnabled = true;
+            rejectButton.IsEnabled = true;
+            if (!closed)
+            {
+                UpdateStatus();
+            }
+        };
+        rejectButton.Click += async (_, _) =>
+        {
+            if (approving || closed)
+            {
+                return;
+            }
+
+            host.RejectQrPairing(currentPendingId);
+            if (!closed && host.Pairing == pairing)
+            {
+                await IssueAsync();
+            }
+            else if (!closed)
+            {
+                UpdateStatus();
             }
         };
 

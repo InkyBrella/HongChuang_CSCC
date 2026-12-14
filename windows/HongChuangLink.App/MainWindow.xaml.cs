@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
@@ -32,6 +35,9 @@ public sealed partial class MainWindow : Window
     private ScreenShareWindow? _screenShareWindow;
     private bool _isClosingCleanedUp;
     private bool _pairDialogOpen;
+    private bool _confirmDialogOpen;
+    private bool _suppressNetworkInterfaceEvents;
+    private Action? _connectionNoticeActionCallback;
     private string? _pendingShareFilePath;
     private string _pendingShareFileName = string.Empty;
     private long _pendingShareFileSize;
@@ -75,9 +81,7 @@ public sealed partial class MainWindow : Window
         _sasWindowTimer.Interval = TimeSpan.FromSeconds(1);
         _sasWindowTimer.Tick += OnSasWindowTimerTick;
 
-        var candidates = DiagnosticsHostService.GetCandidateIpv4Addresses();
-        NetworkInterfaceComboBox.ItemsSource = candidates;
-        NetworkInterfaceComboBox.SelectedIndex = candidates.Count > 1 ? 1 : 0;
+        ReloadNetworkInterfaces();
 
         PcNameTextBox.Text = Environment.MachineName;
         SyncDeviceName();
@@ -98,6 +102,7 @@ public sealed partial class MainWindow : Window
 
         _diagnostics.InboundMessageReceived += OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged += OnMessagesStateChanged;
+        _diagnostics.FileUploadCompleted += OnFileUploadCompleted;
         AttachScreenShareHandlers();
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
@@ -130,7 +135,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException or ArgumentException)
         {
-            // Keep window startup resilient if local icon assets are unavailable or locked.
+            // 本地图标资源不可用或被占用时保持窗口平稳启动。
         }
     }
 
@@ -194,15 +199,143 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
+    private void ReloadNetworkInterfaces(string? preferredIp = null)
+    {
+        var candidates = DiagnosticsHostService.GetCandidateNetworkInterfaces();
+        _suppressNetworkInterfaceEvents = true;
+        try
+        {
+            NetworkInterfaceComboBox.ItemsSource = candidates;
+            if (candidates.Count == 0)
+            {
+                NetworkInterfaceComboBox.SelectedItem = null;
+                return;
+            }
+
+            NetworkInterfaceCandidate? selected = null;
+            if (!string.IsNullOrWhiteSpace(preferredIp))
+            {
+                selected = candidates.FirstOrDefault(item =>
+                    string.Equals(item.IpAddress, preferredIp, StringComparison.Ordinal));
+            }
+
+            selected ??= candidates.FirstOrDefault(item => !item.IsVirtualOrTunnel) ?? candidates[0];
+            NetworkInterfaceComboBox.SelectedItem = selected;
+        }
+        finally
+        {
+            _suppressNetworkInterfaceEvents = false;
+        }
+    }
+
+    private string GetSelectedBindIpv4() =>
+        (NetworkInterfaceComboBox.SelectedItem as NetworkInterfaceCandidate)?.IpAddress is { Length: > 0 } ip
+            ? ip
+            : "127.0.0.1";
+
+    private int ParseConfiguredPortOrFallback()
+    {
+        var portText = ProbePortTextBox.Text.Trim();
+        if (!int.TryParse(portText, out var port) || port is < 1 or > 65535)
+        {
+            port = 8443;
+            ProbePortTextBox.Text = "8443";
+        }
+
+        return port;
+    }
+
+    private async void OnNetworkInterfaceSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressNetworkInterfaceEvents || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        if (_diagnostics.IsRunning && _diagnostics.Pairing is not null)
+        {
+            await RestartReceiveHostForInterfaceChangeAsync();
+        }
+    }
+
+    private async void OnRefreshNetworkInterfacesClick(object sender, RoutedEventArgs e)
+    {
+        if (_isClosingCleanedUp || _shareBusy || _discoveryBusy || _connectingDeviceId is not null)
+        {
+            return;
+        }
+
+        var previousIp = GetSelectedBindIpv4();
+        ReloadNetworkInterfaces(previousIp != "127.0.0.1" ? previousIp : null);
+        var currentIp = GetSelectedBindIpv4();
+
+        if (!string.Equals(previousIp, currentIp, StringComparison.Ordinal) &&
+            _diagnostics.IsRunning &&
+            _diagnostics.Pairing is not null)
+        {
+            await RestartReceiveHostForInterfaceChangeAsync();
+        }
+    }
+
+    private async Task RestartReceiveHostForInterfaceChangeAsync()
+    {
+        if (_isClosingCleanedUp || _shareBusy || _discoveryBusy || _connectingDeviceId is not null || _pairDialogOpen)
+        {
+            return;
+        }
+
+        if (!_diagnostics.IsRunning || _diagnostics.Pairing is null)
+        {
+            return;
+        }
+
+        SyncDeviceName();
+        var ip = GetSelectedBindIpv4();
+        var port = ParseConfiguredPortOrFallback();
+
+        _discoveryBusy = true;
+        NetworkInterfaceComboBox.IsEnabled = false;
+        RefreshNetworkInterfacesButton.IsEnabled = false;
+        UpdateSessionSummaryAndTopBanner();
+        try
+        {
+            await _diagnostics.StopHostAsync();
+            if (!_isClosingCleanedUp)
+            {
+                await _diagnostics.StartAsync(ip, port, _receiveRoot);
+            }
+        }
+        finally
+        {
+            _discoveryBusy = false;
+            if (!_isClosingCleanedUp)
+            {
+                NetworkInterfaceComboBox.IsEnabled = true;
+                RefreshNetworkInterfacesButton.IsEnabled = true;
+                RefreshProbeUi();
+            }
+        }
+    }
+
     private void RefreshProbeUi()
     {
         ProbeStatusText.Text = _diagnostics.StatusMessage;
         ProbeCaTextBox.Text = _diagnostics.CaDerBase64;
         ProbePinTextBox.Text = _diagnostics.ServerPublicKeyPin;
-        StartProbeButton.IsEnabled = !_diagnostics.IsRunning && !_shareBusy;
-        StopProbeButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
-        StopSessionQuickButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
+        StartProbeButton.IsEnabled = !_diagnostics.IsRunning && !_shareBusy && !_discoveryBusy;
         CheckProbeHealthButton.IsEnabled = _diagnostics.IsRunning && !_shareBusy;
+
+        UpdateHostAlertBar();
+        UpdateSessionSummaryAndTopBanner();
+        RefreshReverseShareUi();
+        RefreshDiscoveryUi();
+    }
+
+    private void UpdateSessionSummaryAndTopBanner()
+    {
+        var canStop = _diagnostics.IsRunning && !_shareBusy && !_discoveryBusy && _connectingDeviceId is null;
+        StopProbeButton.IsEnabled = canStop;
+        StopSessionQuickButton.IsEnabled = canStop;
         ProbeStateBadgeText.Text = _diagnostics.IsRunning
             ? $"运行中 ({_diagnostics.EndpointText}){DescribeServerKeyTier()}"
             : "未运行";
@@ -231,21 +364,136 @@ public sealed partial class MainWindow : Window
             ScenarioBannerText.Text =
                 $"已在线连接 {primaryName}（{_diagnostics.EndpointText}）· 可双向收发文件";
         }
-        else if (pairedDevices.Count > 0 || qrSessionPaired)
+        else if (pairedDevices.Count > 0 || _diagnostics.HasSavedPairedDevice || qrSessionPaired)
         {
+            var savedCount = Math.Max(pairedDevices.Count, 1);
             PairingSessionSummaryText.Text =
-                $"已保存 {Math.Max(pairedDevices.Count, 1)} 台已授权手机（监听 {_diagnostics.EndpointText}），打开手机端应用将自动恢复在线连接，当前也可直接传输文件。";
+                $"已保存 {savedCount} 台已授权手机（监听 {_diagnostics.EndpointText}），打开手机端应用将自动恢复在线连接，当前也可直接传输文件。";
             ScenarioBannerText.Text =
-                $"已保存 {Math.Max(pairedDevices.Count, 1)} 台已授权手机（{_diagnostics.EndpointText}）· 待重连";
+                $"已保存 {savedCount} 台已授权手机（{_diagnostics.EndpointText}）· 待重连";
         }
         else
         {
             PairingSessionSummaryText.Text = $"当前连接会话：已监听 {_diagnostics.EndpointText}，等待鸿蒙手机扫码确认配对。";
             ScenarioBannerText.Text = $"监听中（{_diagnostics.EndpointText}）· 等待鸿蒙手机扫码确认";
         }
+    }
 
-        RefreshReverseShareUi();
-        RefreshDiscoveryUi();
+    private void UpdateHostAlertBar()
+    {
+        if (!string.IsNullOrEmpty(_diagnostics.LastStartErrorTitle))
+        {
+            HostAlertInfoBar.Severity = InfoBarSeverity.Error;
+            HostAlertInfoBar.Title = _diagnostics.LastStartErrorTitle;
+            HostAlertInfoBar.Message = _diagnostics.LastStartErrorDetail;
+            HostAlertActionButton.Content = "换用空闲端口重试";
+            HostAlertActionButton.IsEnabled = !_shareBusy && !_discoveryBusy && _connectingDeviceId is null;
+            HostAlertActionButton.Visibility = Visibility.Visible;
+            HostAlertInfoBar.IsOpen = true;
+            return;
+        }
+
+        if (_diagnostics.IsRunning && _diagnostics.IsPublicNetwork)
+        {
+            HostAlertInfoBar.Severity = InfoBarSeverity.Warning;
+            HostAlertInfoBar.Title = "当前处于公用网络模式";
+            HostAlertInfoBar.Message =
+                "Windows 将当前网络识别为「公用网络」，已自动抑制周期局域网广播以保护隐私；您仍可正常使用「生成配对二维码」扫码连接，或在系统设置中将当前 Wi-Fi 设为「专用网络」。";
+            HostAlertActionButton.Visibility = Visibility.Collapsed;
+            HostAlertInfoBar.IsOpen = true;
+            return;
+        }
+
+        HostAlertActionButton.Visibility = Visibility.Collapsed;
+        HostAlertInfoBar.IsOpen = false;
+    }
+
+    private async void OnHostAlertActionClick(object sender, RoutedEventArgs e)
+    {
+        if (_isClosingCleanedUp || _shareBusy || _discoveryBusy || _connectingDeviceId is not null)
+        {
+            return;
+        }
+
+        SyncDeviceName();
+        var ip = GetSelectedBindIpv4();
+        _ = int.TryParse(ProbePortTextBox.Text.Trim(), out var currentPort);
+        var nextPort = FindAvailableTcpPort(ip, currentPort);
+        ProbePortTextBox.Text = nextPort.ToString(CultureInfo.InvariantCulture);
+
+        _discoveryBusy = true;
+        HostAlertActionButton.IsEnabled = false;
+        UpdateSessionSummaryAndTopBanner();
+        try
+        {
+            if (_diagnostics.IsRunning)
+            {
+                await _diagnostics.StopHostAsync();
+            }
+
+            if (!_isClosingCleanedUp)
+            {
+                await _diagnostics.StartAsync(ip, nextPort, _receiveRoot);
+            }
+        }
+        finally
+        {
+            _discoveryBusy = false;
+            if (!_isClosingCleanedUp)
+            {
+                RefreshProbeUi();
+            }
+        }
+    }
+
+    private static int FindAvailableTcpPort(string bindIp, int avoidPort)
+    {
+        if (!IPAddress.TryParse(bindIp, out var bindAddress))
+        {
+            bindAddress = IPAddress.Loopback;
+        }
+
+        for (var candidate = 8444; candidate <= 8460; candidate++)
+        {
+            if (candidate == avoidPort)
+            {
+                continue;
+            }
+
+            if (IsTcpPortAvailable(bindAddress, candidate))
+            {
+                return candidate;
+            }
+        }
+
+        try
+        {
+            using var ephemeral = new TcpListener(bindAddress, 0);
+            ephemeral.Start();
+            var assigned = ((IPEndPoint)ephemeral.LocalEndpoint).Port;
+            ephemeral.Stop();
+            return assigned;
+        }
+        catch (SocketException)
+        {
+            return 8444;
+        }
+    }
+
+    private static bool IsTcpPortAvailable(IPAddress address, int port)
+    {
+        try
+        {
+            using var listener = new TcpListener(address, port);
+            listener.ExclusiveAddressUse = true;
+            listener.Start();
+            listener.Stop();
+            return true;
+        }
+        catch (SocketException)
+        {
+            return false;
+        }
     }
 
     private string DescribeServerKeyTier()
@@ -258,13 +506,13 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    private string DescribeClientKeyTier(string? keyTier)
+    private static string DescribeClientKeyTier(string? keyTier)
     {
         return keyTier switch
         {
-            DeviceStore.KeyTierHuksTee => " · HUKS 硬件密钥",
+            DeviceStore.KeyTierHuksTee => " · 手机上报：HUKS 硬件密钥",
             DeviceStore.KeyTierSymmetric => " · 对称凭据",
-            _ => " · 软件非对称密钥"
+            _ => " · 手机上报：软件非对称密钥"
         };
     }
 
@@ -313,6 +561,7 @@ public sealed partial class MainWindow : Window
             if (!_isClosingCleanedUp)
             {
                 RefreshDiscoveryUi();
+                UpdateSessionSummaryAndTopBanner();
                 RefreshSasWindowUi();
                 RefreshReverseShareUi();
                 RefreshMessagesUi();
@@ -343,14 +592,8 @@ public sealed partial class MainWindow : Window
 
         SyncDeviceName();
 
-        var ip = NetworkInterfaceComboBox.SelectedItem as string ?? "127.0.0.1";
-        var portText = ProbePortTextBox.Text.Trim();
-        var port = 8443;
-        if (!int.TryParse(portText, out port) || port is < 1 or > 65535)
-        {
-            port = 8443;
-            ProbePortTextBox.Text = "8443";
-        }
+        var ip = GetSelectedBindIpv4();
+        var port = ParseConfiguredPortOrFallback();
 
         _discoveryBusy = true;
         try
@@ -385,6 +628,7 @@ public sealed partial class MainWindow : Window
         RenderPendingPairRequests();
         RenderDiscoveredDevices();
         RenderPairedDevices();
+        UpdateSessionSummaryAndTopBanner();
         RefreshSasWindowUi();
     }
 
@@ -471,21 +715,54 @@ public sealed partial class MainWindow : Window
     private static string ResolveDeviceName(PairedDeviceSnapshot device) =>
         string.IsNullOrWhiteSpace(device.DeviceName) ? "鸿蒙手机" : device.DeviceName;
 
-    private void ShowConnectionNotice(string badge, SolidColorBrush badgeColor, string title, string detail)
+    private void ShowConnectionNotice(
+        string badge,
+        SolidColorBrush badgeColor,
+        string title,
+        string detail,
+        string? actionLabel = null,
+        Action? actionCallback = null)
     {
         ConnectionNoticeBadgeText.Text = badge;
         ConnectionNoticeBadgeBorder.Background = badgeColor;
         ConnectionNoticeTitleText.Text = title;
         ConnectionNoticeDetailText.Text = detail;
+
+        if (!string.IsNullOrWhiteSpace(actionLabel) && actionCallback is not null)
+        {
+            _connectionNoticeActionCallback = actionCallback;
+            ConnectionNoticeActionButton.Content = actionLabel;
+            ConnectionNoticeActionButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _connectionNoticeActionCallback = null;
+            ConnectionNoticeActionButton.Content = string.Empty;
+            ConnectionNoticeActionButton.Visibility = Visibility.Collapsed;
+        }
+
         ConnectionNoticeBanner.Visibility = Visibility.Visible;
 
         _connectionNoticeTimer.Stop();
+        _connectionNoticeTimer.Interval = _connectionNoticeActionCallback is not null
+            ? TimeSpan.FromSeconds(6)
+            : TimeSpan.FromSeconds(4);
         _connectionNoticeTimer.Start();
+    }
+
+    private void OnConnectionNoticeActionClick(object sender, RoutedEventArgs e)
+    {
+        var callback = _connectionNoticeActionCallback;
+        _connectionNoticeActionCallback = null;
+        _connectionNoticeTimer.Stop();
+        ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
+        callback?.Invoke();
     }
 
     private void OnConnectionNoticeTimerTick(object? sender, object e)
     {
         _connectionNoticeTimer.Stop();
+        _connectionNoticeActionCallback = null;
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
     }
 
@@ -502,6 +779,7 @@ public sealed partial class MainWindow : Window
     private void OnDismissConnectionNoticeClick(object sender, RoutedEventArgs e)
     {
         _connectionNoticeTimer.Stop();
+        _connectionNoticeActionCallback = null;
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
     }
 
@@ -905,7 +1183,7 @@ public sealed partial class MainWindow : Window
                 refs.DisconnectButton.IsEnabled = canDisconnect;
             }
 
-            var canRevoke = !_discoveryBusy;
+            var canRevoke = _connectingDeviceId is null && !_discoveryBusy;
             if (refs.RevokeButton.IsEnabled != canRevoke)
             {
                 refs.RevokeButton.IsEnabled = canRevoke;
@@ -1001,7 +1279,7 @@ public sealed partial class MainWindow : Window
             Background = BrushOf(0xC0, 0x28, 0x28),
             Foreground = new SolidColorBrush(Colors.White),
         };
-        refs.RevokeButton.Click += async (_, _) => await RevokeDeviceAsync(deviceId);
+        refs.RevokeButton.Click += async (_, _) => await RevokeDeviceAsync(deviceId, refs.CurrentName);
         actions.Children.Add(refs.RevokeButton);
 
         grid.Children.Add(info);
@@ -1030,14 +1308,50 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task RevokeDeviceAsync(string deviceId)
+    private async Task RevokeDeviceAsync(string deviceId, string? deviceName = null)
     {
-        if (_discoveryBusy || _isClosingCleanedUp || string.IsNullOrWhiteSpace(deviceId))
+        if (_discoveryBusy || _isClosingCleanedUp || _pairDialogOpen || _confirmDialogOpen || string.IsNullOrWhiteSpace(deviceId))
         {
             return;
         }
 
+        var matched = _pairedDevices.FirstOrDefault(d => string.Equals(d.DeviceId, deviceId, StringComparison.Ordinal));
+        var displayName = !string.IsNullOrWhiteSpace(deviceName)
+            ? deviceName
+            : matched is not null
+                ? ResolveDeviceName(matched)
+                : "鸿蒙手机";
+
+        if (RootLayout.XamlRoot is { } xamlRoot)
+        {
+            _confirmDialogOpen = true;
+            ContentDialogResult result;
+            try
+            {
+                var confirmDialog = new ContentDialog
+                {
+                    XamlRoot = xamlRoot,
+                    Title = "删除配对并撤销授权",
+                    Content = $"确认撤销「{displayName}」的连接授权？撤销后该手机将立即断开连接，后续需重新扫码或核验配对。",
+                    PrimaryButtonText = "确认撤销",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                result = await confirmDialog.ShowAsync();
+            }
+            finally
+            {
+                _confirmDialogOpen = false;
+            }
+
+            if (result != ContentDialogResult.Primary || _isClosingCleanedUp || _discoveryBusy)
+            {
+                return;
+            }
+        }
+
         _discoveryBusy = true;
+        UpdateSessionSummaryAndTopBanner();
         try
         {
             await DiscoveryControlBridge.RevokePairedDeviceAsync(_diagnostics, deviceId);
@@ -1045,8 +1359,11 @@ public sealed partial class MainWindow : Window
         finally
         {
             _discoveryBusy = false;
-            RefreshDiscoveryUi();
-            RefreshReverseShareUi();
+            if (!_isClosingCleanedUp)
+            {
+                RefreshDiscoveryUi();
+                RefreshReverseShareUi();
+            }
         }
     }
 
@@ -1312,7 +1629,7 @@ public sealed partial class MainWindow : Window
             CancelShareButton.IsEnabled = !_shareBusy;
         }
 
-        // Top badge state
+        // 顶部状态徽章
         if (_shareBusy)
         {
             SetShareBadge("处理中…", BrushOf(0x0A, 0x59, 0xF7), new SolidColorBrush(Colors.White));
@@ -1334,7 +1651,7 @@ public sealed partial class MainWindow : Window
             SetShareBadge("已配对 · 待选文件", BrushOf(0x25, 0x63, 0xEB), new SolidColorBrush(Colors.White));
         }
 
-        // Status message text
+        // 状态提示文本
         if (!string.IsNullOrEmpty(_reverseShareNotice))
         {
             ReverseShareStatusText.Text = _reverseShareNotice;
@@ -1574,7 +1891,7 @@ public sealed partial class MainWindow : Window
     private async void OnStartProbeClick(object sender, RoutedEventArgs e)
     {
         SyncDeviceName();
-        var ip = NetworkInterfaceComboBox.SelectedItem as string ?? "127.0.0.1";
+        var ip = GetSelectedBindIpv4();
         if (!int.TryParse(ProbePortTextBox.Text.Trim(), out var port))
         {
             ProbeStatusText.Text = "请输入 1–65535 之间的数字端口。";
@@ -1588,7 +1905,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnStopProbeClick(object sender, RoutedEventArgs e)
     {
-        if (_shareBusy)
+        if (_shareBusy || _discoveryBusy || _connectingDeviceId is not null)
         {
             return;
         }
@@ -1636,7 +1953,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnOpenPairQrClick(object sender, RoutedEventArgs e)
     {
-        if (RootLayout.XamlRoot is null || _pairDialogOpen || _isClosingCleanedUp)
+        if (RootLayout.XamlRoot is null || _pairDialogOpen || _confirmDialogOpen || _isClosingCleanedUp)
         {
             return;
         }
@@ -1655,7 +1972,7 @@ public sealed partial class MainWindow : Window
 
             if (!_diagnostics.IsRunning)
             {
-                var ip = NetworkInterfaceComboBox.SelectedItem as string ?? "127.0.0.1";
+                var ip = GetSelectedBindIpv4();
                 if (!int.TryParse(ProbePortTextBox.Text.Trim(), out var port))
                 {
                     ProbeStatusText.Text = "请输入 1–65535 之间的数字端口。";
@@ -1704,9 +2021,73 @@ public sealed partial class MainWindow : Window
 
     private async void OnOpenSaveFolderClick(object sender, RoutedEventArgs e)
     {
-        var dir = SaveFolderTextBox.Text;
-        Directory.CreateDirectory(dir);
-        await Launcher.LaunchFolderPathAsync(dir);
+        await LaunchReceiveFolderAsync();
+    }
+
+    private void LaunchReceiveFolder()
+    {
+        _ = LaunchReceiveFolderAsync();
+    }
+
+    private async Task LaunchReceiveFolderAsync()
+    {
+        try
+        {
+            var dir = string.IsNullOrWhiteSpace(SaveFolderTextBox.Text)
+                ? Path.Combine(_receiveRoot, "inbox")
+                : SaveFolderTextBox.Text;
+            Directory.CreateDirectory(dir);
+            await Launcher.LaunchFolderPathAsync(dir);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException or ArgumentException)
+        {
+        }
+    }
+
+    private void OnFileUploadCompleted(UploadCompletedNotification notice)
+    {
+        TryShowFileReceivedToastNotification(notice);
+
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            RefreshReceivedFiles();
+            ShowConnectionNotice(
+                "新文件",
+                BrushOf(0x1E, 0x8E, 0x3E),
+                $"已接收手机文件：{notice.FinalName}",
+                $"文件大小：{FormatFileSize(notice.Size)} · SHA-256 完整性校验通过，已存入收件目录。",
+                actionLabel: "打开目录",
+                actionCallback: () => LaunchReceiveFolder());
+        });
+    }
+
+    private static void TryShowFileReceivedToastNotification(UploadCompletedNotification notice)
+    {
+        try
+        {
+            var heading = SecurityElement.Escape($"已接收手机文件：{notice.FinalName}") ?? "鸿窗互联收到新文件";
+            var detail = SecurityElement.Escape(
+                $"大小：{FormatFileSize(notice.Size)} · SHA-256 校验通过，已存入收件目录。") ?? string.Empty;
+            var toastXml =
+                $"<toast><visual><binding template=\"ToastGeneric\"><text>{heading}</text><text>{detail}</text></binding></visual></toast>";
+            var xml = new XmlDocument();
+            xml.LoadXml(toastXml);
+            ToastNotificationManager.CreateToastNotifier("HongChuangLink").Show(new ToastNotification(xml));
+        }
+        catch (Exception)
+        {
+            // 未打包桌面会话缺少已注册 AUMID 时静默回退至窗口内通知浮层。
+        }
     }
 
     private void OnRefreshReceivedFilesClick(object sender, RoutedEventArgs e) => RefreshReceivedFiles();
@@ -1840,6 +2221,7 @@ public sealed partial class MainWindow : Window
         _sasWindowTimer.Stop();
         _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
+        _diagnostics.FileUploadCompleted -= OnFileUploadCompleted;
         DetachScreenShareHandlers();
         args.Handled = true;
         try

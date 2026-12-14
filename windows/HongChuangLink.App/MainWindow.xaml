@@ -15,7 +15,6 @@
 
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -69,60 +68,9 @@
             </Grid>
         </Border>
 
-        <!-- 全局连接通知浮层卡片：设备上线/断开/撤销授权时醒目提醒 -->
-        <Border x:Name="ConnectionNoticeBanner"
-                Grid.Row="1"
-                Visibility="Collapsed"
-                Margin="20,10,20,0"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                BorderThickness="1"
-                CornerRadius="10"
-                Padding="16,12">
-            <Grid ColumnSpacing="12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <Border x:Name="ConnectionNoticeBadgeBorder"
-                        Background="#2563EB"
-                        CornerRadius="4"
-                        Padding="10,4"
-                        VerticalAlignment="Center">
-                    <TextBlock x:Name="ConnectionNoticeBadgeText"
-                               Text="已连接"
-                               FontSize="12"
-                               FontWeight="SemiBold"
-                               Foreground="White" />
-                </Border>
-
-                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                    <TextBlock x:Name="ConnectionNoticeTitleText"
-                               Text=""
-                               FontSize="15"
-                               FontWeight="SemiBold"
-                               TextWrapping="Wrap" />
-                    <TextBlock x:Name="ConnectionNoticeDetailText"
-                               Text=""
-                               FontSize="12"
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               TextWrapping="Wrap" />
-                </StackPanel>
-
-                <Button x:Name="DismissConnectionNoticeButton"
-                        Grid.Column="2"
-                        Content="关闭"
-                        VerticalAlignment="Center"
-                        AutomationProperties.Name="关闭连接提醒"
-                        Click="OnDismissConnectionNoticeClick" />
-            </Grid>
-        </Border>
-
         <!-- 主体侧边导航：设备、传输、收件箱，底部为设置 -->
         <NavigationView x:Name="MainNavView"
-                        Grid.Row="2"
+                        Grid.Row="1"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="Left"
@@ -143,50 +91,76 @@
                     <StackPanel x:Name="DevicesSection" Spacing="16">
                         <TextBlock Text="设备工作区" FontSize="22" FontWeight="SemiBold" />
 
+                        <!-- 宿主异常或公用网络广播抑制提示条 -->
+                        <InfoBar x:Name="HostAlertInfoBar"
+                                 IsOpen="False"
+                                 IsClosable="True"
+                                 Severity="Error">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="HostAlertActionButton"
+                                        Content="换用空闲端口重试"
+                                        Click="OnHostAlertActionClick"
+                                        Visibility="Collapsed" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+
                         <!-- 本机监听网卡与配对入口 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                 CornerRadius="10"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
-                            <Grid ColumnSpacing="16" RowSpacing="10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Spacing="8">
-                                    <TextBlock Text="本机名称与局域网监听网卡" FontWeight="SemiBold" />
-                                    <StackPanel Orientation="Horizontal" Spacing="12">
-                                        <TextBox x:Name="PcNameTextBox" Width="210" Header="电脑显示名称" />
-                                        <ComboBox x:Name="NetworkInterfaceComboBox" Width="190" Header="监听 IPv4 地址" />
-                                    </StackPanel>
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="本机名称与局域网监听网卡" FontWeight="SemiBold" />
+
+                                <StackPanel Orientation="Horizontal" Spacing="12">
+                                    <TextBox x:Name="PcNameTextBox" Width="210" Header="电脑显示名称" />
+                                    <ComboBox x:Name="NetworkInterfaceComboBox"
+                                              MinWidth="250"
+                                              MaxWidth="340"
+                                              Header="监听局域网网卡 (IPv4)"
+                                              SelectionChanged="OnNetworkInterfaceSelectionChanged" />
+                                    <Button x:Name="RefreshNetworkInterfacesButton"
+                                            Content="刷新网卡"
+                                            VerticalAlignment="Bottom"
+                                            AutomationProperties.Name="刷新可用局域网网卡列表"
+                                            Click="OnRefreshNetworkInterfacesClick" />
+                                </StackPanel>
+
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
                                     <TextBlock x:Name="PairingSessionSummaryText"
                                                Text="当前连接会话：未启动（点击「生成配对二维码」即可开启收发会话）"
                                                FontSize="12"
+                                               VerticalAlignment="Center"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
-                                </StackPanel>
 
-                                <Button Grid.Column="1"
-                                        VerticalAlignment="Bottom"
-                                        Content="生成配对二维码"
-                                        Style="{StaticResource AccentButtonStyle}"
-                                        Click="OnOpenPairQrClick" />
+                                    <Button Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            Content="生成配对二维码"
+                                            Style="{StaticResource AccentButtonStyle}"
+                                            Click="OnOpenPairQrClick" />
 
-                                <Button x:Name="StopSessionQuickButton"
-                                        Grid.Column="2"
-                                        VerticalAlignment="Bottom"
-                                        Content="停止连接会话"
-                                        IsEnabled="False"
-                                        Click="OnStopProbeClick" />
+                                    <Button x:Name="StopSessionQuickButton"
+                                            Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            Content="停止连接会话"
+                                            IsEnabled="False"
+                                            Click="OnStopProbeClick" />
 
-                                <Button Grid.Column="3"
-                                        VerticalAlignment="Bottom"
-                                        Content="打开投屏接收窗"
-                                        Click="OnOpenScreenShareWindowClick" />
-                            </Grid>
+                                    <Button Grid.Column="3"
+                                            VerticalAlignment="Center"
+                                            Content="打开投屏接收窗"
+                                            Click="OnOpenScreenShareWindowClick" />
+                                </Grid>
+                            </StackPanel>
                         </Border>
 
                         <!-- 免扫码配对安全窗口控制：默认关闭以阻断静默探测，按需开启 2 分钟时间窗 -->
@@ -758,5 +732,67 @@
                 </Grid>
             </ScrollViewer>
         </NavigationView>
+
+        <!-- 全局连接与文件接收通知浮层卡片：右上角覆盖展示，不挤压主体导航区域高度 -->
+        <Border x:Name="ConnectionNoticeBanner"
+                Grid.Row="1"
+                Visibility="Collapsed"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                MaxWidth="460"
+                Margin="0,14,24,0"
+                Canvas.ZIndex="20"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="16,12">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <Border x:Name="ConnectionNoticeBadgeBorder"
+                        Background="#2563EB"
+                        CornerRadius="4"
+                        Padding="10,4"
+                        VerticalAlignment="Center">
+                    <TextBlock x:Name="ConnectionNoticeBadgeText"
+                               Text="已连接"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="White" />
+                </Border>
+
+                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock x:Name="ConnectionNoticeTitleText"
+                               Text=""
+                               FontSize="15"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap" />
+                    <TextBlock x:Name="ConnectionNoticeDetailText"
+                               Text=""
+                               FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+
+                <Button x:Name="ConnectionNoticeActionButton"
+                        Grid.Column="2"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Center"
+                        Click="OnConnectionNoticeActionClick" />
+
+                <Button x:Name="DismissConnectionNoticeButton"
+                        Grid.Column="3"
+                        Content="关闭"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="关闭连接提醒"
+                        Click="OnDismissConnectionNoticeClick" />
+            </Grid>
+        </Border>
     </Grid>
 </Window>
