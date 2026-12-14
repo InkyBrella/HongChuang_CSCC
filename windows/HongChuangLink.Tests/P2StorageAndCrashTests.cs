@@ -1,11 +1,30 @@
 using System.Security.Cryptography;
 using HongChuangLink.Host;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
-public static class P2StorageAndCrashTests
+/// <summary>
+/// P2 存储文件系统抽象、ALICE 崩溃状态枚举器、单遍分块 <c>X-Chunk-Sha256</c> 完整性校验、
+/// 按设备目录隔离清理以及反向分享自适应分块大小测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class P2StorageAndCrashTests
 {
-    public static async Task RunAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 运行 P2 存储崩溃恢复枚举、故障变异检测、分块校验与设备级隔离全量断言。
+    /// </summary>
+    [Fact]
+    public async Task StorageCrashEnumeratorChunkIntegrityAndDeviceIsolationAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行 P2 存储与崩溃状态枚举内部测试流程。
+    /// </summary>
+    internal static async Task RunAsync(CancellationToken cancellationToken = default)
     {
         var payload = new byte[2 * UploadStore.ChunkUnit + 12345];
         for (var i = 0; i < payload.Length; i++)
@@ -32,12 +51,18 @@ public static class P2StorageAndCrashTests
         Console.WriteLine("PASS: Storage filesystem abstraction, ALICE crash-state enumerator (0 violations + 3 mutations caught), single-pass X-Chunk-Sha256, per-device isolation, and adaptive share chunks.");
     }
 
+    /// <summary>
+    /// 断言指定的故意存储顺序违规变异能够被崩溃状态枚举器确定性捕获。
+    /// </summary>
     private static async Task AssertMutationCaughtAsync(byte[] payload, UploadStorageMutation mutation, CancellationToken cancellationToken)
     {
         var report = await CrashStateEnumerator.VerifyWorkloadAsync(payload, mutation, 1, cancellationToken);
         Assert(report.ViolationCount > 0, $"Mutation {mutation} produced no violations.");
     }
 
+    /// <summary>
+    /// 验证单块上传时的 <c>X-Chunk-Sha256</c> 格式与摘要一致性校验，确保失败时不推进已提交偏移量。
+    /// </summary>
     private static async Task VerifyChunkIntegrityAsync(CancellationToken cancellationToken)
     {
         var tempDir = CreateTempDir();
@@ -75,6 +100,9 @@ public static class P2StorageAndCrashTests
         }
     }
 
+    /// <summary>
+    /// 验证不同设备间的上传会话隔离、设备撤销时的上传清理以及 7 天过期回收机制。
+    /// </summary>
     private static async Task VerifyPerDeviceIsolationAsync(CancellationToken cancellationToken)
     {
         var tempDir = CreateTempDir();
@@ -134,6 +162,9 @@ public static class P2StorageAndCrashTests
         }
     }
 
+    /// <summary>
+    /// 验证反向文件分享按文件体积自动选择 1 MiB / 2 MiB / 4 MiB 分块大小的阈值策略。
+    /// </summary>
     private static void VerifyAdaptiveChunkSize()
     {
         Assert(ShareStore.ChooseChunkSize(10L * 1024 * 1024) == 1048576, "10 MiB should choose 1 MiB chunks.");
@@ -202,6 +233,9 @@ public static class P2StorageAndCrashTests
         }
     }
 
+    /// <summary>
+    /// 用于测试过期回收策略的可推进虚拟时钟。
+    /// </summary>
     private sealed class AdvanceableClock : TimeProvider
     {
         private DateTimeOffset _utcNow;

@@ -3,6 +3,9 @@ using System.Text.Json;
 
 namespace HongChuangLink.Host;
 
+/// <summary>
+/// 崩溃状态穷举验证结果报告，记录检查的磁盘崩溃快照总数、违反一致性不变式的次数及详细违规诊断条目。
+/// </summary>
 public sealed record CrashEnumerationReport(int TotalStatesChecked, int ViolationCount, IReadOnlyList<string> Violations);
 
 /// <summary>
@@ -37,6 +40,7 @@ public sealed class MutatingStorageFileSystem : IStorageFileSystem
 
     public void WriteThroughFile(string path, ReadOnlySpan<byte> bytes)
     {
+        // 故障变异 3（InPlaceNonAtomicMetaWrite）：拦截针对 .tmp 临时元数据的写透请求，改为直接对正式目标文件原地非原子覆写，触发撕裂写快照。
         if (_mutation == UploadStorageMutation.InPlaceNonAtomicMetaWrite &&
             path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
         {
@@ -62,6 +66,7 @@ public sealed class MutatingStorageFileSystem : IStorageFileSystem
 
         _inner.MoveFileWriteThrough(sourcePath, destinationPath, overwrite);
 
+        // 故障变异 2（PersistMetaBeforeDataWrite）：在 meta.json 原子替换落盘之后才将此前暂存的分块数据刷入底层流，颠倒数据与元数据的落盘先后顺序。
         if (_mutation == UploadStorageMutation.PersistMetaBeforeDataWrite &&
             _deferredWrites.Count > 0 &&
             string.Equals(Path.GetFileName(destinationPath), "meta.json", StringComparison.OrdinalIgnoreCase))
@@ -75,6 +80,7 @@ public sealed class MutatingStorageFileSystem : IStorageFileSystem
     public IStorageWriteStream OpenOrCreateDataStream(string path, long preallocationSize = 0)
     {
         var innerStream = _inner.OpenOrCreateDataStream(path, preallocationSize);
+        // 故障变异 1（OmitDataFlushBeforeMeta）通过 OmitFlushWriteStream 吞掉 FlushToDiskAsync 屏障，使分块数据滞留于未持久化挂起队列。
         return _mutation switch
         {
             UploadStorageMutation.OmitDataFlushBeforeMeta => new OmitFlushWriteStream(innerStream),
@@ -174,6 +180,11 @@ public sealed class MutatingStorageFileSystem : IStorageFileSystem
     }
 }
 
+/// <summary>
+/// 受操作系统持久化屏障模型（参考 ALICE 文件系统崩溃一致性分析方法）启发的确定性内存崩溃模拟文件系统。
+/// 显式分离“已落盘稳定映像（_files）”与“尚在页缓存中未跨越 FlushToDiskAsync 屏障的挂起写入（_pending）”，
+/// 在每次写透、原子重命名、原地非原子覆写与流刷盘前后自动克隆分叉出断电中间态快照（含乱序落盘与 4KB 扇区撕裂写）。
+/// </summary>
 public sealed class SimulatedCrashFileSystem : IStorageFileSystem
 {
     private const int CrashHeadBytes = 4096;
@@ -339,6 +350,8 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
         }
     }
 
+    // 对尚未执行 FlushToDiskAsync 的页缓存挂起写入（_pending）构造非确定性断电落盘快照：
+    // 覆盖“仅文件首 4KB 块落地”、“多笔挂起写入乱序重排（仅首笔落地或仅末笔落地）”以及“单笔大块写入仅前 4KB 扇区撕裂落地”四类典型内核刷页崩溃现场。
     private void CapturePendingSnapshots()
     {
         if (_pending.Count == 0)
@@ -488,8 +501,18 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
     }
 }
 
+/// <summary>
+/// 上传存储引擎崩溃一致性状态穷举验证器。
+/// 驱动上传工作负载并对底层 SimulatedCrashFileSystem 捕获的每一个持久化屏障边界崩溃快照执行三级验证：
+/// 1. 原始磁盘快照不变式检查（meta.json 声明的 committedOffset 不得超前于磁盘真实有效数据）；
+/// 2. 挂载新 UploadStore 执行崩溃恢复，验证已获持久化确认的偏移永不回退、已完成文件必存在于收件箱且字节精确匹配、接收中文件必与已提交前缀一致；
+/// 3. 对恢复后的磁盘状态再次克隆并执行第二次崩溃恢复，确保恢复流程本身在断电重入下具备严格幂等性。
+/// </summary>
 public static class CrashStateEnumerator
 {
+    /// <summary>
+    /// 驱动“创建会话 → 逐块上传 → 完成校验并移入收件箱”完整工作负载，枚举并审计指定故障变异与刷盘批处理间隔下的全部崩溃快照。
+    /// </summary>
     public static async Task<CrashEnumerationReport> VerifyWorkloadAsync(byte[] payload,
         UploadStorageMutation mutation = UploadStorageMutation.None, int commitIntervalChunks = 1,
         CancellationToken cancellationToken = default)
@@ -812,6 +835,7 @@ public static class CrashStateEnumerator
         return new CrashEnumerationReport(checkedStates, violations.Count, violations);
     }
 
+    // 二次崩溃恢复幂等性审计：模拟进程在刚执行完一次启动恢复后立即再次断电重启，验证恢复结果不会发生状态退化、偏移回滚或幽灵复活。
     private static async Task VerifySecondRecoveryAsync(SimulatedCrashFileSystem secondSnapshot, string simRoot,
         string simInbox, int commitIntervalChunks, string uploadId, UploadStatus? expectedStatus, int stateIndex,
         List<string> violations, CancellationToken cancellationToken)
@@ -857,6 +881,9 @@ public static class CrashStateEnumerator
         }
     }
 
+    // 原始磁盘快照前置审计（在 UploadStore.Recover 介入修复之前检查）：
+    // 若磁盘上可读的 meta.json 声称处于 receiving 且 committedOffset 大于 0，则 data.part（或已移入收件箱的目标文件）必须已经包含匹配的完整前缀字节，
+    // 用于直接捕获“未刷数据即写元数据”或“先持久化元数据后落盘数据”的持久化顺序违规。
     private static bool InspectRawSnapshot(SimulatedCrashFileSystem snapshot, string simRoot, string simInbox,
         string uploadId, byte[] payload, int stateIndex, List<string> violations)
     {

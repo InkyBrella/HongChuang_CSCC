@@ -10,160 +10,192 @@ using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using HongChuangLink.Media;
-using HongChuangLink.Tests;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
-using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
-var token = cancellation.Token;
-using var identity = ProbeIdentity.Create(IPAddress.Loopback);
-using var mismatched = ProbeIdentity.Create(IPAddress.Parse("127.0.0.2"));
-var controlProbeCount = 0;
-await using var host = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
-    () => Interlocked.Increment(ref controlProbeCount));
-await using var wrongAddressHost = ProbeHost.Build(IPAddress.Loopback, 0, mismatched.ServerCertificate);
-await host.StartAsync(token);
-await wrongAddressHost.StartAsync(token);
+namespace HongChuangLink.Tests;
 
-var origin = new Uri(host.Urls.Single());
-var wrongAddress = new Uri(wrongAddressHost.Urls.Single());
-using var trusted = new HttpClient(CreateHandler(identity.Authority));
-using var untrusted = new HttpClient(CreateHandler(mismatched.Authority));
-using var trustedWrongAddress = new HttpClient(CreateHandler(mismatched.Authority));
-
-using var uploadsDisabled = await trusted.GetAsync(new Uri(origin, "/v1/uploads/AAAAAAAAAAAAAAAAAAAAAA"), token);
-Require(uploadsDisabled.StatusCode == HttpStatusCode.NotFound, "uploads disabled without configuration");
-using var pairingDisabled = await trusted.PostAsJsonAsync(new Uri(origin, "/v1/pair"), new { token = "unused" }, token);
-Require(pairingDisabled.StatusCode == HttpStatusCode.NotFound, "pairing disabled in diagnostics mode");
-
-using var health = JsonDocument.Parse(await trusted.GetStringAsync(new Uri(origin, "/v1/health"), token));
-Require(health.RootElement.GetProperty("status").GetString() == "ok" &&
-    health.RootElement.GetProperty("protocolVersion").GetInt32() == 1, "health response");
-using var plain = await trusted.GetAsync(new Uri(origin, "/m0/control-probe"), token);
-Require(plain.StatusCode == HttpStatusCode.BadRequest, "missing WebSocket upgrade");
-await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token), "HTTPS wrong CA");
-await RejectTlsAsync(() => trustedWrongAddress.GetStringAsync(new Uri(wrongAddress, "/v1/health"), token),
-    "HTTPS wrong IP SAN");
-
-using var wsTransport = new HttpMessageInvoker(CreateHandler(identity.Authority));
-using var wrongTransport = new HttpMessageInvoker(CreateHandler(mismatched.Authority));
-using var wrongCaSocket = new ClientWebSocket();
-await RejectTlsAsync(() => wrongCaSocket.ConnectAsync(WebSocketUri(origin), wrongTransport, token), "WSS wrong CA");
-using var wrongIpSocket = new ClientWebSocket();
-await RejectTlsAsync(() => wrongIpSocket.ConnectAsync(WebSocketUri(wrongAddress), wrongTransport, token), "WSS wrong IP SAN");
-
-var probe = Encoding.UTF8.GetBytes("HongChuang-Link M0 WSS probe");
-using (var socket = new ClientWebSocket())
+/// <summary>
+/// 核心通信协议、TLS 信任校验、可恢复分块上传、设备配对、持久身份续期与非对称挑战认证集成测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class CoreProtocolAndPairingTests
 {
-    await socket.ConnectAsync(WebSocketUri(origin), wsTransport, token);
-    await socket.SendAsync(Encoding.UTF8.GetBytes("HongChuang"), WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(Encoding.UTF8.GetBytes("-Link"), WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, Encoding.UTF8.GetBytes("HongChuang-Link"), token);
-    Require(Volatile.Read(ref controlProbeCount) == 0, "generic text does not register a receipt");
+    /// <summary>
+    /// 验证 HTTPS 健康检查、错误 CA/错误 IP SAN 握手拦截、WSS 分片回显、控制探针计数、宿主优雅停机及可恢复分块上传协议。
+    /// </summary>
+    [Fact]
+    public async Task M0HealthTlsWssProbeAndResumableUploadAsync()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = cancellation.Token;
+        using var identity = ProbeIdentity.Create(IPAddress.Loopback);
+        using var mismatched = ProbeIdentity.Create(IPAddress.Parse("127.0.0.2"));
+        var controlProbeCount = 0;
+        await using var host = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
+            () => Interlocked.Increment(ref controlProbeCount));
+        await using var wrongAddressHost = ProbeHost.Build(IPAddress.Loopback, 0, mismatched.ServerCertificate);
+        await host.StartAsync(token);
+        await wrongAddressHost.StartAsync(token);
 
-    // The exact fixture is a fragment of a different message, so it must not count.
-    var suffix = Encoding.UTF8.GetBytes(" extra");
-    await socket.SendAsync(probe, WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(suffix, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, [.. probe, .. suffix], token);
-    Require(Volatile.Read(ref controlProbeCount) == 0, "fixture prefix does not register a receipt");
+        var origin = new Uri(host.Urls.Single());
+        var wrongAddress = new Uri(wrongAddressHost.Urls.Single());
+        using var trusted = new HttpClient(CreateHandler(identity.Authority));
+        using var untrusted = new HttpClient(CreateHandler(mismatched.Authority));
+        using var trustedWrongAddress = new HttpClient(CreateHandler(mismatched.Authority));
 
-    var split = probe.Length / 2;
-    await socket.SendAsync(probe.AsMemory(0, split), WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(probe.AsMemory(split), WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, probe, token);
-    Require(Volatile.Read(ref controlProbeCount) == 1, "fragmented control probe registers one receipt");
+        using var uploadsDisabled = await trusted.GetAsync(new Uri(origin, "/v1/uploads/AAAAAAAAAAAAAAAAAAAAAA"), token);
+        Require(uploadsDisabled.StatusCode == HttpStatusCode.NotFound, "uploads disabled without configuration");
+        using var pairingDisabled = await trusted.PostAsJsonAsync(new Uri(origin, "/v1/pair"), new { token = "unused" }, token);
+        Require(pairingDisabled.StatusCode == HttpStatusCode.NotFound, "pairing disabled in diagnostics mode");
 
-    var maxMessage = Encoding.UTF8.GetBytes(new string('a', 4096));
-    await socket.SendAsync(maxMessage, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, maxMessage, token);
-    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
-}
-await RequireCloseAsync(origin, wsTransport, new byte[4097], WebSocketMessageType.Text,
-    WebSocketCloseStatus.MessageTooBig, token);
-await RequireCloseAsync(origin, wsTransport, probe, WebSocketMessageType.Binary,
-    WebSocketCloseStatus.InvalidMessageType, token);
-Require(Volatile.Read(ref controlProbeCount) == 1, "rejected inputs do not register a receipt");
+        using var health = JsonDocument.Parse(await trusted.GetStringAsync(new Uri(origin, "/v1/health"), token));
+        Require(health.RootElement.GetProperty("status").GetString() == "ok" &&
+            health.RootElement.GetProperty("protocolVersion").GetInt32() == 1, "health response");
+        using var plain = await trusted.GetAsync(new Uri(origin, "/m0/control-probe"), token);
+        Require(plain.StatusCode == HttpStatusCode.BadRequest, "missing WebSocket upgrade");
+        await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token), "HTTPS wrong CA");
+        await RejectTlsAsync(() => trustedWrongAddress.GetStringAsync(new Uri(wrongAddress, "/v1/health"), token),
+            "HTTPS wrong IP SAN");
 
-await using var throwingHost = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
-    () => throw new InvalidOperationException("observer"));
-await throwingHost.StartAsync(token);
-var throwingOrigin = new Uri(throwingHost.Urls.Single());
-using (var socket = new ClientWebSocket())
-{
-    await socket.ConnectAsync(WebSocketUri(throwingOrigin), wsTransport, token);
-    await socket.SendAsync(probe, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, probe, token);
-    var after = Encoding.UTF8.GetBytes("after");
-    await socket.SendAsync(after, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, after, token);
-    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
-}
-await throwingHost.StopAsync(token);
+        using var wsTransport = new HttpMessageInvoker(CreateHandler(identity.Authority));
+        using var wrongTransport = new HttpMessageInvoker(CreateHandler(mismatched.Authority));
+        using var wrongCaSocket = new ClientWebSocket();
+        await RejectTlsAsync(() => wrongCaSocket.ConnectAsync(WebSocketUri(origin), wrongTransport, token), "WSS wrong CA");
+        using var wrongIpSocket = new ClientWebSocket();
+        await RejectTlsAsync(() => wrongIpSocket.ConnectAsync(WebSocketUri(wrongAddress), wrongTransport, token), "WSS wrong IP SAN");
 
-using var idle = new ClientWebSocket();
-await idle.ConnectAsync(WebSocketUri(origin), wsTransport, token);
-using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
-shutdown.CancelAfter(TimeSpan.FromSeconds(3));
-await host.StopAsync(shutdown.Token);
-Require(!shutdown.IsCancellationRequested, "shutdown with idle WebSocket");
-await wrongAddressHost.StopAsync(token);
-Console.WriteLine("PASS: HTTPS health, WSS fragmented echo, control probe receipt, TLS rejection, message limits, and host shutdown.");
+        var probe = Encoding.UTF8.GetBytes("HongChuang-Link M0 WSS probe");
+        using (var socket = new ClientWebSocket())
+        {
+            await socket.ConnectAsync(WebSocketUri(origin), wsTransport, token);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("HongChuang"), WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("-Link"), WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, Encoding.UTF8.GetBytes("HongChuang-Link"), token);
+            Require(Volatile.Read(ref controlProbeCount) == 0, "generic text does not register a receipt");
 
-await RunUploadTestsAsync(trusted, identity.ServerCertificate, token);
-Console.WriteLine("PASS: Resumable upload authentication, validation, chunks, idempotency, conflicts, restart recovery, integrity, completion, and cancellation.");
+            // The exact fixture is a fragment of a different message, so it must not count.
+            var suffix = Encoding.UTF8.GetBytes(" extra");
+            await socket.SendAsync(probe, WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(suffix, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, [.. probe, .. suffix], token);
+            Require(Volatile.Read(ref controlProbeCount) == 0, "fixture prefix does not register a receipt");
 
-await RunPairingTestsAsync(token);
-Console.WriteLine("PASS: Session pairing, invitation expiry and replay rejection, authenticated upload, reverse offers, chunk downloads, and inbox contents.");
+            var split = probe.Length / 2;
+            await socket.SendAsync(probe.AsMemory(0, split), WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(probe.AsMemory(split), WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, probe, token);
+            Require(Volatile.Read(ref controlProbeCount) == 1, "fragmented control probe registers one receipt");
 
-RunStateProtectionTests();
-Console.WriteLine("PASS: State protection round trip leaves caller buffers intact.");
+            var maxMessage = Encoding.UTF8.GetBytes(new string('a', 4096));
+            await socket.SendAsync(maxMessage, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, maxMessage, token);
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+        await RequireCloseAsync(origin, wsTransport, new byte[4097], WebSocketMessageType.Text,
+            WebSocketCloseStatus.MessageTooBig, token);
+        await RequireCloseAsync(origin, wsTransport, probe, WebSocketMessageType.Binary,
+            WebSocketCloseStatus.InvalidMessageType, token);
+        Require(Volatile.Read(ref controlProbeCount) == 1, "rejected inputs do not register a receipt");
 
-RunStateFileRecoveryTests();
-Console.WriteLine("PASS: Unreadable device table and identity files are reported and kept, not overwritten.");
+        await using var throwingHost = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
+            () => throw new InvalidOperationException("observer"));
+        await throwingHost.StartAsync(token);
+        var throwingOrigin = new Uri(throwingHost.Urls.Single());
+        using (var socket = new ClientWebSocket())
+        {
+            await socket.ConnectAsync(WebSocketUri(throwingOrigin), wsTransport, token);
+            await socket.SendAsync(probe, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, probe, token);
+            var after = Encoding.UTF8.GetBytes("after");
+            await socket.SendAsync(after, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, after, token);
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+        await throwingHost.StopAsync(token);
 
-RunPairRequestLimitTests();
-Console.WriteLine("PASS: Pairing requests are limited per source, replaced on retry, and forgotten after retention.");
+        using var idle = new ClientWebSocket();
+        await idle.ConnectAsync(WebSocketUri(origin), wsTransport, token);
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
+        shutdown.CancelAfter(TimeSpan.FromSeconds(3));
+        await host.StopAsync(shutdown.Token);
+        Require(!shutdown.IsCancellationRequested, "shutdown with idle WebSocket");
+        await wrongAddressHost.StopAsync(token);
 
-await RunPersistentTestsAsync(token);
-Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
+        await RunUploadTestsAsync(trusted, identity.ServerCertificate, token);
+    }
 
-await RunPersistentHostRegressionTestsAsync(token);
-Console.WriteLine("PASS: Device table write frequency, self-only revocation, client instance id binding, and presence across reconnects.");
+    [Fact]
+    public async Task SessionPairingAndReverseFileOffersAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPairingTestsAsync(cts.Token);
+    }
 
-await RunCertificateRenewalTestsAsync(token);
-Console.WriteLine("PASS: A running persistent host reissues its server certificate before expiry and keeps its public-key pin.");
+    [Fact]
+    public void StateProtectionRoundTripLeavesCallerBuffersIntact() => RunStateProtectionTests();
 
-await RunAsymmetricAuthAndTicketTestsAsync(token);
-Console.WriteLine("PASS: Asymmetric P-256 device authentication, challenge replay protection, single-use WS tickets, and server proof pinning.");
+    [Fact]
+    public void CorruptedStateFilesArePreservedWithoutSilentOverwrite() => RunStateFileRecoveryTests();
 
-await RunBatch5SecurityBoundaryTestsAsync(token);
-Console.WriteLine("PASS: TLS 1.3 enforcement, zero leaked key containers, MOTW Zone.Identifier, QR operator confirmation, and discovery bounds.");
+    [Fact]
+    public void PairingRequestsEnforcePerSourceLimitsAndRetention() => RunPairRequestLimitTests();
 
-await RunBatch6TransferIoAndRecoveryTestsAsync(token);
-Console.WriteLine("PASS: Lock-free slow upload body reads, power-loss recovery fault points, orphan dir purge, inbox SHA-256 verification, 507/500 mapping, commit batching, and concurrent chunk shares.");
+    [Fact]
+    public async Task PersistentMultiDevicePairingAndControlChannelAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPersistentTestsAsync(cts.Token);
+    }
 
-await RunP1SpikeSupportTestsAsync(token);
-Console.WriteLine("PASS: Trust-matrix probe TCP/HTTP counters, connection reuse, untrusted-CA rejection, Annex B split, and stream inspection with BMP export.");
+    [Fact]
+    public async Task PersistentHostWriteFrequencyAndSelfRevocationRegressionAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPersistentHostRegressionTestsAsync(cts.Token);
+    }
 
-await P2StorageAndCrashTests.RunAsync(token);
-await RunP2TrustAndConnectionTestsAsync(token);
-Console.WriteLine("PASS: Hardware root tier fallback/TPM2, client keyTier persistence, persistent conn-stats reuse vs short-lived baseline, and X-Chunk-Sha256 HTTP enforcement.");
+    [Fact]
+    public async Task RunningPersistentHostReissuesLeafCertificateKeepingPinAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunCertificateRenewalTestsAsync(cts.Token);
+    }
 
-await P3LifecycleAndMessageTests.RunAsync(token);
-await P4MediaAndVirtualPhoneTests.RunAsync(token);
-await P45ASecurityAndDeadlockTests.RunAsync(token);
-await P45BStorageTests.RunAsync(token);
-await P45BEpochAndMessageTests.RunAsync(token);
-await P45CDesktopResilienceTests.RunAsync(token);
+    [Fact]
+    public async Task AsymmetricP256ChallengeReplayAndWsServerProofPinningAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsymmetricAuthAndTicketTestsAsync(cts.Token);
+    }
 
-if (OperatingSystem.IsWindows())
-{
-    H264DecoderTests.Run();
-}
-else
-{
-    Console.WriteLine("SKIP: Media Foundation requires Windows.");
-}
+    [Fact]
+    public async Task SecurityBoundariesTls13KeyCleanupMotwAndQrApprovalAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunBatch5SecurityBoundaryTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task LockFreeUploadReadsPowerLossFaultsAndConcurrentSharesAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunBatch6TransferIoAndRecoveryTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task P1TrustMatrixProbeAndAnnexBStreamInspectionAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunP1SpikeSupportTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task P2HardwareRootTierConnectionReuseAndChunkSha256Async()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunP2TrustAndConnectionTestsAsync(cts.Token);
+    }
 
 static SocketsHttpHandler CreateHandler(X509Certificate2 authority)
 {
@@ -3148,4 +3180,5 @@ sealed class BlockingChunkStream(byte[] payload) : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
 }

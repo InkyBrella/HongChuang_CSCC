@@ -1,18 +1,30 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using HongChuangLink.Host;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
 /// <summary>
 /// 验证 UploadStore 孤儿任务接管、O(1) 启动恢复、7 天全状态保留清理、锁外流式哈希并发以及增强崩溃状态枚举器的测试套件。
 /// </summary>
-public static class P45BStorageTests
+[Collection("SerialHostSuite")]
+public sealed class P45BStorageTests
 {
     /// <summary>
-    /// 执行全部 P45B 存储与崩溃恢复测试。
+    /// 运行 P4.5-B 活跃上传冲突与超时接管、O(1) 恢复与保留期清理、锁外哈希并发性及增强崩溃枚举全量测试。
     /// </summary>
-    public static async Task RunAsync(CancellationToken cancellationToken = default)
+    [Fact]
+    public async Task ActiveUploadTakeoverO1RecoveryLockFreeHashingAndCrashEnumerationAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行全部 P45B 存储与崩溃恢复内部测试流程。
+    /// </summary>
+    internal static async Task RunAsync(CancellationToken cancellationToken = default)
     {
         await VerifyActiveUploadIdAndIdleTimeoutTakeoverAsync(cancellationToken);
         await VerifyO1RecoveryAndSevenDayRetentionAsync(cancellationToken);
@@ -24,6 +36,9 @@ public static class P45BStorageTests
             "PASS: P45B storage active-upload takeover, O(1) recovery, 7-day retention, lock-free hashing, and crash enumeration verified.");
     }
 
+    /// <summary>
+    /// 验证同设备并发创建上传返回 <c>ActiveUploadId</c> 冲突提示，以及超过空闲阈值后自动取消旧任务并接管分配新任务。
+    /// </summary>
     private static async Task VerifyActiveUploadIdAndIdleTimeoutTakeoverAsync(CancellationToken cancellationToken)
     {
         var tempRoot = CreateTempDirectory("takeover");
@@ -79,6 +94,9 @@ public static class P45BStorageTests
         }
     }
 
+    /// <summary>
+    /// 验证宿主重启时对已完成上传零收件箱文件读取的 O(1) 恢复，以及超过 7 天后清理元数据目录而保留收件箱落盘文件。
+    /// </summary>
     private static async Task VerifyO1RecoveryAndSevenDayRetentionAsync(CancellationToken cancellationToken)
     {
         var tempRoot = CreateTempDirectory("recovery");
@@ -157,6 +175,9 @@ public static class P45BStorageTests
         }
     }
 
+    /// <summary>
+    /// 验证 <c>PutChunkAsync</c> 跨重启补算前缀哈希期间在全局锁外执行 I/O，不阻塞其他设备上传且正确维护单任务忙碌互斥与锁外完成回调。
+    /// </summary>
     private static async Task VerifyLockFreeHashConcurrencyInPutChunkAsync(CancellationToken cancellationToken)
     {
         var tempRoot = CreateTempDirectory("lockfree-put");
@@ -282,6 +303,9 @@ public static class P45BStorageTests
         }
     }
 
+    /// <summary>
+    /// 验证 <c>CompleteAsync</c> 整文件 SHA-256 校验在全局锁外流式执行，不阻塞其他设备并发上传并拒绝同任务重入完成或取消。
+    /// </summary>
     private static async Task VerifyLockFreeHashConcurrencyInCompleteAsync(CancellationToken cancellationToken)
     {
         var tempRoot = CreateTempDirectory("lockfree-complete");
@@ -360,6 +384,9 @@ public static class P45BStorageTests
         }
     }
 
+    /// <summary>
+    /// 验证包含取消与断点续传工作负载的增强型崩溃状态枚举器零违规通过，并能捕获全部三种非原子/乱序写故障变异。
+    /// </summary>
     private static async Task VerifyEnhancedCrashStateEnumeratorAsync(CancellationToken cancellationToken)
     {
         var multiChunkPayload = CreateDeterministicPayload(2 * UploadStore.ChunkUnit + 12 * 1024, seed: 71);

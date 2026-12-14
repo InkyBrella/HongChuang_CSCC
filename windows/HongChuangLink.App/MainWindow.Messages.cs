@@ -13,13 +13,20 @@ using Windows.UI.Notifications;
 
 namespace HongChuangLink.App;
 
+// 主窗口双向文本与链接消息分部：负责收发消息卡片渲染、离线待发队列操作、剪贴板复制、超链接安全打开及清空历史二次确认。
 public sealed partial class MainWindow
 {
+    /// <summary>
+    /// 出站消息目标设备下拉选项。
+    /// </summary>
     private sealed record OutboundTargetOption(string DeviceId, string Label)
     {
         public override string ToString() => Label;
     }
 
+    /// <summary>
+    /// 刷新文本与链接消息列表、目标设备选择器及空状态提示。
+    /// </summary>
     private void RefreshMessagesUi()
     {
         RefreshOutboundTargetOptions();

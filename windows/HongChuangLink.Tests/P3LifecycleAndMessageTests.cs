@@ -8,12 +8,31 @@ using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
-public static class P3LifecycleAndMessageTests
+/// <summary>
+/// P3 按设备有界事件日志队列、<c>afterSeq</c> 离线事件追赶、微秒级时钟同步（<c>clock.sync</c>）、
+/// 外发消息送达回执（<c>message.ack</c>）以及 64 KiB 幂等持久化消息接口集成测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class P3LifecycleAndMessageTests
 {
-    public static async Task RunAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 运行 P3 有界事件队列、持久化消息存储与宿主双向消息生命周期全量集成测试。
+    /// </summary>
+    [Fact]
+    public async Task BoundedEventQueueOfflineCatchUpClockSyncAndIdempotentMessagesAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行 P3 生命周期与消息收发内部测试流程。
+    /// </summary>
+    internal static async Task RunAsync(CancellationToken cancellationToken = default)
     {
         VerifyBoundedEventLog();
         VerifyMessageStorePersistence();
@@ -22,6 +41,9 @@ public static class P3LifecycleAndMessageTests
         Console.WriteLine("PASS: P3 bounded per-device event queue, afterSeq offline catch-up, microsecond clock.sync, message.ack, and 64 KiB idempotent M2 messages.");
     }
 
+    /// <summary>
+    /// 验证按设备有界事件日志的容量淘汰、<c>Truncated</c> 标记、分页窗口与设备级清空语义。
+    /// </summary>
     private static void VerifyBoundedEventLog()
     {
         const string device = "bounded-device";
@@ -52,6 +74,9 @@ public static class P3LifecycleAndMessageTests
         Assert(store.GetLatestSeq(device) == 0, "PurgeDevice should reset the latest sequence to zero.");
     }
 
+    /// <summary>
+    /// 验证持久化消息存储的文本/链接分类、幂等重放去重、请求冲突拒绝、64 KiB 边界限制与重启重载一致性。
+    /// </summary>
     private static void VerifyMessageStorePersistence()
     {
         var directory = CreateTempDir();
@@ -122,6 +147,9 @@ public static class P3LifecycleAndMessageTests
         }
     }
 
+    /// <summary>
+    /// 验证持久化宿主端到端消息接口隔离、离线积压追赶、微秒级时钟同步、送达确认及撤销后立即失效行为。
+    /// </summary>
     private static async Task RunHostIntegrationAsync(CancellationToken cancellationToken)
     {
         var root = CreateTempDir();

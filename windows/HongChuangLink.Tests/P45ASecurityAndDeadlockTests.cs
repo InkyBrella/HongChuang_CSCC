@@ -8,12 +8,31 @@ using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
 namespace HongChuangLink.Tests;
 
-public static class P45ASecurityAndDeadlockTests
+/// <summary>
+/// P4.5-A 配对时间窗门禁与三次异常熔断锁定、配对请求存储 64 条硬上限淘汰、挑战未知设备 401 与过期 409 精确语义、
+/// 持久化宿主历史对称凭证与无公钥配对路径拒绝以及六并发任务锁序无死锁压力回归测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class P45ASecurityAndDeadlockTests
 {
-    public static async Task RunAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 运行 P4.5-A 配对窗口熔断、容量硬上限、挑战响应状态码边界、对称路径剔除与并发锁序回归全量测试。
+    /// </summary>
+    [Fact]
+    public async Task PairingWindowAnomalyLockoutChallengeSemanticsAndLockOrderStressAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsync(cts.Token);
+    }
+
+    /// <summary>
+    /// 执行 P4.5-A 安全边界与死锁回归内部测试流程。
+    /// </summary>
+    internal static async Task RunAsync(CancellationToken cancellationToken = default)
     {
         await VerifyPairingWindowAndAnomalyLockoutAsync(cancellationToken);
         VerifyPairRequestStoreHardCap();
@@ -24,6 +43,9 @@ public static class P45ASecurityAndDeadlockTests
         Console.WriteLine("PASS: P4.5-A pairing window gate, 3-strike anomaly lockout, 64-entry cap, 401/409 challenge semantics, persistent symmetric removal, and 6-task lock-order stress.");
     }
 
+    /// <summary>
+    /// 验证配对时间窗默认关闭拦截、连续三次未揭示/承诺不匹配/人工拒绝/超时触发异常熔断锁死及重开窗口状态重置。
+    /// </summary>
     private static async Task VerifyPairingWindowAndAnomalyLockoutAsync(CancellationToken token)
     {
         var root = CreateTempDir();
@@ -197,6 +219,9 @@ public static class P45ASecurityAndDeadlockTests
         }
     }
 
+    /// <summary>
+    /// 验证配对请求存储表在高频注入终态记录时严格遵循 64 条容量上限并按最旧终态优先淘汰。
+    /// </summary>
     private static void VerifyPairRequestStoreHardCap()
     {
         var clock = new ManualClock();
@@ -249,6 +274,9 @@ public static class P45ASecurityAndDeadlockTests
         }
     }
 
+    /// <summary>
+    /// 验证挑战接口对非法格式返回 400、未知设备返回 401 <c>device_unknown</c>、超时或被挤出挑战返回 409 <c>challenge_expired</c> 及重新挑战恢复会话。
+    /// </summary>
     private static async Task VerifyChallengeUnknownDeviceAnd409ExpiryAsync(CancellationToken token)
     {
         var root = CreateTempDir();
@@ -404,6 +432,9 @@ public static class P45ASecurityAndDeadlockTests
         }
     }
 
+    /// <summary>
+    /// 验证持久化宿主强制拒绝缺少客户端公钥的扫码与验证码配对请求，并拒绝 43 字符对称凭证作为 Bearer 令牌访问受保护接口。
+    /// </summary>
     private static async Task VerifyPersistentHostRejectsSymmetricAndKeylessPathsAsync(CancellationToken token)
     {
         var root = CreateTempDir();
@@ -498,6 +529,9 @@ public static class P45ASecurityAndDeadlockTests
         }
     }
 
+    /// <summary>
+    /// 启动 6 个并发工作任务同时对会话鉴权、设备撤销重录与设备列表枚举施加压力，回归验证无 AB-BA 锁反转死锁。
+    /// </summary>
     private static async Task VerifyLockOrderDeadlockRegressionAsync(CancellationToken token)
     {
         var root = CreateTempDir();

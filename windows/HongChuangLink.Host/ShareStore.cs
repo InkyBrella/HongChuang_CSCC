@@ -6,9 +6,15 @@ using Microsoft.Win32.SafeHandles;
 
 namespace HongChuangLink.Host;
 
+/// <summary>
+/// 桌面端反向文件分享条目元数据；列表摘要视图省略 ChunkSha256 以控制报文体积，单条详情视图附带完整逐块 SHA-256 清单。
+/// </summary>
 public sealed record ShareOffer(string OfferId, string FileName, long Size, string Sha256, int ChunkSize,
     IReadOnlyList<string>? ChunkSha256 = null);
 
+/// <summary>
+/// 桌面端当前反向分享槽位的公开状态快照（none 或 active）。
+/// </summary>
 public sealed record ShareStatus(string State, string? OfferId = null, string? FileName = null,
     long? Size = null, string? Sha256 = null, int? ChunkSize = null)
 {
@@ -18,6 +24,9 @@ public sealed record ShareStatus(string State, string? OfferId = null, string? F
         new("active", offer.OfferId, offer.FileName, offer.Size, offer.Sha256, offer.ChunkSize);
 }
 
+/// <summary>
+/// 反向文件分享生命周期与分块读取过程中的协议异常（携带对应 HTTP 状态码与机器可读错误码）。
+/// </summary>
 public sealed class ShareException(int statusCode, string code, string message) : Exception(message)
 {
     public int StatusCode { get; } = statusCode;
@@ -25,8 +34,8 @@ public sealed class ShareException(int statusCode, string code, string message) 
 }
 
 /// <summary>
-/// A rented buffer plus its valid length. Disposing returns the buffer to the shared pool so callers can
-/// stream chunks without copying while reusing allocations across requests.
+/// 绑定共享数组池 ArrayPool 租借缓冲区的只读分块切片；释放时自动将底层数组归还内存池，
+/// 使 HTTP 传输层能够零额外拷贝地流式发送高并发大文件分块并降低大对象堆（LOH）GC 压力。
 /// </summary>
 public readonly struct PooledChunk : IDisposable
 {
@@ -41,6 +50,9 @@ public readonly struct PooledChunk : IDisposable
 
     public ReadOnlyMemory<byte> Memory => Buffer.AsMemory(0, Length);
 
+    /// <summary>
+    /// 标记分享存储已销毁并退役当前活动分享句柄。
+    /// </summary>
     public void Dispose()
     {
         if (Buffer is { Length: > 0 })
@@ -50,6 +62,15 @@ public readonly struct PooledChunk : IDisposable
     }
 }
 
+/// <summary>
+/// 桌面端向手机端反向文件分享（Offer）存储与无锁并发分块读取引擎。
+/// 核心并发锁序与安全边界：
+/// 1. 锁分层（_operations 优先于 _stateGate）：异步信号量 _operations 串行化发布、取消与销毁操作；轻量锁 _stateGate 仅保护活动指针 _active 原子切换；
+/// 2. 引用计数文件句柄租约：每个并发读取请求在 _stateGate 内通过 TryAcquireReader 递增 ShareEntry 引用计数，随后完全在锁外调用 RandomAccess.ReadAsync
+///    按偏移无锁并发读取同一 SafeFileHandle；即便分享在中途被取消或新分享顶替，底层句柄也会延迟至最后一个在途读者退出 ReleaseReader 时才真正释放；
+/// 3. 运行时防篡改自退役（TOCTOU 防护）：每次分块读取前后均核验源文件长度、最后修改时间戳及预计算的单块 SHA-256 摘要，
+///    一旦外部进程改写或截断了正在分享的源文件，立即退役该 Offer 并返回 HTTP 410 offer_gone，绝不向客户端拼装不一致的混合字节流。
+/// </summary>
 public sealed class ShareStore : IDisposable
 {
     public const int ChunkSize = 1024 * 1024;
@@ -62,10 +83,13 @@ public sealed class ShareStore : IDisposable
     private bool _disposed;
 
     /// <summary>
-    /// Raised after a publish or cancel operation. Receives the resulting public status.
+    /// 在分享成功发布或被取消后于锁外触发，向桌面 UI 与 WebSocket 通知桥广播最新公开状态。
     /// </summary>
     public event Action<ShareStatus>? Changed;
 
+    /// <summary>
+    /// 查询当前反向分享状态；若底层源文件已被外部删除或修改则自动触发即时退役并返回 None。
+    /// </summary>
     public ShareStatus GetStatus()
     {
         lock (_stateGate)
@@ -85,6 +109,9 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 获取当前所有可拉取的分享摘要列表（不包含逐块哈希数组，以保持列表轮询轻量）。
+    /// </summary>
     public IReadOnlyList<ShareOffer> GetOffers()
     {
         lock (_stateGate)
@@ -100,11 +127,14 @@ public sealed class ShareStore : IDisposable
                 return [];
             }
 
-            // The list summary stays compact: the full per-chunk manifest is only returned for a single offer.
+            // 列表摘要保持紧凑，完整的逐块 SHA-256 清单仅在按 offerId 查询单条详情时返回。
             return [_active.Offer];
         }
     }
 
+    /// <summary>
+    /// 获取指定 offerId 的完整分享详情（包含逐块 SHA-256 校验清单）；已退役的旧 ID 返回 410，未知 ID 返回 404。
+    /// </summary>
     public ShareOffer GetOffer(string? offerId)
     {
         lock (_stateGate)
@@ -114,6 +144,9 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 预扫描目标本地文件（锁外流式计算整文件与逐块 SHA-256 并绑定随机访问句柄），随后原子切换为当前唯一活动分享并退役旧分享。
+    /// </summary>
     public async Task<ShareStatus> PublishAsync(string selectedFilePath,
         CancellationToken cancellationToken = default)
     {
@@ -143,6 +176,9 @@ public sealed class ShareStore : IDisposable
         return result;
     }
 
+    /// <summary>
+    /// 取消当前活动的反向文件分享并标记其句柄进入退役倒计时（待在途读取完成后自动关闭）。
+    /// </summary>
     public async Task<ShareStatus> CancelAsync(CancellationToken cancellationToken = default)
     {
         await _operations.WaitAsync(cancellationToken);
@@ -176,10 +212,13 @@ public sealed class ShareStore : IDisposable
         }
         catch (Exception)
         {
-            // Observers must not break share bookkeeping.
+            // 外部事件观察者的异常不得中断分享核心状态机账本。
         }
     }
 
+    /// <summary>
+    /// 读取指定分享在目标字节偏移处的分块并复制为独立字节数组。
+    /// </summary>
     public async Task<byte[]> ReadChunkAsync(string? offerId, string offsetText,
         CancellationToken cancellationToken = default)
     {
@@ -187,11 +226,13 @@ public sealed class ShareStore : IDisposable
         return pooled.Memory.ToArray();
     }
 
+    /// <summary>
+    /// 基于引用计数租约与 RandomAccess.ReadAsync 无锁并发读取指定偏移分块，返回池化缓冲区切片并恒定时间校验分块 SHA-256。
+    /// </summary>
     public async Task<PooledChunk> ReadChunkPooledAsync(string? offerId, string offsetText,
         CancellationToken cancellationToken = default)
     {
-        // Chunk reads are lock-free: each reader holds a lease on the entry so the shared file handle stays
-        // valid until every in-flight reader is done, even if the offer is retired midway.
+        // 分块读取全程在锁外执行：仅在入口处短暂加锁递增读者租约计数，确保即使分享在读取中途退役，共享句柄也维持有效直至所有在途读者收尾。
         ShareEntry entry;
         lock (_stateGate)
         {
@@ -280,6 +321,9 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// 标记分享存储已销毁并退役当前活动分享句柄。
+    /// </summary>
     public void Dispose()
     {
         _operations.Wait();
@@ -300,6 +344,8 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    // 锁外文件预备阶段：以允许外部读写删除的共享模式顺序扫描全文，一次遍历同时生成整文件 SHA-256 与各分块 SHA-256 清单；
+    // 扫描完成后二次核验文件长度与 LastWriteTimeUtc 未在扫描期间发生漂移，最后打开支持并发定位读取的 RandomAccess 文件句柄。
     private async Task<ShareEntry> PrepareAsync(string selectedFilePath, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(selectedFilePath))
@@ -465,7 +511,7 @@ public sealed class ShareStore : IDisposable
             _active = null;
         }
 
-        // The handle is released only once it is retired and no reader lease remains.
+        // 底层文件句柄仅在条目已退役且在途读者租约计数归零时才真正关闭。
         entry.RetireHandle();
     }
 
@@ -480,6 +526,9 @@ public sealed class ShareStore : IDisposable
     private static bool IsValidFileName(string fileName) => fileName.Length is > 0 and <= 1020 &&
         fileName is not "." and not ".." && !fileName.Any(character => character is '/' or '\\' || char.IsControl(character));
 
+    /// <summary>
+    /// 按文件总大小自适应选择分块粒度（256 MiB 以内 1 MiB、2 GiB 以内 2 MiB、更大文件 4 MiB），平衡请求往返次数与单块内存占用。
+    /// </summary>
     public static int ChooseChunkSize(long size) =>
         size <= 256L * ChunkSize ? ChunkSize : size <= 2048L * ChunkSize ? 2 * ChunkSize : 4 * ChunkSize;
 
@@ -580,6 +629,9 @@ public sealed class ShareStore : IDisposable
             dispose?.Dispose();
         }
 
-        public void Dispose() => RetireHandle();
+        /// <summary>
+    /// 标记分享存储已销毁并退役当前活动分享句柄。
+    /// </summary>
+    public void Dispose() => RetireHandle();
     }
 }
