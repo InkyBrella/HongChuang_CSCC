@@ -11,6 +11,9 @@
 | Microsoft.WindowsAppSDK | 1.8.260921001 | WinUI 3 桌面界面框架 | 微软软件许可条款（包内 `license.txt`，源码仓库 MIT） | `windows/HongChuangLink.App/HongChuangLink.App.csproj` |
 | Microsoft.AspNetCore.App | 随 .NET 10 | Kestrel HTTPS / WSS 服务端宿主框架 | MIT | `windows/HongChuangLink.Host/HongChuangLink.Host.csproj` |
 | .NET 运行时与基础类库 | 10.0 | 跨平台基础类库、密码学与网络 I/O | MIT | `windows/*` 各工程 |
+| xunit | 2.9.3 | 单元测试与集成测试断言框架（仅测试工程） | Apache-2.0 | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
+| xunit.runner.visualstudio | 3.0.2 | `dotnet test` VSTest 测试发现与执行适配器（仅测试工程） | Apache-2.0 | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
+| Microsoft.NET.Test.Sdk | 17.13.0 | .NET 标准测试平台宿主 SDK（仅测试工程） | MIT | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
 
 > 说明：`HongChuangLink.Core`、`HongChuangLink.Host` 与 `HongChuangLink.Probe` 均无第三方 NuGet 包引用。
 
