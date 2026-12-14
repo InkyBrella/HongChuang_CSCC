@@ -1,8 +1,9 @@
 # 鸿窗互联（HongChuang-Link）
 
-> **赛道与方向**：2026 全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛）· **鸿蒙操作系统专项赛 — 方向（2）基于鸿蒙操作系统开发用户级应用程序**
-> **所选赛题**：【待填：官网确认赛题名称】
-> **一句话定位**：面向 **HarmonyOS NEXT 手机 ↔ 任意 Windows 11 电脑** 的纯局域网直连互联系统——无需云端中转、无需绑定厂商账号、无需开启开发者调试模式，实现**信任可验证、可靠可验证、实时可度量**的双向文件互传、剪贴板/文本分享与低延迟无声投屏。
+> **项目名称**：鸿窗互联（HongChuang-Link）
+> **赛事与选题方向**：2026 全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛）· **鸿蒙操作系统专项赛 — 方向（2）基于鸿蒙操作系统开发用户级应用程序**
+> **题目内容与目标**：围绕非同源操作系统（HarmonyOS NEXT 手机 ↔ 任意 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**协议自足、信任可验证、崩溃恢复可枚举、实时投屏延迟可度量**的跨系统互联应用及配套操作系统教学实验平台。
+> **系统设计文档入口**：👉 **[《鸿窗互联系统设计与实现文档》（docs/design-document.md）](docs/design-document.md)**
 
 ---
 
@@ -18,10 +19,10 @@
 │   DocumentViewPicker DOWNLOAD 模式       │          │   Windows NLA 公用网络防火墙风险检测     │ │ 可观测
 ├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │ 与度量
 │ 业务引擎：流式上传/直写原子下载、        │          │ 业务引擎：锁外流式上传存储、无锁并发     │ │ / 崩溃
-│   文本队列、无声采集硬编管线（阶段 P4）  │          │   反向分享存储、Media Foundation 解码    │ │ 与故障
+│   幂等文本队列、无声采集硬编管线         │          │   反向分享存储、流式 MF+SIMD 解码呈现    │ │ 与故障
 ├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │ 验证
 │ 信任与隔离：非对称设备密钥签名挑战、     │          │ 信任与隔离：持久根 CA 与固定叶私钥续期、 │ │
-│   AssetStoreKit 机密存储、信任域会话池   │          │   设备公钥信任表、短期会话与单次票据     │ │
+│   HUKS/Asset 机密存储、信任域会话池      │          │   TPM/DPAPI 信任根、短期会话与单次票据   │ │
 ├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │
 │ 生命周期：前后台感知控制状态机、长时任务 │          │ 宿主：Kestrel TLS 1.3，仅绑定选定单播网卡│ ┘
 └────────────────────┬─────────────────────┘          └────────────────────┬─────────────────────┘
@@ -29,7 +30,7 @@
                      ├─────────────────────────────────────────────────────┤
                      │          数据平面  HTTPS  /v1/uploads  /v1/offers   │
                      ├─────────────────────────────────────────────────────┤
-                     │          媒体平面  WSS    /v1/media/screen (P4)     │
+                     │          媒体平面  WSS    /v1/media/screen          │
                      └───────────────  同一局域网 · TLS 1.3  ──────────────┘
 ```
 
@@ -47,13 +48,13 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS / Stage 模型，兼容 API 24，编译 SDK API 26，包名 `com.example.hongchuanglink`） |
-| `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA 与动态 IP SAN 叶证书签发续期、状态文件原子持久化、DPAPI 封装 |
-| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、设备信任表、UDP 发现、WSS 控制通道、可恢复上传与无锁反向分享 |
-| `windows/HongChuangLink.Media/` | Windows Media Foundation H.264 解码与 NV12 像素处理模块 |
-| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）桌面应用程序 |
-| `windows/HongChuangLink.Probe/` | 命令行诊断探针与协议参考客户端入口 |
-| `windows/HongChuangLink.Tests/` | 自动化端到端集成测试套件（覆盖 TLS 1.3、SAS 配对、ECDSA 挑战认证、单次票据、慢速流并发、掉电故障注入恢复等 13 组测试） |
+| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++ NAPI / Stage 模型，兼容 API 24，编译 SDK API 26；为匹配本地真机调试签名 Profile 绑定，开发包名保持 `com.example.hongchuanglink`） |
+| `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（支持 TPM 2.0 PCP / DPAPI）与动态 IP SAN 叶证书签发续期、状态文件原子持久化 |
+| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、设备信任表、UDP 发现、WSS 控制与媒体中枢、可恢复上传、无锁反向分享与跨平面令牌桶调度 |
+| `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
+| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）桌面应用程序与独立实时投屏窗口 |
+| `windows/HongChuangLink.Probe/` | 命令行诊断探针、TCP 吞吐基线工具与全协议兼容的虚拟手机（G7）第二独立参考客户端 |
+| `windows/HongChuangLink.Tests/` | 自动化端到端集成测试套件（覆盖真实 Kestrel TLS 1.3、配对、挑战认证、崩溃状态枚举、流式硬编解码、虚拟手机端到端推流等 18 组测试） |
 | `protocol/` | 跨操作系统通信协议规范集 |
 | `docs/` | 赛事合规清单、基础版本与增量说明、AI 工具使用声明、预研与设计文档 |
 
@@ -69,7 +70,7 @@
 # 1. 全解决方案 Release 构建（要求 0 警告、0 错误）
 dotnet build windows/HongChuangLink.slnx -c Release
 
-# 2. 运行全套 13 组端到端集成测试与 Media Foundation H.264 解码测试
+# 2. 运行全套 18 组端到端集成测试与流式 Media Foundation H.264 解码测试
 dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build
 
 # 3. 启动 Windows 11 WinUI 3 桌面端（或直接运行编译产物 HongChuangLink.App.exe）
@@ -103,20 +104,24 @@ dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c
 - [局域网发现与生命周期控制通道契约](protocol/discovery-and-control.md)
 - [HarmonyOS → Windows 可恢复分块上传契约](protocol/resumable-upload.md)
 - [Windows → HarmonyOS 单文件反向分享契约](protocol/reverse-transfer.md)
+- [双向幂等文本与链接消息契约](protocol/messages.md)
+- [低延迟无声屏幕投射与在途帧拥塞控制契约](protocol/media.md)
 
-### 参赛信息与合规披露（`docs/`）
+### 系统设计文档与参赛合规披露（`docs/`）
 | 文档 | 说明 |
 | --- | --- |
-| [参赛合规清单](docs/compliance.md) | 队伍信息、华东区域赛技术方案逐条对照与待替换界面外壳台账 |
+| [**系统设计与实现文档**](docs/design-document.md) | 架构原理、信任模型、持久化与崩溃一致性、无声投屏流控、实测基准与工程权衡详细解释 |
+| [真机发现：系统网络栈跨信任域连接复用分析](docs/findings/trust-context-reuse.md) | HarmonyOS 系统 HTTP 栈跨不同根 CA 复用 TLS 连接的真机复现证据与工程隔离方案 |
+| [参赛合规清单](docs/compliance.md) | 队伍信息、华东区域赛技术方案逐条对照与功能界面外壳清零台账 |
 | [基础版本与增量贡献](docs/base-version.md) | 早期原型演进脉络、迁入代码范围、本赛事全新增量模块与命名清理记录 |
 | [AI 辅助工具使用声明](docs/ai-usage.md) | 使用的 AI 辅助工具清单、人工审查门禁与模块负责人分工 |
 | [第三方组件清单](THIRD-PARTY-NOTICES.md) | 直接与传递 NuGet 依赖、合成测试码流及图片资源的来源与许可证 |
 
 ---
 
-## 5. 演示视频
+## 5. 作品解说与演示视频
 
-【待填：功能封板后补充 3–5 分钟实机一镜到底演示视频链接】
+- 百度网盘分享链接：【待填：功能封板录制完成后填入百度网盘链接与提取码，并在 `docs/design-document.md` 同步提供】
 
 ---
 

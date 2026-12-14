@@ -28,26 +28,26 @@
 | 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | 已完成 |
 | 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端独立工程、[README.md](../README.md) 构建复现说明、模块与契约注释 | 工程与构建说明已就绪；全量注释随模块持续补齐 |
 | 三.3 | 设计文档：设计框架和开发流程、实现重点与创新点、功能与性能测试 | `docs/design-document.md`（14 章结构，含威胁模型、线程与状态机、11 组实测实验与取舍论证） | 随模块同步撰写中 |
-| 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、团队成员实名日常提交记录 | CI 配置已建；官方 GitLab 远端待绑定 |
+| 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、阶段提交记录 | CI 配置已建；官方 GitLab HTTPS 远端已绑定 |
 | 三.3 | 演示视频，README 中给出链接 | `README.md`“演示视频”章节 | 功能封板后录制补充 |
 | 三.3（2） | 在比赛托管平台上按要求公开代码和文档 | 按赛事平台阶段要求配置仓库可见性 | 待官方 GitLab 绑定后核对 |
-| 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内开发，通过项目链接提交 | 绑定赛事平台自动创建的 GitLab 仓库为主远端同步提交；各成员配置独立 Git 作者姓名与邮箱 | 待绑定官方 GitLab 远端 |
+| 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内开发，通过项目链接提交 | 绑定赛事平台自动创建的 GitLab HTTPS 仓库（`gitlab.eduxiji.net`）同步提交 | 已绑定官方 GitLab HTTPS 远端 |
 | 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露工具链、辅助范围、人工审查与测试把关机制 | 已建，含负责人待填项 |
 
-## 3. 待替换的功能界面外壳台账
+## 3. 待替换的功能界面外壳台账（已 100% 清零）
 
-仓库已彻底移除不会纳入赛题范围的假开关（原设置页空壳通知偏好、番茄钟、Windows 日历实验开关）及恒真死分支。原保留的 2 处核心功能入口中，**第 1 处（M2 发送确认页）已于阶段 P3 替换为完整真实实现并清零**；当前仅剩最后 **1 处**即将于阶段 P4 落地的无声投屏入口，提交前必须清零：
+仓库已彻底移除不会纳入赛题范围的假开关（原设置页空壳通知偏好、番茄钟、Windows 日历实验开关）及恒真死分支。原保留的 2 处核心功能入口已于阶段 P3 与阶段 P4 **全部替换为真实端到端实现，待替换外壳数量已归零**：
 
 | 位置 | 当前状态 | 对应阶段 |
 | --- | --- | --- |
 | HarmonyOS 发送确认页“确认发送”（`harmonyos/entry/src/main/ets/pages/Index.ets` `handleSendDraft`）及 Windows 收件箱文本/链接区 | **✅ 已清零（阶段 P3）**：已接入 `POST /v1/messages` 64 KiB 幂等投递、首选项离线重发队列、电脑→手机双向发送与离线补拉，以及系统分享 `ohos.want.action.sendData` `skills`；全仓已无“将在 M2 阶段接入”占位提示 | 阶段 P3（已完成） |
-| HarmonyOS 共享屏幕页“发起屏幕共享”（`pages/Index.ets` `onRequestShare`）及 Windows 投屏窗口（`windows/HongChuangLink.App/ScreenShareWindow.xaml`） | 提示“将在 M3 阶段接入”；桌面投屏窗口仅展示等待连接状态 | 阶段 P4（接入 `libhcl_screen.so` 原生屏幕采集硬编、ACK 在途帧控制与 Windows 流式 Media Foundation 解码渲染） |
+| HarmonyOS 共享屏幕页“发起屏幕共享”（`harmonyos/entry/src/main/ets/components/PairingAndShareViews.ets`）及 Windows 投屏窗口（`windows/HongChuangLink.App/ScreenShareWindow.xaml`） | **✅ 已清零（阶段 P4）**：已接入 `libhcl_screen.so` 原生无声屏幕采集与硬件 TSVC H.264 编码、接收端 ACK 驱动的 0–3 级在途帧拥塞控制、横竖屏自适应与隐私遮罩、Windows 流式 Media Foundation 解码 + SIMD `NV12→BGRA` 呈现；全仓已无“将在 M3 阶段接入”占位提示 | 阶段 P4（已完成） |
 
 ## 4. 最终提交前核查表
 
 - [ ] 第 1、2 节表格中所有“【待填】”与“待办”均已填实清零。
 - [ ] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md` 中无任何“【待填】”标记。
-- [ ] 第 3 节的 2 处功能界面外壳已全部替换为真实端到端实现，全仓检索不到“将在 M2/M3 阶段接入”等占位提示。
+- [x] 第 3 节的 2 处功能界面外壳已全部替换为真实端到端实现，全仓检索不到“将在 M2/M3 阶段接入”等占位提示。
 - [ ] 在干净机器上克隆仓库，按 `README.md` 命令可一次构建双端工程并跑通全部自动化测试与教学实验。
 - [ ] `README.md` 中的演示视频链接可正常公开访问。
 - [ ] `docs/design-document.md`（及导出 PDF）与答辩 PPT 均包含“第三方代码与资源说明”及“基础版本与本赛事增量贡献”独立章节。
