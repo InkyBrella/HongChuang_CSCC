@@ -137,9 +137,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
             return null;
         }
 
-        string? normKey = null;
-        if (!string.IsNullOrEmpty(clientPublicKey) &&
-            !DeviceSessionAuth.TryNormalizeP256Spki(clientPublicKey, out normKey))
+        if (!DeviceSessionAuth.TryNormalizeP256Spki(clientPublicKey, out var normKey))
         {
             return null;
         }
@@ -158,13 +156,6 @@ public sealed class PairingSession(TimeProvider? clock = null)
             {
                 var deviceId = NewSecret(16);
                 _hasPairedDevice = true;
-                if (string.IsNullOrEmpty(clientPublicKey))
-                {
-                    var credential = NewSecret(32);
-                    _credentialHash = Hash(credential);
-                    return new QrRedeemBeginResult(false, deviceId, credential, null, null, 0);
-                }
-
                 return new QrRedeemBeginResult(false, deviceId, null, null, null, 0);
             }
 
@@ -174,7 +165,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
                 PollToken = NewSecret(24),
                 PollTokenHash = null,
                 DeviceId = NewSecret(16),
-                Credential = string.IsNullOrEmpty(clientPublicKey) ? NewSecret(32) : null,
+                Credential = null,
                 ClientName = CleanName(clientName),
                 ClientInstanceId = clientInstanceId,
                 ClientPublicKey = normKey,

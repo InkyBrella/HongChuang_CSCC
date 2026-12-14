@@ -232,6 +232,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     control.StateChanged += RaiseDevicesStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
+                    pairRequests.WindowStateChanged += RaiseDevicesStateChanged;
                     messageStore.MessageReceived += OnInboundMessageReceived;
                     messageStore.Changed += RaiseMessagesStateChanged;
                     SubscribeScreenMedia(hostContext.ScreenMedia);
@@ -272,6 +273,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (pairRequests is not null)
+                {
+                    pairRequests.WindowStateChanged -= RaiseDevicesStateChanged;
+                }
+
                 if (messageStore is not null)
                 {
                     messageStore.MessageReceived -= OnInboundMessageReceived;
@@ -385,6 +391,37 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public IReadOnlyList<PendingPairRequestInfo> GetPendingPairRequests() =>
         _pairRequests?.GetPending() ?? [];
+
+    /// <summary>
+    /// 开启免扫码配对安全时间窗；若宿主未运行或配对请求存储尚未初始化则返回 <see langword="false"/>。
+    /// </summary>
+    public bool OpenSasPairingWindow()
+    {
+        var pairRequests = _pairRequests;
+        if (pairRequests is null || !IsRunning)
+        {
+            return false;
+        }
+
+        pairRequests.OpenPairingWindow();
+        RaiseDevicesStateChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// 立即关闭免扫码配对安全时间窗并通知界面刷新。
+    /// </summary>
+    public void CloseSasPairingWindow()
+    {
+        _pairRequests?.ClosePairingWindow();
+        RaiseDevicesStateChanged();
+    }
+
+    /// <summary>
+    /// 获取当前免扫码配对安全时间窗的状态快照。
+    /// </summary>
+    public PairWindowStatus GetSasPairingWindowStatus() =>
+        _pairRequests?.GetWindowStatus() ?? default;
 
     private const string MessagesDirectoryName = "messages";
 
@@ -990,6 +1027,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         var identity = _identity;
         var shareStore = _shareStore;
         var deviceStore = _deviceStore;
+        var pairRequests = _pairRequests;
         var control = _control;
         var discovery = _discovery;
         var messageStore = _messageStore;
@@ -1024,6 +1062,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         if (deviceStore is not null)
         {
             deviceStore.StateChanged -= RaiseDevicesStateChanged;
+        }
+
+        if (pairRequests is not null)
+        {
+            pairRequests.WindowStateChanged -= RaiseDevicesStateChanged;
         }
 
         if (discovery is not null)

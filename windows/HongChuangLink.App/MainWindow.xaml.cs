@@ -52,6 +52,8 @@ public sealed partial class MainWindow : Window
     private bool _deviceStatesInitialized;
     private readonly DispatcherTimer _connectionNoticeTimer = new();
     private readonly DispatcherTimer _discoveryPruneTimer = new();
+    private readonly DispatcherTimer _sasWindowTimer = new();
+    private bool _sasWindowBusy;
     private bool _messagesRefreshQueued;
     private bool _messagesBusy;
     private bool _suppressOutboundTargetEvents;
@@ -69,6 +71,9 @@ public sealed partial class MainWindow : Window
         _discoveryPruneTimer.Interval = TimeSpan.FromSeconds(4);
         _discoveryPruneTimer.Tick += OnDiscoveryPruneTimerTick;
         _discoveryPruneTimer.Start();
+
+        _sasWindowTimer.Interval = TimeSpan.FromSeconds(1);
+        _sasWindowTimer.Tick += OnSasWindowTimerTick;
 
         var candidates = DiagnosticsHostService.GetCandidateIpv4Addresses();
         NetworkInterfaceComboBox.ItemsSource = candidates;
@@ -308,6 +313,7 @@ public sealed partial class MainWindow : Window
             if (!_isClosingCleanedUp)
             {
                 RefreshDiscoveryUi();
+                RefreshSasWindowUi();
                 RefreshReverseShareUi();
                 RefreshMessagesUi();
             }
@@ -379,6 +385,7 @@ public sealed partial class MainWindow : Window
         RenderPendingPairRequests();
         RenderDiscoveredDevices();
         RenderPairedDevices();
+        RefreshSasWindowUi();
     }
 
     private void UpdateConnectionNotices()
@@ -496,6 +503,164 @@ public sealed partial class MainWindow : Window
     {
         _connectionNoticeTimer.Stop();
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnSasWindowTimerTick(object? sender, object e)
+    {
+        if (_isClosingCleanedUp)
+        {
+            _sasWindowTimer.Stop();
+            return;
+        }
+
+        var status = RefreshSasWindowUi();
+        if (!status.IsOpen)
+        {
+            // 免扫码配对窗口到期或因异常熔断关闭时，停止定时器并同步刷新挂起请求状态
+            _sasWindowTimer.Stop();
+            _pendingPairRequests = DiscoveryControlBridge.GetPendingPairRequests(_diagnostics);
+            RenderPendingPairRequests();
+        }
+    }
+
+    private PairWindowStatus RefreshSasWindowUi()
+    {
+        if (_isClosingCleanedUp)
+        {
+            _sasWindowTimer.Stop();
+            return default;
+        }
+
+        var status = _diagnostics.GetSasPairingWindowStatus();
+        var probeOnlyMode = _diagnostics.IsRunning && _diagnostics.Pairing is null;
+
+        if (status.IsOpen)
+        {
+            var remaining = Math.Max(0, status.RemainingSeconds);
+            ToggleSasWindowButton.Content = $"关闭免扫码配对 (剩余 {remaining}s)";
+            if (!_sasWindowTimer.IsEnabled)
+            {
+                _sasWindowTimer.Start();
+            }
+        }
+        else
+        {
+            ToggleSasWindowButton.Content = "允许附近手机配对 (2分钟)";
+            if (_sasWindowTimer.IsEnabled)
+            {
+                _sasWindowTimer.Stop();
+            }
+        }
+
+        ToggleSasWindowButton.IsEnabled = !_shareBusy && !_discoveryBusy && !_sasWindowBusy && !probeOnlyMode;
+        SasWindowStateBadgeText.Foreground = new SolidColorBrush(Colors.White);
+
+        if (status.LockedOutByAnomaly)
+        {
+            SasPairingWindowCard.BorderBrush = BrushOf(0xC0, 0x28, 0x28);
+            SasWindowStateBadgeBorder.Background = BrushOf(0xC0, 0x28, 0x28);
+            SasWindowStateBadgeText.Text = "已安全锁定";
+            SasWindowStatusText.Text =
+                "安全提示：检测到连续 3 次未完成或异常的配对尝试，已自动关闭免扫码配对窗口。请确认周围环境安全后再重新开启，或改用扫码配对。";
+            SasWindowStatusText.Foreground = BrushOf(0xD9, 0x30, 0x25);
+        }
+        else if (status.IsOpen && status.NegotiatingCount > 0)
+        {
+            var clientName = string.IsNullOrWhiteSpace(status.LatestNegotiatingClient)
+                ? "附近鸿蒙设备"
+                : status.LatestNegotiatingClient;
+            SasPairingWindowCard.BorderBrush = BrushOf(0xE8, 0xA3, 0x3D);
+            SasWindowStateBadgeBorder.Background = BrushOf(0xD9, 0x77, 0x06);
+            SasWindowStateBadgeText.Text = "正在协商";
+            SasWindowStatusText.Text =
+                $"正在协商配对：{clientName} 正在请求配对（已尝试失败 {status.FailureCount}/3 次）…";
+            SasWindowStatusText.Foreground = PrimaryTextBrush();
+        }
+        else if (status.IsOpen)
+        {
+            var remaining = Math.Max(0, status.RemainingSeconds);
+            SasPairingWindowCard.BorderBrush = BrushOf(0x1E, 0x8E, 0x3E);
+            SasWindowStateBadgeBorder.Background = BrushOf(0x1E, 0x8E, 0x3E);
+            SasWindowStateBadgeText.Text = "窗口已开启";
+            SasWindowStatusText.Text =
+                $"免扫码配对窗口已开启（剩余 {remaining} 秒）：现在可在附近手机端点击「请求连接」核对 6 位数字码。";
+            SasWindowStatusText.Foreground = PrimaryTextBrush();
+        }
+        else if (probeOnlyMode)
+        {
+            SasPairingWindowCard.BorderBrush = CardStrokeBrush();
+            SasWindowStateBadgeBorder.Background = BrushOf(0x6B, 0x72, 0x80);
+            SasWindowStateBadgeText.Text = "诊断模式";
+            SasWindowStatusText.Text =
+                "当前仅开发连接诊断探针运行中，如需开启免扫码配对窗口，请先点击上方「停止连接会话」。";
+            SasWindowStatusText.Foreground = SecondaryTextBrush();
+        }
+        else
+        {
+            SasPairingWindowCard.BorderBrush = CardStrokeBrush();
+            SasWindowStateBadgeBorder.Background = BrushOf(0x6B, 0x72, 0x80);
+            SasWindowStateBadgeText.Text = "默认已关闭";
+            SasWindowStatusText.Text =
+                "免扫码配对窗口默认关闭，可防止局域网内未经授权的配对探测。需要免扫码连接时，请点击右侧按钮开启 2 分钟配对窗口。";
+            SasWindowStatusText.Foreground = SecondaryTextBrush();
+        }
+
+        return status;
+    }
+
+    private async void OnToggleSasWindowClick(object sender, RoutedEventArgs e)
+    {
+        if (_isClosingCleanedUp || _shareBusy || _discoveryBusy || _sasWindowBusy)
+        {
+            return;
+        }
+
+        var current = _diagnostics.GetSasPairingWindowStatus();
+        if (current.IsOpen)
+        {
+            _diagnostics.CloseSasPairingWindow();
+            RefreshSasWindowUi();
+            return;
+        }
+
+        if (_diagnostics.IsRunning && _diagnostics.Pairing is null)
+        {
+            RefreshSasWindowUi();
+            return;
+        }
+
+        if (!_diagnostics.IsRunning)
+        {
+            _sasWindowBusy = true;
+            ToggleSasWindowButton.IsEnabled = false;
+            try
+            {
+                await EnsureReceiveHostAsync();
+            }
+            finally
+            {
+                _sasWindowBusy = false;
+            }
+
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            if (!_diagnostics.IsRunning)
+            {
+                ShowConnectionNotice(
+                    "启动失败",
+                    BrushOf(0xC0, 0x28, 0x28),
+                    "未能启动连接会话以开启免扫码配对窗口",
+                    _diagnostics.StatusMessage);
+                RefreshSasWindowUi();
+                return;
+            }
+        }
+
+        _diagnostics.OpenSasPairingWindow();
+        RefreshSasWindowUi();
     }
 
     private void RenderPendingPairRequests()
@@ -1672,6 +1837,7 @@ public sealed partial class MainWindow : Window
         _isClosingCleanedUp = true;
         _connectionNoticeTimer.Stop();
         _discoveryPruneTimer.Stop();
+        _sasWindowTimer.Stop();
         _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
         DetachScreenShareHandlers();
@@ -1700,6 +1866,14 @@ public sealed partial class MainWindow : Window
     private static Brush SecondaryTextBrush() =>
         Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush
         ?? new SolidColorBrush(Color.FromArgb(255, 150, 160, 175));
+
+    private static Brush PrimaryTextBrush() =>
+        Application.Current.Resources["TextFillColorPrimaryBrush"] as Brush
+        ?? SecondaryTextBrush();
+
+    private static Brush CardStrokeBrush() =>
+        Application.Current.Resources["CardStrokeColorDefaultBrush"] as Brush
+        ?? new SolidColorBrush(Color.FromArgb(40, 128, 128, 128));
 
     private static Border CreateBadge(string text, SolidColorBrush bg, SolidColorBrush fg) =>
         CreateBadge(new TextBlock { Text = text, FontSize = 11, Foreground = fg }, bg);

@@ -144,13 +144,15 @@ public static class P3LifecycleAndMessageTests
             var control = new ControlChannelHub();
             var messages = new MessageStore(Path.Combine(root, "messages"));
 
-            var pairedA = devices.AddDevice("设备A", "harmonyos", null, "p3-device-a")
+            using var keyA = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var keyB = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var spkiA = Convert.ToBase64String(keyA.ExportSubjectPublicKeyInfo());
+            var spkiB = Convert.ToBase64String(keyB.ExportSubjectPublicKeyInfo());
+            var pairedA = devices.AddDevice("设备A", "harmonyos", null, "p3-device-a", spkiA)
                 ?? throw new InvalidOperationException("Failed to pair device A.");
-            var pairedB = devices.AddDevice("设备B", "harmonyos", null, "p3-device-b")
+            var pairedB = devices.AddDevice("设备B", "harmonyos", null, "p3-device-b", spkiB)
                 ?? throw new InvalidOperationException("Failed to pair device B.");
             var deviceAId = pairedA.DeviceId;
-            var deviceACredential = pairedA.Credential;
-            var deviceBCredential = pairedB.Credential;
 
             var context = new HostContext
             {
@@ -163,6 +165,26 @@ public static class P3LifecycleAndMessageTests
                 StorageRoot = root,
                 Messages = messages
             };
+
+            string IssueLocalSession(string devId, ECDsa key)
+            {
+                var clientNonce = RandomNumberGenerator.GetBytes(32);
+                var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
+                var chal = context.Sessions.IssueChallenge(devId, clientNonceHex, "127.0.0.1", identity)
+                    ?? throw new InvalidOperationException("Failed to issue challenge.");
+                var transcript = DeviceSessionAuth.BuildClientChallengeTranscript(devId, clientNonce,
+                    Convert.FromHexString(chal.ServerNonceHex),
+                    Convert.FromBase64String(identity.ServerPublicKeyPin));
+                var sig = Convert.ToBase64String(key.SignData(transcript, HashAlgorithmName.SHA256,
+                    DSASignatureFormat.Rfc3279DerSequence));
+                var exchanged = context.Sessions.ExchangeSessionDetailed(chal.ChallengeId, devId, sig, identity,
+                    devices.VerifyDeviceSignature);
+                return exchanged.Session?.SessionToken
+                    ?? throw new InvalidOperationException("Failed to exchange session.");
+            }
+
+            var deviceACredential = IssueLocalSession(deviceAId, keyA);
+            var deviceBCredential = IssueLocalSession(pairedB.DeviceId, keyB);
 
             var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, context);
             hostApp = app;

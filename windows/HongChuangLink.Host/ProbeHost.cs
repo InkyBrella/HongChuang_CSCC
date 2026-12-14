@@ -209,19 +209,18 @@ public static class ProbeHost
             }
 
             var sessionDeviceId = sessions.ResolveSessionDeviceId(token);
-            if (sessionDeviceId is not null)
+            if (sessionDeviceId is null)
             {
-                if (devices.GetDevice(sessionDeviceId) is not null)
-                {
-                    return sessionDeviceId;
-                }
-
-                sessions.RevokeDevice(sessionDeviceId);
                 return null;
             }
 
-            // Legacy symmetric devices authenticate by their long-lived credential.
-            return devices.FindDeviceIdByCredential(token);
+            if (devices.GetDevice(sessionDeviceId) is not null)
+            {
+                return sessionDeviceId;
+            }
+
+            sessions.RevokeDevice(sessionDeviceId);
+            return null;
         }
 
         bool Authorize(string credential)
@@ -283,14 +282,14 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
-            if (!string.IsNullOrEmpty(request?.ClientPublicKey) &&
-                !DeviceSessionAuth.TryNormalizeP256Spki(request.ClientPublicKey, out _))
+            if (string.IsNullOrWhiteSpace(request?.ClientPublicKey) ||
+                !DeviceSessionAuth.TryNormalizeP256Spki(request.ClientPublicKey, out var normalizedClientKey))
             {
                 return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
             }
 
-            var begun = context.Pairing?.BeginRedeem(request?.Token, request?.ClientName, request?.ClientInstanceId,
-                request?.ClientPublicKey, http.Connection.RemoteIpAddress?.ToString(), request?.ClientKeyTier);
+            var begun = context.Pairing?.BeginRedeem(request.Token, request.ClientName, request.ClientInstanceId,
+                normalizedClientKey, http.Connection.RemoteIpAddress?.ToString(), request.ClientKeyTier);
             if (begun is null)
             {
                 return Results.Json(new { code = "invalid_invitation" }, statusCode: 403);
@@ -309,16 +308,16 @@ public static class ProbeHost
                 }, UploadJson, statusCode: 202);
             }
 
-            if (!devices.RecordDevice(begun.DeviceId, begun.Credential, request?.ClientName, "harmonyos",
-                    http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId, request?.ClientPublicKey,
-                    request?.ClientKeyTier))
+            if (!devices.RecordDevice(begun.DeviceId, null, request.ClientName, "harmonyos",
+                    http.Connection.RemoteIpAddress?.ToString(), request.ClientInstanceId, normalizedClientKey,
+                    request.ClientKeyTier))
             {
                 return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
             }
 
             context.Pairing?.ResetPairedForMultiDevice();
             control.NotifyDevicesChanged();
-            return Results.Json(new { deviceId = begun.DeviceId, credential = begun.Credential }, UploadJson,
+            return Results.Json(new { deviceId = begun.DeviceId, credential = (string?)null }, UploadJson,
                 statusCode: 201);
         });
 
@@ -402,6 +401,8 @@ public static class ProbeHost
                 body?.ClientInstanceId, body?.Commit, body?.ClientPublicKey, body?.ClientKeyTier);
             switch (outcome)
             {
+                case PairCreateOutcome.WindowClosed:
+                    return Results.Json(new { code = "pairing_window_closed" }, UploadJson, statusCode: 403);
                 case PairCreateOutcome.InvalidCommit:
                     return Results.Json(new { code = "invalid_commit" }, statusCode: 400);
                 case PairCreateOutcome.InvalidInstanceId:
@@ -412,7 +413,7 @@ public static class ProbeHost
                     return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
             }
 
-            // The operator is not prompted until the phone reveals its nonce and the request reaches "pending".
+            control.NotifyDevicesChanged();
             return Results.Json(new
             {
                 requestId = ticket!.RequestId,
@@ -481,7 +482,7 @@ public static class ProbeHost
                 var added = devices.AddDevice(name ?? "HarmonyOS 手机", "harmonyos",
                     http.Connection.RemoteIpAddress?.ToString(), clientInstanceId, clientPublicKey, clientKeyTier)
                     ?? throw new InvalidOperationException("Device store is unavailable.");
-                return (added.DeviceId, string.IsNullOrEmpty(added.Credential) ? null : added.Credential);
+                return (added.DeviceId, null);
             }, context.Identity.ServerId, context.DeviceName);
 
             switch (outcome)
@@ -545,11 +546,21 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
+            if (!DeviceSessionAuth.IsValidChallengeRequestFormat(body?.DeviceId, body?.ClientNonce))
+            {
+                return Results.Json(new { code = "invalid_challenge_request" }, UploadJson, statusCode: 400);
+            }
+
+            if (devices.GetDevice(body!.DeviceId) is null)
+            {
+                return Results.Json(new { code = "device_unknown" }, UploadJson, statusCode: 401);
+            }
+
             var remoteIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-            var result = sessions.IssueChallenge(body?.DeviceId, body?.ClientNonce, remoteIp, context.Identity);
+            var result = sessions.IssueChallenge(body.DeviceId, body.ClientNonce, remoteIp, context.Identity);
             if (result is null)
             {
-                return Results.Json(new { code = "invalid_challenge_request" }, statusCode: 400);
+                return Results.Json(new { code = "invalid_challenge_request" }, UploadJson, statusCode: 400);
             }
 
             if (result.RateLimited)
@@ -593,14 +604,25 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
-            var session = sessions.ExchangeSession(body?.ChallengeId, body?.DeviceId, body?.Signature,
+            var attempt = sessions.ExchangeSessionDetailed(body?.ChallengeId, body?.DeviceId, body?.Signature,
                 context.Identity, devices.VerifyDeviceSignature);
-            if (session is null)
+            if (attempt.Status == SessionExchangeStatus.ChallengeExpired)
             {
-                return Results.Json(new { code = "unauthorized" }, statusCode: 401);
+                return Results.Json(new { code = "challenge_expired" }, UploadJson, statusCode: 409);
             }
 
-            devices.MarkSeen(body!.DeviceId!, http.Connection.RemoteIpAddress?.ToString());
+            if (attempt.Status != SessionExchangeStatus.Issued || attempt.Session is not { } session)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            if (devices.GetDevice(body!.DeviceId!) is null)
+            {
+                sessions.RevokeDevice(body.DeviceId);
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            devices.MarkSeen(body.DeviceId!, http.Connection.RemoteIpAddress?.ToString());
             return Results.Json(new
             {
                 sessionToken = session.SessionToken,
@@ -647,15 +669,15 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
-            var ticket = sessions.IssueWsTicketFromSession(bearerToken, body?.ClientNonce);
-            if (ticket is null && devices.FindDeviceIdByCredential(bearerToken) is { } legacyDeviceId)
+            if (ResolveBearerDeviceId(bearerToken) is null)
             {
-                ticket = sessions.IssueWsTicketForDevice(legacyDeviceId, body?.ClientNonce);
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
 
+            var ticket = sessions.IssueWsTicketFromSession(bearerToken, body?.ClientNonce);
             if (ticket is null)
             {
-                return Results.Json(new { code = "unauthorized" }, statusCode: 401);
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
 
             return Results.Json(new

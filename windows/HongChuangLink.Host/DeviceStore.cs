@@ -202,6 +202,9 @@ public sealed class DeviceStore : IDisposable
             normalizedKey = normKey;
         }
 
+        List<DeviceEntry> removed;
+        string deviceId;
+        string credential;
         lock (_gate)
         {
             if (_disposed)
@@ -211,15 +214,15 @@ public sealed class DeviceStore : IDisposable
 
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
-            var removed = new List<DeviceEntry>();
+            removed = [];
             var inheritDefault = false;
             if (cleanClient is not null)
             {
                 (removed, inheritDefault) = DetachSupersededLocked(cleanClient, normIp);
             }
 
-            var credential = normalizedKey is null ? NewSecret(32) : string.Empty;
-            var deviceId = NewSecret(16);
+            credential = normalizedKey is null ? NewSecret(32) : string.Empty;
+            deviceId = NewSecret(16);
             var device = CreateEntry(deviceId, credential, deviceName, platform, lastKnownIp);
             if (normalizedKey is not null)
             {
@@ -245,20 +248,12 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            SaveLocked();
-            foreach (var old in removed)
-            {
-                try
-                {
-                    DeviceReplaced?.Invoke(old.DeviceId);
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            return (deviceId, credential);
+            PersistLocked();
         }
+
+        NotifyReplaced(removed);
+        NotifyChanged();
+        return (deviceId, credential);
     }
 
     /// <summary>
@@ -288,6 +283,7 @@ public sealed class DeviceStore : IDisposable
             return false;
         }
 
+        List<DeviceEntry> removed;
         lock (_gate)
         {
             if (_disposed)
@@ -302,7 +298,7 @@ public sealed class DeviceStore : IDisposable
 
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
-            var removed = new List<DeviceEntry>();
+            removed = [];
             var inheritDefault = false;
             if (cleanClient is not null)
             {
@@ -334,20 +330,12 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            SaveLocked();
-            foreach (var old in removed)
-            {
-                try
-                {
-                    DeviceReplaced?.Invoke(old.DeviceId);
-                }
-                catch (Exception)
-                {
-                }
-            }
-
-            return true;
+            PersistLocked();
         }
+
+        NotifyReplaced(removed);
+        NotifyChanged();
+        return true;
     }
 
     private DeviceEntry CreateEntry(string deviceId, string credential, string? deviceName, string? platform,
@@ -383,13 +371,16 @@ public sealed class DeviceStore : IDisposable
                 device.IsDefault = ReferenceEquals(device, target);
             }
 
-            SaveLocked();
-            return true;
+            PersistLocked();
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public bool Revoke(string? deviceId)
     {
+        string revokedDeviceId;
         lock (_gate)
         {
             var target = FindLocked(deviceId);
@@ -398,6 +389,7 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            revokedDeviceId = target.DeviceId;
             var wasDefault = target.IsDefault;
             _state.Devices.Remove(target);
             if (wasDefault && _state.Devices.Count > 0)
@@ -405,17 +397,12 @@ public sealed class DeviceStore : IDisposable
                 _state.Devices[0].IsDefault = true;
             }
 
-            SaveLocked();
-            try
-            {
-                DeviceRevoked?.Invoke(target.DeviceId);
-            }
-            catch (Exception)
-            {
-            }
-
-            return true;
+            PersistLocked();
         }
+
+        NotifyRevoked(revokedDeviceId);
+        NotifyChanged();
+        return true;
     }
 
     public bool UpdatePreferences(bool autoScanEnabled, string? autoConnectMode)
@@ -430,9 +417,11 @@ public sealed class DeviceStore : IDisposable
 
             _state.AutoScanEnabled = autoScanEnabled;
             _state.AutoConnectMode = normalized;
-            SaveLocked();
-            return true;
+            PersistLocked();
         }
+
+        NotifyChanged();
+        return true;
     }
 
     /// <summary>
@@ -459,8 +448,10 @@ public sealed class DeviceStore : IDisposable
             }
 
             device.LastKnownIp = normalized;
-            SaveActivityLocked();
+            PersistActivityLocked();
         }
+
+        NotifyChanged();
     }
 
     /// <summary>
@@ -482,19 +473,15 @@ public sealed class DeviceStore : IDisposable
             {
                 device.LastSeenUtc = _clock.GetUtcNow();
                 _activityPending = true;
-                NotifyChanged();
             }
             else if (_activityPending)
             {
-                SaveActivityLocked();
+                PersistActivityLocked();
             }
-            else
-            {
-                NotifyChanged();
-            }
-
-            return true;
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public bool RenameDevice(string? deviceId, string? name)
@@ -514,9 +501,11 @@ public sealed class DeviceStore : IDisposable
             }
 
             device.DeviceName = cleaned;
-            SaveLocked();
-            return true;
+            PersistLocked();
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public IReadOnlyList<string> GetPairedIdentifiers()
@@ -568,6 +557,7 @@ public sealed class DeviceStore : IDisposable
     /// </summary>
     public bool BindClientInstance(string deviceId, string? clientInstanceId, string? deviceName = null)
     {
+        var changed = false;
         lock (_gate)
         {
             var target = FindLocked(deviceId);
@@ -576,7 +566,6 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
-            var changed = false;
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
                 var cleaned = CleanName(deviceName, target.Platform);
@@ -597,11 +586,16 @@ public sealed class DeviceStore : IDisposable
 
             if (changed)
             {
-                SaveLocked();
+                PersistLocked();
             }
-
-            return changed;
         }
+
+        if (changed)
+        {
+            NotifyChanged();
+        }
+
+        return changed;
     }
 
     private DeviceEntry? FindLocked(string? deviceId)
@@ -750,24 +744,17 @@ public sealed class DeviceStore : IDisposable
         state.Devices[0].IsDefault = true;
     }
 
-    private void SaveLocked()
-    {
-        PersistLocked();
-        NotifyChanged();
-    }
-
     /// <summary>
-    /// Saves activity-only changes. A disposed store belongs to a host that has stopped; a successor may
-    /// already own the file, so late callbacks from old connections must not write over it.
+    /// Persists activity-only changes while holding <see cref="_gate"/>. A disposed store belongs to a host
+    /// that has stopped; a successor may already own the file, so late callbacks from old connections must
+    /// not write over it.
     /// </summary>
-    private void SaveActivityLocked()
+    private void PersistActivityLocked()
     {
         if (!_disposed)
         {
             PersistLocked();
         }
-
-        NotifyChanged();
     }
 
     private void PersistLocked()
@@ -791,6 +778,33 @@ public sealed class DeviceStore : IDisposable
         }
 
         _activityPending = false;
+    }
+
+    private void NotifyReplaced(List<DeviceEntry> removed)
+    {
+        foreach (var old in removed)
+        {
+            try
+            {
+                DeviceReplaced?.Invoke(old.DeviceId);
+            }
+            catch (Exception)
+            {
+                // Observers must not break persistence.
+            }
+        }
+    }
+
+    private void NotifyRevoked(string deviceId)
+    {
+        try
+        {
+            DeviceRevoked?.Invoke(deviceId);
+        }
+        catch (Exception)
+        {
+            // Observers must not break persistence.
+        }
     }
 
     private void NotifyChanged()
