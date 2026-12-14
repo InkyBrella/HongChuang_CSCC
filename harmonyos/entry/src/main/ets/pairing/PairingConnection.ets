@@ -3,7 +3,7 @@ import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { PairingInvitation, PairingPreview } from './PairingCode';
 import { StoredPairing } from './PairingAsset';
-import { AuthUnauthorizedError, generateDeviceKeyPair, getValidSessionToken } from './DeviceKeyAuth';
+import { AuthUnauthorizedError, acquireWsTicket, generateDeviceKeyPair, getValidSessionToken, WsTicketGrant } from './DeviceKeyAuth';
 import type { DeviceKeyTier } from './DeviceKeyAuth';
 import { closeAllTrustedSessions, fetchWithTrustedSession } from './TrustedDeviceSession';
 
@@ -188,6 +188,14 @@ export async function pairedTransferRequest(pairing: StoredPairing, method: http
 
 export function closeAllPooledSessions(): void {
   closeAllTrustedSessions();
+}
+
+/**
+ * 为投屏媒体通道等一次性 WSS 连接签发单次即焚 WebSocket 票据。
+ * 票据仅可使用一次，服务端校验通过后立即作废。
+ */
+export async function issueSingleUseWsTicket(pairing: StoredPairing): Promise<WsTicketGrant> {
+  return await acquireWsTicket(pairing);
 }
 
 async function secureRequest(pairing: PairingPreview, method: rcp.HttpMethod, path: string,
