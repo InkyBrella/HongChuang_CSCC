@@ -6,22 +6,49 @@ namespace HongChuangLink.Host;
 
 public sealed record UploadStatus(string UploadId, string State, long CommittedOffset, int ChunkSize, string? FileName);
 
+/// <summary>
+/// 文件上传完成并移入收件箱后的通知载荷。
+/// </summary>
+public sealed record UploadCompletedNotification(
+    string UploadId,
+    string FileName,
+    string FinalName,
+    long Size,
+    string Sha256,
+    string? OwnerDeviceId);
+
+/// <summary>
+/// 上传生命周期中的协议与存储异常。
+/// </summary>
 public sealed class UploadException : Exception
 {
-    public UploadException(int statusCode, string code, string? message = null) : base(message ?? code)
+    public UploadException(int statusCode, string code, string? message = null, string? activeUploadId = null)
+        : base(message ?? code)
     {
         StatusCode = statusCode;
         Code = code;
+        ActiveUploadId = activeUploadId;
     }
 
     public int StatusCode { get; }
     public string Code { get; }
+    public string? ActiveUploadId { get; }
 }
 
 public sealed class UploadStore : IDisposable
 {
     public const int ChunkUnit = 1024 * 1024;
     public const long MaximumSize = 8L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// 同设备活动上传任务的最大空闲静默时长，超时后允许新上传自动接管。
+    /// </summary>
+    public static readonly TimeSpan ActiveIdleTimeout = TimeSpan.FromMinutes(30);
+
+    /// <summary>
+    /// 上传记录元数据的最大保留周期。
+    /// </summary>
+    public static readonly TimeSpan RetentionPeriod = TimeSpan.FromDays(7);
 
     private const string Receiving = "receiving";
     private const string Completed = "completed";
@@ -46,16 +73,19 @@ public sealed class UploadStore : IDisposable
     private readonly Func<long, IOException?>? _writeFaultInjector;
     private readonly IStorageFileSystem _fileSystem;
     private readonly TimeProvider _clock;
-    private readonly UploadStorageMutation _mutation;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, UploadRecord> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _byRequestId = new(StringComparer.Ordinal);
     private bool _disposed;
 
+    /// <summary>
+    /// 当上传首次完成完整性校验并移入收件箱后，在释放内部锁之后触发。
+    /// </summary>
+    public event Action<UploadCompletedNotification>? UploadCompleted;
+
     public UploadStore(string root, string? inbox = null, int commitIntervalChunks = 1,
         Action<string>? faultHook = null, Func<long, IOException?>? writeFaultInjector = null,
-        IStorageFileSystem? fileSystem = null, TimeProvider? clock = null,
-        UploadStorageMutation mutation = UploadStorageMutation.None)
+        IStorageFileSystem? fileSystem = null, TimeProvider? clock = null)
     {
         if (string.IsNullOrWhiteSpace(root))
         {
@@ -70,7 +100,6 @@ public sealed class UploadStore : IDisposable
         _writeFaultInjector = writeFaultInjector;
         _fileSystem = fileSystem ?? PhysicalStorageFileSystem.Instance;
         _clock = clock ?? TimeProvider.System;
-        _mutation = mutation;
         _fileSystem.CreateDirectory(_uploads);
         _fileSystem.CreateDirectory(_inbox);
         Recover();
@@ -117,11 +146,40 @@ public sealed class UploadStore : IDisposable
                 return (ToStatus(existing), false);
             }
 
-            if (_byId.Values.Any(record => record.State == Receiving &&
-                                            (owner is null || string.IsNullOrEmpty(record.OwnerDeviceId) ||
-                                             string.Equals(record.OwnerDeviceId, owner, StringComparison.Ordinal))))
+            var activeRecords = _byId.Values
+                .Where(record => record.State == Receiving &&
+                                 (owner is null || string.IsNullOrEmpty(record.OwnerDeviceId) ||
+                                  string.Equals(record.OwnerDeviceId, owner, StringComparison.Ordinal)))
+                .ToList();
+            if (activeRecords.Count > 0)
             {
-                throw new UploadException(409, "upload_in_progress");
+                var now = _clock.GetUtcNow();
+                var blocking = activeRecords.FirstOrDefault(active =>
+                    active.IsBusy || active.UpdatedAtUtc == default || now - active.UpdatedAtUtc <= ActiveIdleTimeout);
+                if (blocking is not null)
+                {
+                    throw new UploadException(409, "upload_in_progress", activeUploadId: blocking.UploadId);
+                }
+
+                foreach (var stale in activeRecords)
+                {
+                    var previousUpdatedAt = stale.UpdatedAtUtc;
+                    stale.State = Cancelled;
+                    stale.UpdatedAtUtc = now;
+                    try
+                    {
+                        Persist(stale);
+                    }
+                    catch
+                    {
+                        stale.State = Receiving;
+                        stale.UpdatedAtUtc = previousUpdatedAt;
+                        throw;
+                    }
+
+                    CloseRuntimeResources(stale);
+                    TryDelete(Path.Combine(UploadDirectory(stale.UploadId), DataFile));
+                }
             }
 
             EnsureStorage(size.Value);
@@ -183,6 +241,11 @@ public sealed class UploadStore : IDisposable
         try
         {
             var record = Find(uploadId, ownerDeviceId);
+            if (record.IsBusy)
+            {
+                throw new UploadException(409, "upload_busy", activeUploadId: record.UploadId);
+            }
+
             if (record.State != Receiving)
             {
                 throw new UploadException(409, "upload_state_conflict");
@@ -253,10 +316,17 @@ public sealed class UploadStore : IDisposable
                 }
             }
 
+            var gateHeld = false;
             await _gate.WaitAsync(cancellationToken);
+            gateHeld = true;
             try
             {
                 var record = Find(uploadId, ownerDeviceId);
+                if (record.IsBusy)
+                {
+                    throw new UploadException(409, "upload_busy", activeUploadId: record.UploadId);
+                }
+
                 if (record.State != Receiving)
                 {
                     throw new UploadException(409, "upload_state_conflict");
@@ -268,17 +338,71 @@ public sealed class UploadStore : IDisposable
                 }
 
                 var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
+                if (record.RunningHash is null)
+                {
+                    if (offset == 0)
+                    {
+                        record.RunningHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    }
+                    else
+                    {
+                        DisposeActiveStreamQuietly(record);
+                        record.IsBusy = true;
+                        _gate.Release();
+                        gateHeld = false;
+
+                        IncrementalHash? primedHash = null;
+                        try
+                        {
+                            primedHash = await ComputeIncrementalHashAsync(dataPath, offset, cancellationToken);
+                        }
+                        catch (Exception error)
+                        {
+                            await ResetBusyAfterFailureAsync(record);
+                            if (error is IOException ioError)
+                            {
+                                throw MapIoException(ioError);
+                            }
+
+                            if (error is UnauthorizedAccessException)
+                            {
+                                throw new UploadException(500, "storage_write_failed");
+                            }
+
+                            throw;
+                        }
+
+                        try
+                        {
+                            await _gate.WaitAsync(cancellationToken);
+                            gateHeld = true;
+                        }
+                        catch
+                        {
+                            primedHash.Dispose();
+                            await ResetBusyAfterFailureAsync(record);
+                            throw;
+                        }
+
+                        record.IsBusy = false;
+                        if (!_byId.TryGetValue(record.UploadId, out var current) ||
+                            !ReferenceEquals(current, record) ||
+                            record.State != Receiving ||
+                            record.CommittedOffset != offset)
+                        {
+                            primedHash.Dispose();
+                            throw new UploadException(409, "upload_state_conflict");
+                        }
+
+                        record.RunningHash?.Dispose();
+                        record.RunningHash = primedHash;
+                    }
+                }
+
                 var nextOffset = offset + expectedLen;
                 var previousUnflushed = record.UnflushedChunks;
                 try
                 {
-                    if (record.RunningHash is null)
-                    {
-                        record.ActiveStream?.Dispose();
-                        record.ActiveStream = null;
-                        await PrimeHashAsync(record, dataPath, offset, cancellationToken);
-                    }
-
                     record.ActiveStream ??= _fileSystem.OpenOrCreateDataStream(dataPath, record.Size);
 
                     if (_writeFaultInjector?.Invoke(offset) is { } injectedIo)
@@ -286,16 +410,8 @@ public sealed class UploadStore : IDisposable
                         throw injectedIo;
                     }
 
-                    if (_mutation == UploadStorageMutation.PersistMetaBeforeDataWrite)
-                    {
-                        record.CommittedOffset = nextOffset;
-                        record.UnflushedChunks = previousUnflushed + 1;
-                        record.UpdatedAtUtc = _clock.GetUtcNow();
-                        Persist(record);
-                    }
-
-                    record.ActiveStream!.Seek(offset);
-                    await record.ActiveStream!.WriteAsync(rented.AsMemory(0, expectedLen), cancellationToken);
+                    record.ActiveStream.Seek(offset);
+                    await record.ActiveStream.WriteAsync(rented.AsMemory(0, expectedLen), cancellationToken);
                 }
                 catch (Exception persistError)
                 {
@@ -316,24 +432,16 @@ public sealed class UploadStore : IDisposable
                 }
 
                 record.RunningHash!.AppendData(rented, 0, expectedLen);
-
-                if (_mutation != UploadStorageMutation.PersistMetaBeforeDataWrite)
-                {
-                    record.CommittedOffset = nextOffset;
-                    record.UnflushedChunks = previousUnflushed + 1;
-                    record.UpdatedAtUtc = _clock.GetUtcNow();
-                }
+                record.CommittedOffset = nextOffset;
+                record.UnflushedChunks = previousUnflushed + 1;
+                record.UpdatedAtUtc = _clock.GetUtcNow();
 
                 var shouldFlush = nextOffset == record.Size || record.UnflushedChunks >= _commitIntervalChunks;
                 if (shouldFlush)
                 {
                     try
                     {
-                        if (_mutation != UploadStorageMutation.OmitDataFlushBeforeMeta)
-                        {
-                            await record.ActiveStream!.FlushToDiskAsync(cancellationToken);
-                        }
-
+                        await record.ActiveStream.FlushToDiskAsync(cancellationToken);
                         _faultHook?.Invoke("after_data_flush_before_meta");
                         Persist(record);
                         record.DurableOffset = nextOffset;
@@ -362,7 +470,10 @@ public sealed class UploadStore : IDisposable
             }
             finally
             {
-                _gate.Release();
+                if (gateHeld)
+                {
+                    _gate.Release();
+                }
             }
         }
         finally
@@ -374,10 +485,20 @@ public sealed class UploadStore : IDisposable
     public async Task<UploadStatus> CompleteAsync(string? uploadId, CancellationToken cancellationToken,
         string? ownerDeviceId = null)
     {
+        UploadCompletedNotification? completedNotification = null;
+        UploadStatus resultStatus;
+        var gateHeld = false;
+
         await _gate.WaitAsync(cancellationToken);
+        gateHeld = true;
         try
         {
             var record = Find(uploadId, ownerDeviceId);
+            if (record.IsBusy)
+            {
+                throw new UploadException(409, "upload_busy", activeUploadId: record.UploadId);
+            }
+
             if (record.State == Completed)
             {
                 return ToStatus(record);
@@ -402,11 +523,7 @@ public sealed class UploadStore : IDisposable
             {
                 try
                 {
-                    if (_mutation != UploadStorageMutation.OmitDataFlushBeforeMeta)
-                    {
-                        await record.ActiveStream.FlushToDiskAsync(cancellationToken);
-                    }
-
+                    await record.ActiveStream.FlushToDiskAsync(cancellationToken);
                     Persist(record);
                     record.DurableOffset = record.CommittedOffset;
                     record.UnflushedChunks = 0;
@@ -428,91 +545,220 @@ public sealed class UploadStore : IDisposable
                 }
             }
 
-            record.ActiveStream?.Dispose();
-            record.ActiveStream = null;
+            DisposeActiveStreamQuietly(record);
 
             var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
             if (!_fileSystem.FileExists(dataPath))
             {
-                if (record.FinalName is not null && DestinationMatchesHash(record))
+                if (record.FinalName is null || !IsSafeFileName(record.FinalName))
                 {
-                    record.State = Completed;
+                    record.State = Failed;
+                    record.UpdatedAtUtc = _clock.GetUtcNow();
                     Persist(record);
                     CloseRuntimeResources(record);
-                    return ToStatus(record);
+                    throw new UploadException(422, "integrity_check_failed");
                 }
 
-                record.State = Failed;
-                Persist(record);
-                CloseRuntimeResources(record);
-                throw new UploadException(422, "integrity_check_failed");
-            }
+                var finalNameToVerify = record.FinalName;
+                var expectedSize = record.Size;
+                var expectedSha256 = record.Sha256;
 
-            string actual;
-            if (record.RunningHash is not null)
-            {
-                actual = Convert.ToHexString(record.RunningHash.GetHashAndReset()).ToLowerInvariant();
-                record.RunningHash.Dispose();
-                record.RunningHash = null;
-            }
-            else
-            {
-                await using (var stream = _fileSystem.OpenReadStream(dataPath))
+                record.IsBusy = true;
+                _gate.Release();
+                gateHeld = false;
+
+                bool destinationMatched;
+                try
                 {
-                    actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+                    destinationMatched = await DestinationMatchesHashAsync(
+                        finalNameToVerify, expectedSize, expectedSha256, cancellationToken);
                 }
-            }
-
-            if (!string.Equals(actual, record.Sha256, StringComparison.Ordinal))
-            {
-                TryDelete(dataPath);
-                record.State = Failed;
-                Persist(record);
-                CloseRuntimeResources(record);
-                throw new UploadException(422, "integrity_check_failed");
-            }
-
-            var moved = false;
-            for (var attempt = 0; attempt < 8 && !moved; attempt++)
-            {
-                record.FinalName ??= UniqueName(record.FileName);
-                Persist(record);
-                _faultHook?.Invoke("after_final_name_persist_before_move");
-                var destination = Path.Combine(_inbox, record.FinalName);
-                if (_fileSystem.FileExists(destination))
+                catch
                 {
-                    record.FinalName = null;
-                    continue;
+                    await ResetBusyAfterFailureAsync(record);
+                    throw;
                 }
 
                 try
                 {
-                    _fileSystem.MoveFileWriteThrough(dataPath, destination, false);
-                    moved = true;
-                    _fileSystem.TryWriteMarkOfTheWeb(destination);
-                    _faultHook?.Invoke("after_inbox_move_before_complete_persist");
+                    await _gate.WaitAsync(cancellationToken);
+                    gateHeld = true;
                 }
-                catch (IOException) when (_fileSystem.FileExists(destination))
+                catch
                 {
-                    record.FinalName = null;
+                    await ResetBusyAfterFailureAsync(record);
+                    throw;
+                }
+
+                record.IsBusy = false;
+                if (!_byId.TryGetValue(record.UploadId, out var currentAfterInboxCheck) ||
+                    !ReferenceEquals(currentAfterInboxCheck, record) ||
+                    record.State != Receiving)
+                {
+                    if (record.State == Completed)
+                    {
+                        return ToStatus(record);
+                    }
+
+                    throw new UploadException(409, "upload_state_conflict");
+                }
+
+                if (destinationMatched)
+                {
+                    record.State = Completed;
+                    record.UpdatedAtUtc = _clock.GetUtcNow();
+                    Persist(record);
+                    CloseRuntimeResources(record);
+                    completedNotification = new UploadCompletedNotification(
+                        record.UploadId,
+                        record.FileName,
+                        record.FinalName!,
+                        record.Size,
+                        record.Sha256,
+                        record.OwnerDeviceId);
+                    resultStatus = ToStatus(record);
+                }
+                else
+                {
+                    record.State = Failed;
+                    record.UpdatedAtUtc = _clock.GetUtcNow();
+                    Persist(record);
+                    CloseRuntimeResources(record);
+                    throw new UploadException(422, "integrity_check_failed");
                 }
             }
-
-            if (!moved)
+            else
             {
-                throw new UploadException(500, "storage_write_failed");
-            }
+                string actual;
+                if (record.RunningHash is not null)
+                {
+                    actual = Convert.ToHexString(record.RunningHash.GetHashAndReset()).ToLowerInvariant();
+                    record.RunningHash.Dispose();
+                    record.RunningHash = null;
+                }
+                else
+                {
+                    record.IsBusy = true;
+                    _gate.Release();
+                    gateHeld = false;
 
-            record.State = Completed;
-            record.UpdatedAtUtc = _clock.GetUtcNow();
-            Persist(record);
-            CloseRuntimeResources(record);
-            return ToStatus(record);
+                    try
+                    {
+                        await using var stream = _fileSystem.OpenReadStream(dataPath);
+                        actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken))
+                            .ToLowerInvariant();
+                    }
+                    catch (Exception error)
+                    {
+                        await ResetBusyAfterFailureAsync(record);
+                        if (error is IOException ioError)
+                        {
+                            throw MapIoException(ioError);
+                        }
+
+                        if (error is UnauthorizedAccessException)
+                        {
+                            throw new UploadException(500, "storage_write_failed");
+                        }
+
+                        throw;
+                    }
+
+                    try
+                    {
+                        await _gate.WaitAsync(cancellationToken);
+                        gateHeld = true;
+                    }
+                    catch
+                    {
+                        await ResetBusyAfterFailureAsync(record);
+                        throw;
+                    }
+
+                    record.IsBusy = false;
+                    if (!_byId.TryGetValue(record.UploadId, out var currentAfterHash) ||
+                        !ReferenceEquals(currentAfterHash, record) ||
+                        record.State != Receiving ||
+                        record.CommittedOffset != record.Size)
+                    {
+                        if (record.State == Completed)
+                        {
+                            return ToStatus(record);
+                        }
+
+                        throw new UploadException(409, "upload_state_conflict");
+                    }
+                }
+
+                if (!string.Equals(actual, record.Sha256, StringComparison.Ordinal))
+                {
+                    TryDelete(dataPath);
+                    record.State = Failed;
+                    record.UpdatedAtUtc = _clock.GetUtcNow();
+                    Persist(record);
+                    CloseRuntimeResources(record);
+                    throw new UploadException(422, "integrity_check_failed");
+                }
+
+                var moved = false;
+                for (var attempt = 0; attempt < 8 && !moved; attempt++)
+                {
+                    record.FinalName ??= UniqueName(record.FileName);
+                    Persist(record);
+                    _faultHook?.Invoke("after_final_name_persist_before_move");
+                    var destination = Path.Combine(_inbox, record.FinalName);
+                    if (_fileSystem.FileExists(destination))
+                    {
+                        record.FinalName = null;
+                        continue;
+                    }
+
+                    try
+                    {
+                        _fileSystem.MoveFileWriteThrough(dataPath, destination, false);
+                        moved = true;
+                        _fileSystem.TryWriteMarkOfTheWeb(destination);
+                        _faultHook?.Invoke("after_inbox_move_before_complete_persist");
+                    }
+                    catch (IOException) when (_fileSystem.FileExists(destination))
+                    {
+                        record.FinalName = null;
+                    }
+                }
+
+                if (!moved)
+                {
+                    throw new UploadException(500, "storage_write_failed");
+                }
+
+                record.State = Completed;
+                record.UpdatedAtUtc = _clock.GetUtcNow();
+                Persist(record);
+                CloseRuntimeResources(record);
+                completedNotification = new UploadCompletedNotification(
+                    record.UploadId,
+                    record.FileName,
+                    record.FinalName!,
+                    record.Size,
+                    record.Sha256,
+                    record.OwnerDeviceId);
+                resultStatus = ToStatus(record);
+            }
         }
         finally
         {
-            _gate.Release();
+            if (gateHeld)
+            {
+                _gate.Release();
+            }
         }
+
+        if (completedNotification is not null)
+        {
+            NotifyUploadCompleted(completedNotification);
+        }
+
+        return resultStatus;
     }
 
     public async Task<UploadStatus> CancelAsync(string? uploadId, CancellationToken cancellationToken,
@@ -522,6 +768,11 @@ public sealed class UploadStore : IDisposable
         try
         {
             var record = Find(uploadId, ownerDeviceId);
+            if (record.IsBusy)
+            {
+                throw new UploadException(409, "upload_busy", activeUploadId: record.UploadId);
+            }
+
             if (record.State == Completed)
             {
                 throw new UploadException(409, "upload_completed");
@@ -645,8 +896,8 @@ public sealed class UploadStore : IDisposable
                 continue;
             }
 
-            if (record.State != Completed && record.UpdatedAtUtc != default &&
-                _clock.GetUtcNow() - record.UpdatedAtUtc > TimeSpan.FromDays(7))
+            if (record.UpdatedAtUtc != default &&
+                _clock.GetUtcNow() - record.UpdatedAtUtc > RetentionPeriod)
             {
                 TryDeleteDirectory(directory);
                 continue;
@@ -697,9 +948,9 @@ public sealed class UploadStore : IDisposable
             else
             {
                 TryDelete(dataPath);
-                if (record.State != Failed && record.State != Cancelled)
+                if (record.State == Completed && string.IsNullOrEmpty(record.FinalName))
                 {
-                    record.State = record.FinalName is not null && DestinationMatchesHash(record) ? Completed : Failed;
+                    record.State = Failed;
                     Persist(record);
                 }
             }
@@ -774,7 +1025,33 @@ public sealed class UploadStore : IDisposable
         }
     }
 
-    private static void CloseRuntimeResources(UploadRecord record)
+    private async Task<bool> DestinationMatchesHashAsync(string finalName, long expectedSize, string expectedSha256,
+        CancellationToken cancellationToken)
+    {
+        if (!IsSafeFileName(finalName))
+        {
+            return false;
+        }
+
+        var path = Path.Combine(_inbox, finalName);
+        try
+        {
+            if (!_fileSystem.FileExists(path) || _fileSystem.GetFileLength(path) != expectedSize)
+            {
+                return false;
+            }
+
+            await using var stream = _fileSystem.OpenReadStream(path);
+            var actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+            return string.Equals(actual, expectedSha256, StringComparison.Ordinal);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void DisposeActiveStreamQuietly(UploadRecord record)
     {
         try
         {
@@ -785,11 +1062,16 @@ public sealed class UploadStore : IDisposable
         }
 
         record.ActiveStream = null;
+    }
+
+    private static void CloseRuntimeResources(UploadRecord record)
+    {
+        DisposeActiveStreamQuietly(record);
         record.RunningHash?.Dispose();
         record.RunningHash = null;
     }
 
-    private async Task PrimeHashAsync(UploadRecord record, string dataPath, long offset,
+    private async Task<IncrementalHash> ComputeIncrementalHashAsync(string dataPath, long offset,
         CancellationToken cancellationToken)
     {
         var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -802,7 +1084,8 @@ public sealed class UploadStore : IDisposable
                 var remaining = offset;
                 while (remaining > 0)
                 {
-                    var read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                    var read = await stream.ReadAsync(
+                        buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
                         cancellationToken);
                     if (read == 0)
                     {
@@ -814,7 +1097,7 @@ public sealed class UploadStore : IDisposable
                 }
             }
 
-            record.RunningHash = hash;
+            return hash;
         }
         catch
         {
@@ -824,6 +1107,52 @@ public sealed class UploadStore : IDisposable
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private async Task ResetBusyAfterFailureAsync(UploadRecord record)
+    {
+        if (_disposed)
+        {
+            record.IsBusy = false;
+            return;
+        }
+
+        try
+        {
+            await _gate.WaitAsync(CancellationToken.None);
+            try
+            {
+                record.IsBusy = false;
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            record.IsBusy = false;
+        }
+    }
+
+    private void NotifyUploadCompleted(UploadCompletedNotification notification)
+    {
+        var handlers = UploadCompleted;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action<UploadCompletedNotification>)handler)(notification);
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -866,12 +1195,6 @@ public sealed class UploadStore : IDisposable
         _fileSystem.CreateDirectory(directory);
         var final = Path.Combine(directory, MetaFile);
         var json = JsonSerializer.SerializeToUtf8Bytes(record, JsonOptions);
-        if (_mutation == UploadStorageMutation.InPlaceNonAtomicMetaWrite)
-        {
-            _fileSystem.WriteInPlaceNonAtomic(final, json);
-            return;
-        }
-
         var temporary = Path.Combine(directory, MetaFile + ".tmp");
         _fileSystem.WriteThroughFile(temporary, json);
         _faultHook?.Invoke("after_meta_tmp_before_move");
@@ -1002,5 +1325,8 @@ public sealed class UploadStore : IDisposable
 
         [System.Text.Json.Serialization.JsonIgnore]
         public int UnflushedChunks { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool IsBusy { get; set; }
     }
 }

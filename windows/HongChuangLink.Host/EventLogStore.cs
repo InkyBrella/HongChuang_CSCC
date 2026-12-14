@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 
 namespace HongChuangLink.Host;
 
@@ -10,12 +12,19 @@ namespace HongChuangLink.Host;
 public sealed record DeviceEventEnvelope(int V, long Seq, string Id, string Type, long Ts, object Payload);
 
 /// <summary>
-/// The result of a cursor-based event query for one device. <c>AfterSeq</c> echoes the requested cursor,
-/// <c>LatestSeq</c> is the newest assigned sequence number, <c>Truncated</c> indicates that events between
-/// the cursor and the retained window were evicted, and <c>Events</c> holds the matching events in
-/// ascending sequence order.
+/// 单台设备基于游标的事件分页查询结果。<c>ServerEpoch</c> 标识当前宿主内存事件流的运行纪元，
+/// <c>AfterSeq</c> 回显请求游标，<c>LatestSeq</c> 为该设备当前已分配的最大序号，
+/// <c>Truncated</c> 表示请求游标与当前保留窗口之间已有旧事件被淘汰，
+/// <c>HasMore</c> 表示受条数上限或 UTF-8 字节预算限制仍有后续事件待继续分页拉取，
+/// <c>Events</c> 按序号升序承载本页匹配的事件列表。
 /// </summary>
-public sealed record EventQueryResult(string DeviceId, long AfterSeq, long LatestSeq, bool Truncated,
+public sealed record EventQueryResult(
+    string DeviceId,
+    string ServerEpoch,
+    long AfterSeq,
+    long LatestSeq,
+    bool Truncated,
+    bool HasMore,
     IReadOnlyList<DeviceEventEnvelope> Events);
 
 /// <summary>
@@ -36,18 +45,36 @@ public sealed class EventLogStore
     /// </summary>
     public const int MaxQueryLimit = 256;
 
+    /// <summary>
+    /// 单次事件分页查询的默认最大累计 UTF-8 载荷字节预算（128 KiB），确保响应体远低于移动端 HTTP 接收缓冲上限。
+    /// </summary>
+    public const int DefaultMaxQueryPayloadBytes = 128 * 1024;
+
+    private const int MinQueryPayloadBytes = 1024;
+
+    private static readonly JsonSerializerOptions SizingJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     private readonly object _gate = new();
     private readonly int _maxEventsPerDevice;
     private readonly Dictionary<string, DeviceState> _devices = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Creates a store that retains at most <paramref name="maxEventsPerDevice"/> events per device.
+    /// 获取当前内存事件日志实例的服务端纪元标识。宿主每次进程重启都会生成全新纪元，供客户端检测序号重置。
     /// </summary>
-    /// <param name="maxEventsPerDevice">The per-device retention capacity, which must be at least one.</param>
+    public string ServerEpoch { get; }
+
+    /// <summary>
+    /// 创建每个设备最多保留 <paramref name="maxEventsPerDevice"/> 条事件的日志存储，并绑定服务端纪元标识。
+    /// </summary>
+    /// <param name="maxEventsPerDevice">单设备事件保留容量上限，至少为 1。</param>
+    /// <param name="serverEpoch">可选的服务端纪元标识；为空或空白时自动生成 32 位小写十六进制随机标识。</param>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown when <paramref name="maxEventsPerDevice"/> is less than one.
+    /// 当 <paramref name="maxEventsPerDevice"/> 小于 1 时抛出。
     /// </exception>
-    public EventLogStore(int maxEventsPerDevice = DefaultMaxEventsPerDevice)
+    public EventLogStore(int maxEventsPerDevice = DefaultMaxEventsPerDevice, string? serverEpoch = null)
     {
         if (maxEventsPerDevice < 1)
         {
@@ -55,6 +82,9 @@ public sealed class EventLogStore
         }
 
         _maxEventsPerDevice = maxEventsPerDevice;
+        ServerEpoch = string.IsNullOrWhiteSpace(serverEpoch)
+            ? NewEventId()
+            : serverEpoch.Trim();
     }
 
     /// <summary>
@@ -152,16 +182,18 @@ public sealed class EventLogStore
     }
 
     /// <summary>
-    /// Returns the events for a device whose sequence number is greater than <paramref name="afterSeq"/>,
-    /// in ascending order and limited to at most <paramref name="limit"/> entries. The result reports the
-    /// device's latest sequence number and whether any requested events were already evicted.
+    /// 按序号升序返回指定设备在 <paramref name="afterSeq"/> 之后的事件分页结果，同时受条数上限
+    /// <paramref name="limit"/> 与累计 UTF-8 载荷字节预算 <paramref name="maxPayloadBytes"/> 约束。
+    /// 即使首条匹配事件本身超过字节预算，也保底返回 1 条以防客户端游标停滞死循环。
     /// </summary>
-    /// <param name="deviceId">The device identifier to query.</param>
-    /// <param name="afterSeq">The exclusive cursor; must be zero or greater.</param>
-    /// <param name="limit">The maximum number of events to return, clamped to the valid range.</param>
-    /// <returns>The query result for the device, or an empty result when the device has no state.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="afterSeq"/> is negative.</exception>
-    public EventQueryResult QueryAfter(string deviceId, long afterSeq, int limit = 100)
+    /// <param name="deviceId">目标设备标识。</param>
+    /// <param name="afterSeq">排他起始游标，必须大于或等于 0。</param>
+    /// <param name="limit">单页最大返回条数，自动夹取至合法区间。</param>
+    /// <param name="maxPayloadBytes">单页最大累计 UTF-8 序列化字节预算，自动夹取至至少 1024 字节。</param>
+    /// <returns>包含纪元标识、最新序号、截断标记、<c>HasMore</c> 分页标记及当前页事件的查询结果。</returns>
+    /// <exception cref="ArgumentOutOfRangeException">当 <paramref name="afterSeq"/> 为负数时抛出。</exception>
+    public EventQueryResult QueryAfter(string deviceId, long afterSeq, int limit = 100,
+        int maxPayloadBytes = DefaultMaxQueryPayloadBytes)
     {
         if (afterSeq < 0)
         {
@@ -169,32 +201,41 @@ public sealed class EventLogStore
         }
 
         var effectiveLimit = Math.Clamp(limit, 1, MaxQueryLimit);
+        var effectiveMaxBytes = Math.Max(MinQueryPayloadBytes, maxPayloadBytes);
 
         lock (_gate)
         {
             if (!_devices.TryGetValue(deviceId, out var state))
             {
-                return new EventQueryResult(deviceId, afterSeq, 0, false, Array.Empty<DeviceEventEnvelope>());
+                return new EventQueryResult(deviceId, ServerEpoch, afterSeq, 0, false, false,
+                    Array.Empty<DeviceEventEnvelope>());
             }
 
             var latestSeq = state.NextSeq - 1;
             var truncated = state.TotalEvictedHighestSeq > afterSeq;
             var events = new List<DeviceEventEnvelope>(Math.Min(effectiveLimit, state.Events.Count));
-            foreach (var envelope in state.Events)
+            long accumulatedBytes = 0;
+            var hasMore = false;
+
+            foreach (var entry in state.Events)
             {
-                if (envelope.Seq <= afterSeq)
+                if (entry.Envelope.Seq <= afterSeq)
                 {
                     continue;
                 }
 
-                events.Add(envelope);
-                if (events.Count >= effectiveLimit)
+                if (events.Count > 0 &&
+                    (events.Count >= effectiveLimit || accumulatedBytes + entry.EstimatedUtf8Bytes > effectiveMaxBytes))
                 {
+                    hasMore = true;
                     break;
                 }
+
+                events.Add(entry.Envelope);
+                accumulatedBytes += entry.EstimatedUtf8Bytes;
             }
 
-            return new EventQueryResult(deviceId, afterSeq, latestSeq, truncated, events);
+            return new EventQueryResult(deviceId, ServerEpoch, afterSeq, latestSeq, truncated, hasMore, events);
         }
     }
 
@@ -260,25 +301,31 @@ public sealed class EventLogStore
     {
         var seq = state.NextSeq++;
         var envelope = new DeviceEventEnvelope(1, seq, id, type, timestamp, payload);
-        state.Events.Enqueue(envelope);
+        var estimatedBytes = EstimateUtf8Bytes(envelope);
+        state.Events.Enqueue(new QueuedEvent(envelope, estimatedBytes));
         while (state.Events.Count > _maxEventsPerDevice)
         {
             var evicted = state.Events.Dequeue();
-            if (evicted.Seq > state.TotalEvictedHighestSeq)
+            if (evicted.Envelope.Seq > state.TotalEvictedHighestSeq)
             {
-                state.TotalEvictedHighestSeq = evicted.Seq;
+                state.TotalEvictedHighestSeq = evicted.Envelope.Seq;
             }
         }
 
         return envelope;
     }
 
+    private static int EstimateUtf8Bytes(DeviceEventEnvelope envelope) =>
+        JsonSerializer.SerializeToUtf8Bytes(envelope, SizingJsonOptions).Length;
+
     private static string NewEventId() => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+
+    private readonly record struct QueuedEvent(DeviceEventEnvelope Envelope, int EstimatedUtf8Bytes);
 
     private sealed class DeviceState
     {
         public long NextSeq { get; set; } = 1;
         public long TotalEvictedHighestSeq { get; set; }
-        public Queue<DeviceEventEnvelope> Events { get; } = new();
+        public Queue<QueuedEvent> Events { get; } = new();
     }
 }
