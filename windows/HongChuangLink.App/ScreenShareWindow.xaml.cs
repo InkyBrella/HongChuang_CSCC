@@ -1,4 +1,12 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading.Channels;
+using HongChuangLink.Host;
+using HongChuangLink.Media;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
@@ -8,11 +16,67 @@ using Windows.System;
 
 namespace HongChuangLink.App;
 
+/// <summary>
+/// 独立投屏窗口：在专用解码线程上消费宿主转发的媒体帧，解码不可跳、呈现可跳，
+/// 并通过单槽原子交换把最新 BGRA 帧交给 UI 线程写入 WriteableBitmap 呈现。
+/// </summary>
 public sealed partial class ScreenShareWindow : Window
 {
+    private readonly object _pipelineGate = new();
+    private readonly Channel<ScreenInboundPacket> _packetChannel = Channel.CreateBounded<ScreenInboundPacket>(
+        new BoundedChannelOptions(32)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+        });
+
     private readonly Action<string>? _onStopCommand;
-    private bool _isLandscape;
+    private readonly DispatcherTimer _hudTimer = new();
+
+    private CancellationTokenSource? _decodeCts;
+    private Task? _decodeTask;
+    private volatile bool _pipelineStopped;
     private bool _stopInvoked;
+    private bool _isPrivacyMasked;
+    private bool _hudVisible;
+
+    // 以下两个成员仅由解码线程访问：长期复用的 NV12 输出缓冲与解码器实例。
+    private byte[]? _nv12Buffer;
+    private PendingBgraFrame? _latestBgraFrame;
+
+    // 仅由 UI 线程访问的呈现资源。
+    private WriteableBitmap? _writeableBitmap;
+    private int _bitmapWidth;
+    private int _bitmapHeight;
+
+    // 手机物理屏长边/短边比（仅 UI 线程访问），0 表示未知并按帧宽高比回退。
+    private double _peerDisplayAspect;
+
+    // 当前实际呈现视口尺寸（像素），用于 HUD 对比原始编码尺寸。
+    private long _lastViewportWidth;
+    private long _lastViewportHeight;
+
+    // 实时指标统计：跨线程访问的字段一律使用 Interlocked。
+    private long _rxFrameCount;
+    private long _rxByteCount;
+    private long _renderFrameCount;
+    private long _skippedRenderCount;
+    private long _skippedDecodeCount;
+    private long _lastWidth;
+    private long _lastHeight;
+    private long _lastRotation;
+    private long _lastDegradation;
+    private long _lastCapToEncUs;
+    private long _lastDecodeUs;
+    private long _lastConvertUs;
+    private long _lastPresentUs;
+    private long _lastUiDispatchUs;
+
+    // HUD 刷新窗口内的基线值，仅由 UI 线程访问。
+    private long _hudLastTimestamp;
+    private long _hudLastRxFrames;
+    private long _hudLastRxBytes;
+    private long _hudLastRenderFrames;
 
     public string CurrentState { get; private set; } = "connecting";
 
@@ -24,6 +88,9 @@ public sealed partial class ScreenShareWindow : Window
         DeviceTitleText.Text = deviceName;
         AppWindow.Resize(new SizeInt32(860, 680));
         Closed += OnWindowClosed;
+        _hudTimer.Interval = TimeSpan.FromMilliseconds(250);
+        _hudTimer.Tick += OnHudTimerTick;
+        _hudTimer.Start();
         ApplyState("connecting", null);
     }
 
@@ -49,6 +116,87 @@ public sealed partial class ScreenShareWindow : Window
         }
     }
 
+    /// <summary>
+    /// 手机侧发起新的共享会话：更新设备名并回到等待首帧状态。可在线程池线程上调用。
+    /// </summary>
+    public void BeginSession(string deviceName, int displayWidth = 0, int displayHeight = 0)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!string.IsNullOrWhiteSpace(deviceName))
+            {
+                DeviceTitleText.Text = deviceName.Trim();
+            }
+
+            if (displayWidth > 0 && displayHeight > 0)
+            {
+                double ratio = Math.Max(displayWidth, displayHeight) / (double)Math.Min(displayWidth, displayHeight);
+                _peerDisplayAspect = ratio >= 1.2 && ratio <= 3.2 ? ratio : 0;
+            }
+            else
+            {
+                _peerDisplayAspect = 0;
+            }
+
+            _stopInvoked = false;
+            _isPrivacyMasked = false;
+            lock (_pipelineGate)
+            {
+                _pipelineStopped = false;
+            }
+
+            ApplyState("connecting", null);
+        });
+    }
+
+    /// <summary>
+    /// 将宿主转发的一个媒体帧交给专用解码线程处理。可在线程池线程上调用；
+    /// 本方法始终接管缓冲所有权，调用方无需归还。
+    /// </summary>
+    public void EnqueueMediaPacket(ScreenInboundPacket packet)
+    {
+        lock (_pipelineGate)
+        {
+            if (_pipelineStopped)
+            {
+                ReturnDroppedPacket(packet);
+                return;
+            }
+
+            EnsureDecodeLoopStarted();
+            if (!_packetChannel.Writer.TryWrite(packet))
+            {
+                // 有界通道已满：丢弃本帧并回发 dropped ACK，避免解码线程继续积压。
+                ReturnDroppedPacket(packet);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 手机侧切换隐私遮罩。可在线程池线程上调用。
+    /// </summary>
+    public void SetPrivacyMasked(bool masked)
+    {
+        DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(masked));
+    }
+
+    /// <summary>
+    /// 远端会话结束（手机停止、断网超时、设备撤销等）：立即清屏并回到已结束状态。
+    /// 可在线程池线程上调用。
+    /// </summary>
+    public void HandleRemoteStopped(string reason)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pipelineStopped && CurrentState == "stopped")
+            {
+                return;
+            }
+
+            ClearAndStop("stopped", $"投屏已结束：{DescribeStopReason(reason)}，历史画面已立即清除。");
+        });
+    }
+
     public void ApplyState(string state, string? customReason)
     {
         CurrentState = state;
@@ -59,7 +207,7 @@ public sealed partial class ScreenShareWindow : Window
             WaitingRing.IsActive = false;
             StateBadgeText.Text = "共享中";
             StopShareButton.IsEnabled = true;
-            UpdateOrientationVisual();
+            PrivacyOverlayBorder.Visibility = _isPrivacyMasked ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
 
@@ -96,18 +244,6 @@ public sealed partial class ScreenShareWindow : Window
         }
     }
 
-    public void ToggleOrientation()
-    {
-        _isLandscape = !_isLandscape;
-        if (CurrentState != "streaming")
-        {
-            ApplyState("streaming", null);
-            return;
-        }
-
-        UpdateOrientationVisual();
-    }
-
     public void SetFullScreen(bool enable)
     {
         if (enable)
@@ -122,20 +258,459 @@ public sealed partial class ScreenShareWindow : Window
         }
     }
 
-    private void UpdateOrientationVisual()
+    /// <summary>
+    /// 六种停止来源共用的立即清屏逻辑：取消解码线程、释放解码器（由解码线程在退出时完成）、
+    /// 排空并归还通道缓冲、清空 NV12 缓冲、抹掉位图引用并隐藏画面容器，绝不保留最后一帧。
+    /// 必须在 UI 线程调用。
+    /// </summary>
+    private void ClearAndStop(string state, string reason)
     {
-        if (_isLandscape)
+        CancellationTokenSource? cts;
+        lock (_pipelineGate)
         {
-            SyntheticFrameBorder.Width = 640;
-            SyntheticFrameBorder.Height = 360;
-            FrameSpecText.Text = "1280 × 720 · 横屏旋转适配 · 30 fps · 单向无声";
+            _pipelineStopped = true;
+            cts = _decodeCts;
         }
-        else
+
+        try
         {
-            SyntheticFrameBorder.Width = 360;
-            SyntheticFrameBorder.Height = 640;
-            FrameSpecText.Text = "720 × 1280 · 竖屏 · 30 fps · 单向无声";
+            cts?.Cancel();
         }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        // 排空并归还通道内所有租用缓冲，绝不泄漏。
+        DrainChannelBuffers();
+
+        // 取回并归还未被 UI 呈现的 BGRA 缓冲。
+        var pending = Interlocked.Exchange(ref _latestBgraFrame, null);
+        if (pending is not null)
+        {
+            ArrayPool<byte>.Shared.Return(pending.Buffer);
+        }
+
+        _isPrivacyMasked = false;
+        VideoImage.Source = null;
+        _writeableBitmap = null;
+        _bitmapWidth = 0;
+        _bitmapHeight = 0;
+        Interlocked.Exchange(ref _lastViewportWidth, 0);
+        Interlocked.Exchange(ref _lastViewportHeight, 0);
+        PrivacyOverlayBorder.Visibility = Visibility.Collapsed;
+        ApplyState(state, reason);
+    }
+
+    private void EnsureDecodeLoopStarted()
+    {
+        if (_decodeTask is { IsCompleted: false })
+        {
+            return;
+        }
+
+        ResetRuntimeStats();
+        _decodeCts?.Dispose();
+        _decodeCts = new CancellationTokenSource();
+        var token = _decodeCts.Token;
+        _decodeTask = Task.Run(() => RunDecodeLoopAsync(token));
+    }
+
+    private void ResetRuntimeStats()
+    {
+        Interlocked.Exchange(ref _rxFrameCount, 0);
+        Interlocked.Exchange(ref _rxByteCount, 0);
+        Interlocked.Exchange(ref _renderFrameCount, 0);
+        Interlocked.Exchange(ref _skippedRenderCount, 0);
+        Interlocked.Exchange(ref _skippedDecodeCount, 0);
+        Interlocked.Exchange(ref _lastWidth, 0);
+        Interlocked.Exchange(ref _lastHeight, 0);
+        Interlocked.Exchange(ref _lastRotation, 0);
+        Interlocked.Exchange(ref _lastDegradation, 0);
+        Interlocked.Exchange(ref _lastCapToEncUs, 0);
+        Interlocked.Exchange(ref _lastDecodeUs, 0);
+        Interlocked.Exchange(ref _lastConvertUs, 0);
+        Interlocked.Exchange(ref _lastPresentUs, 0);
+    }
+
+    /// <summary>
+    /// 专用解码线程主体：独占 StreamingH264Decoder 与 _nv12Buffer，
+    /// 退出时释放解码器并把 NV12 缓冲显式清零，最后排空通道归还缓冲。
+    /// </summary>
+    private async Task RunDecodeLoopAsync(CancellationToken ct)
+    {
+        StreamingH264Decoder? decoder = null;
+        try
+        {
+            decoder = new StreamingH264Decoder();
+            while (await _packetChannel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                while (_packetChannel.Reader.TryRead(out var packet))
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        ArrayPool<byte>.Shared.Return(packet.Buffer);
+                        continue;
+                    }
+
+                    await ProcessPacketAsync(decoder, packet).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常停止：由下方 finally 完成清理。
+        }
+        catch (Exception)
+        {
+            // 解码器构造或解码失败：切换到失败清屏状态，由 finally 完成资源释放。
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                ClearAndStop("failed", "H.264 解码异常或媒体连接中断，画面已清空，请在手机端重新发起共享。");
+            });
+        }
+        finally
+        {
+            decoder?.Dispose();
+            if (_nv12Buffer is not null)
+            {
+                Array.Clear(_nv12Buffer);
+            }
+
+            DrainChannelBuffers();
+        }
+    }
+
+    private async Task ProcessPacketAsync(StreamingH264Decoder decoder, ScreenInboundPacket packet)
+    {
+        try
+        {
+            if (!MediaFrameHeader.TryParse(packet.Buffer.AsSpan(0, packet.Length), out var header, out var annexB))
+            {
+                // 无法识别的帧头：按丢弃回 ACK，缓冲在 finally 中归还。
+                await AckDroppedAsync(packet).ConfigureAwait(false);
+                return;
+            }
+
+            Interlocked.Increment(ref _rxFrameCount);
+            Interlocked.Add(ref _rxByteCount, packet.Length);
+            Interlocked.Exchange(ref _lastWidth, header.Width);
+            Interlocked.Exchange(ref _lastHeight, header.Height);
+            Interlocked.Exchange(ref _lastRotation, header.Rotation);
+            Interlocked.Exchange(ref _lastDegradation, header.DegradationLevel);
+
+            if (header.IsPrivacyMask && annexB.Length == 0)
+            {
+                // 空载荷隐私帧：显示遮罩并立即确认，无需解码。
+                DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(true));
+                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, false).ConfigureAwait(false);
+                return;
+            }
+
+            // 解码不可跳、呈现可跳：容忍局域网微突发排队，仅在通道排队达到 5 帧真实积压时
+            // 才连解码一起跳过标了 Droppable 的非参考增强层帧，避免零容忍误杀造成帧率腰斩。
+            bool hasNewerQueued = _packetChannel.Reader.Count >= 5;
+            if (hasNewerQueued && header.IsDroppable)
+            {
+                Interlocked.Increment(ref _skippedDecodeCount);
+                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, true).ConfigureAwait(false);
+                return;
+            }
+
+            // 其余帧必须解码，保持参考帧链完整。
+            bool decoded = decoder.TryDecode(annexB, header.CaptureTsUs, ref _nv12Buffer, out var nv12,
+                out var decodeUs);
+
+            // 解码完成后通道里已有 4 帧及以上更新的帧排队时才跳过本帧的转换与呈现，只回 ACK；
+            // 避免若干帧在同一毫秒背靠背到达时误跳过导致帧率骤降。
+            if (_packetChannel.Reader.Count >= 4)
+            {
+                Interlocked.Increment(ref _skippedRenderCount);
+                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true).ConfigureAwait(false);
+                return;
+            }
+
+            if (!decoded || nv12.Width <= 0 || nv12.Height <= 0)
+            {
+                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true).ConfigureAwait(false);
+                return;
+            }
+
+            // 仅对最新一帧做 NV12→BGRA 转换，BGRA 缓冲从共享池租用。
+            int bgraLength = checked(nv12.Width * nv12.Height * 4);
+            byte[] bgraBuffer = ArrayPool<byte>.Shared.Rent(bgraLength);
+            long convertUs;
+            try
+            {
+                Nv12ToBgraConverter.Convert(nv12.Buffer.AsSpan(0, nv12.ByteLength), nv12.Width, nv12.Height,
+                    bgraBuffer.AsSpan(0, bgraLength), out convertUs);
+            }
+            catch
+            {
+                ArrayPool<byte>.Shared.Return(bgraBuffer);
+                throw;
+            }
+
+            await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, convertUs, false).ConfigureAwait(false);
+
+            // 记录本帧就绪时刻，供 UI 线程统计“就绪→上屏”的派发耗时。
+            long readyUnixUs = (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
+
+            // 单槽原子交换：UI 线程取走并拷入 WriteableBitmap 后归还 BGRA 缓冲。
+            var frame = new PendingBgraFrame(bgraBuffer, bgraLength, nv12.Width, nv12.Height, header.Rotation,
+                header.DegradationLevel, header.CaptureTsUs, header.EncodeDoneTsUs, packet.RecvUnixUs, decodeUs,
+                convertUs, readyUnixUs);
+            var stale = Interlocked.Exchange(ref _latestBgraFrame, frame);
+            if (stale is not null)
+            {
+                ArrayPool<byte>.Shared.Return(stale.Buffer);
+            }
+
+            if (!DispatcherQueue.TryEnqueue(PresentLatestFrame))
+            {
+                var orphan = Interlocked.Exchange(ref _latestBgraFrame, null);
+                if (orphan is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(orphan.Buffer);
+                }
+            }
+        }
+        finally
+        {
+            // 绝不泄漏租用缓冲：无论走哪条分支都归还载荷缓冲。
+            ArrayPool<byte>.Shared.Return(packet.Buffer);
+        }
+    }
+
+    /// <summary>
+    /// UI 线程呈现入口：取走单槽中的最新 BGRA 帧，必要时剥离横竖屏切换产生的
+    /// 纯黑 letterbox/pillarbox 填充带，写入（必要时重建）WriteableBitmap 后归还缓冲。
+    /// </summary>
+    private void PresentLatestFrame()
+    {
+        var frame = Interlocked.Exchange(ref _latestBgraFrame, null);
+        if (frame is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_pipelineStopped)
+            {
+                return;
+            }
+
+            // 有效显示比例：优先手机物理屏长宽比，否则按帧宽高比回退（极端异常时按 16:9）。
+            double aspect = _peerDisplayAspect >= 1.2
+                ? _peerDisplayAspect
+                : (Math.Min(frame.Width, frame.Height) > 0
+                    ? Math.Max(frame.Width, frame.Height) / (double)Math.Min(frame.Width, frame.Height)
+                    : 1.7778);
+
+            int viewportWidth = frame.Width;
+            int viewportHeight = frame.Height;
+            bool stripped = false;
+
+            if (frame.Height > frame.Width && (frame.Rotation == 90 || frame.Rotation == 270))
+            {
+                // 竖屏编码画布 + 横屏旋转：剥离上下纯黑 letterbox，保留几何内接的正立横屏区域。
+                int activeH = Math.Clamp(((int)Math.Round(frame.Width / aspect) + 1) & ~1,
+                    Math.Max(2, frame.Width / 4), frame.Height);
+                int topMargin = (frame.Height - activeH) / 2;
+                if (topMargin >= 16 && IsBlackHorizontalLetterbox(frame.Buffer, frame.Width, frame.Height, topMargin))
+                {
+                    EnsureWriteableBitmap(frame.Width, activeH);
+                    var target = _writeableBitmap;
+                    if (target is not null)
+                    {
+                        using (var pixelStream = target.PixelBuffer.AsStream())
+                        {
+                            pixelStream.Write(frame.Buffer, topMargin * frame.Width * 4, activeH * frame.Width * 4);
+                        }
+
+                        target.Invalidate();
+                    }
+
+                    viewportWidth = frame.Width;
+                    viewportHeight = activeH;
+                    stripped = true;
+                }
+            }
+            else if (frame.Width > frame.Height && (frame.Rotation == 0 || frame.Rotation == 180))
+            {
+                // 横屏编码画布 + 竖屏旋转：剥离左右纯黑 pillarbox，保留几何内接的正立竖屏区域。
+                int activeW = Math.Clamp(((int)Math.Round(frame.Height / aspect) + 1) & ~1,
+                    Math.Max(2, frame.Height / 4), frame.Width);
+                int leftMargin = (frame.Width - activeW) / 2;
+                if (leftMargin >= 16 && IsBlackVerticalPillarbox(frame.Buffer, frame.Width, frame.Height, leftMargin))
+                {
+                    EnsureWriteableBitmap(activeW, frame.Height);
+                    var target = _writeableBitmap;
+                    if (target is not null)
+                    {
+                        using (var pixelStream = target.PixelBuffer.AsStream())
+                        {
+                            for (int row = 0; row < frame.Height; row++)
+                            {
+                                pixelStream.Write(frame.Buffer, (row * frame.Width + leftMargin) * 4, activeW * 4);
+                            }
+                        }
+
+                        target.Invalidate();
+                    }
+
+                    viewportWidth = activeW;
+                    viewportHeight = frame.Height;
+                    stripped = true;
+                }
+            }
+
+            if (!stripped)
+            {
+                EnsureWriteableBitmap(frame.Width, frame.Height);
+                var target = _writeableBitmap;
+                if (target is not null)
+                {
+                    using (var pixelStream = target.PixelBuffer.AsStream())
+                    {
+                        pixelStream.Write(frame.Buffer, 0, frame.Length);
+                    }
+
+                    target.Invalidate();
+                }
+            }
+
+            Interlocked.Exchange(ref _lastViewportWidth, viewportWidth);
+            Interlocked.Exchange(ref _lastViewportHeight, viewportHeight);
+
+            long nowUs = (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
+            Interlocked.Exchange(ref _lastCapToEncUs, Math.Max(0, frame.EncodeDoneTsUs - frame.CaptureTsUs));
+            Interlocked.Exchange(ref _lastDecodeUs, frame.DecodeUs);
+            Interlocked.Exchange(ref _lastConvertUs, frame.ConvertUs);
+            Interlocked.Exchange(ref _lastUiDispatchUs, Math.Max(0, nowUs - frame.ReadyForUiUnixUs));
+            Interlocked.Exchange(ref _lastPresentUs, Math.Max(0, nowUs - frame.RecvUnixUs));
+            Interlocked.Increment(ref _renderFrameCount);
+
+            if (CurrentState != "streaming")
+            {
+                ApplyState("streaming", null);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame.Buffer);
+        }
+    }
+
+    private void EnsureWriteableBitmap(int width, int height)
+    {
+        if (_writeableBitmap is not null && _bitmapWidth == width && _bitmapHeight == height)
+        {
+            return;
+        }
+
+        // 视口宽度或高度变化（含 letterbox 剥离后的新尺寸）或位图为空时重建，避免残留旧画面。
+        _writeableBitmap = new WriteableBitmap(width, height);
+        _bitmapWidth = width;
+        _bitmapHeight = height;
+        VideoImage.Source = _writeableBitmap;
+    }
+
+    /// <summary>
+    /// 校验上下 letterbox 填充带是否纯黑：取顶部（第 topMargin/2 行）与底部（第 height-1-topMargin/2 行）
+    /// 在 1/4、1/2、3/4 宽度处共 6 个 BGRA 像素，B/G/R 分量均需不超过 24。
+    /// </summary>
+    private static bool IsBlackHorizontalLetterbox(byte[] buffer, int width, int height, int topMargin)
+    {
+        int topRow = topMargin / 2;
+        int bottomRow = height - 1 - topMargin / 2;
+        for (int i = 1; i <= 3; i++)
+        {
+            int x = width * i / 4;
+            if (!IsNearBlackPixel(buffer, (topRow * width + x) * 4) ||
+                !IsNearBlackPixel(buffer, (bottomRow * width + x) * 4))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 校验左右 pillarbox 填充带是否纯黑：取左侧（第 leftMargin/2 列）与右侧（第 width-1-leftMargin/2 列）
+    /// 在 1/4、1/2、3/4 高度处共 6 个 BGRA 像素，B/G/R 分量均需不超过 24。
+    /// </summary>
+    private static bool IsBlackVerticalPillarbox(byte[] buffer, int width, int height, int leftMargin)
+    {
+        int leftColumn = leftMargin / 2;
+        int rightColumn = width - 1 - leftMargin / 2;
+        for (int i = 1; i <= 3; i++)
+        {
+            int y = height * i / 4;
+            if (!IsNearBlackPixel(buffer, (y * width + leftColumn) * 4) ||
+                !IsNearBlackPixel(buffer, (y * width + rightColumn) * 4))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsNearBlackPixel(byte[] buffer, int offset)
+    {
+        return buffer[offset] <= 24 && buffer[offset + 1] <= 24 && buffer[offset + 2] <= 24;
+    }
+
+    private void SetPrivacyMaskedOnUi(bool masked)
+    {
+        _isPrivacyMasked = masked;
+        if (masked && CurrentState != "streaming")
+        {
+            ApplyState("streaming", null);
+            return;
+        }
+
+        PrivacyOverlayBorder.Visibility = masked ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void DrainChannelBuffers()
+    {
+        while (_packetChannel.Reader.TryRead(out var packet))
+        {
+            ArrayPool<byte>.Shared.Return(packet.Buffer);
+        }
+    }
+
+    private static void ReturnDroppedPacket(ScreenInboundPacket packet)
+    {
+        uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
+        ArrayPool<byte>.Shared.Return(packet.Buffer);
+        _ = packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true);
+    }
+
+    private static async Task AckDroppedAsync(ScreenInboundPacket packet)
+    {
+        uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
+        await packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true).ConfigureAwait(false);
+    }
+
+    internal static string DescribeStopReason(string reason)
+    {
+        return reason switch
+        {
+            "peer_closed" or "peer_stopped" => "手机端已停止共享",
+            "network_timeout" => "网络超时断开",
+            "network_error" => "网络连接异常",
+            "device_revoked" or "revoked" => "设备授权已被撤销",
+            "replaced_by_new_session" => "本会话已被新的投屏请求替换",
+            "host_stopped" or "host_stopping" => "电脑端接收服务已停止",
+            "pc_operator_stop" => "电脑端已结束共享",
+            "window_closed" => "投屏窗口已关闭",
+            "message_too_big" => "媒体帧超出大小限制",
+            _ => string.IsNullOrWhiteSpace(reason) ? "会话已关闭" : reason,
+        };
     }
 
     private void OnToggleFullScreenClick(object sender, RoutedEventArgs e)
@@ -162,16 +737,80 @@ public sealed partial class ScreenShareWindow : Window
         }
     }
 
+    private void OnToggleHudClick(object sender, RoutedEventArgs e) => ToggleHud();
+
+    private void OnToggleHudInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        ToggleHud();
+        args.Handled = true;
+    }
+
+    private void ToggleHud()
+    {
+        _hudVisible = !_hudVisible;
+        HudPanel.Visibility = _hudVisible ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// 每 250ms 刷新一次 HUD 文本，避免每帧刷新 TextBlock。
+    /// </summary>
+    private void OnHudTimerTick(object? sender, object e)
+    {
+        if (!_hudVisible || HudPanel.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        double elapsedSeconds = _hudLastTimestamp == 0
+            ? 0.25
+            : Math.Max(0.05, (now - _hudLastTimestamp) / (double)Stopwatch.Frequency);
+        _hudLastTimestamp = now;
+
+        long rxFrames = Interlocked.Read(ref _rxFrameCount);
+        long rxBytes = Interlocked.Read(ref _rxByteCount);
+        long rendered = Interlocked.Read(ref _renderFrameCount);
+        long skippedRender = Interlocked.Read(ref _skippedRenderCount);
+        long skippedDecode = Interlocked.Read(ref _skippedDecodeCount);
+        long width = Interlocked.Read(ref _lastWidth);
+        long height = Interlocked.Read(ref _lastHeight);
+        long rotation = Interlocked.Read(ref _lastRotation);
+        long viewWidth = Interlocked.Read(ref _lastViewportWidth);
+        long viewHeight = Interlocked.Read(ref _lastViewportHeight);
+        long degradation = Interlocked.Read(ref _lastDegradation);
+        long capToEncUs = Interlocked.Read(ref _lastCapToEncUs);
+        long decodeUs = Interlocked.Read(ref _lastDecodeUs);
+        long convertUs = Interlocked.Read(ref _lastConvertUs);
+        long uiDispatchUs = Interlocked.Read(ref _lastUiDispatchUs);
+        long presentUs = Interlocked.Read(ref _lastPresentUs);
+
+        double rxFps = Math.Max(0, (rxFrames - _hudLastRxFrames) / elapsedSeconds);
+        double renderFps = Math.Max(0, (rendered - _hudLastRenderFrames) / elapsedSeconds);
+        double mbps = Math.Max(0, (rxBytes - _hudLastRxBytes) * 8.0 / elapsedSeconds / 1_000_000.0);
+        _hudLastRxFrames = rxFrames;
+        _hudLastRxBytes = rxBytes;
+        _hudLastRenderFrames = rendered;
+
+        HudResolutionText.Text = viewWidth > 0 && viewHeight > 0 && (viewWidth != width || viewHeight != height)
+            ? $"{width} × {height}（视口 {viewWidth} × {viewHeight}） · 旋转 {rotation}°"
+            : $"{width} × {height} · 旋转 {rotation}°";
+        HudRateText.Text = $"接收 {rxFps:F1} fps · 呈现 {renderFps:F1} fps · 码率 {mbps:F2} Mbps";
+        HudCongestionText.Text = $"手机降级 L{degradation} · 跳过呈现 {skippedRender} · 丢弃增强层 {skippedDecode}";
+        HudLatencyText.Text =
+            $"采集→编码 {capToEncUs / 1000.0:F2} ms · 解码 {decodeUs / 1000.0:F2} ms · NV12→BGRA {convertUs / 1000.0:F2} ms · 上屏 {uiDispatchUs / 1000.0:F2} ms（本地总计 {presentUs / 1000.0:F2} ms）";
+    }
+
     private void OnStopShareClick(object sender, RoutedEventArgs e)
     {
-        InvokeStopOnce("已在电脑端主动结束共享");
-        ApplyState("stopped", "你已在 Windows 端停止屏幕共享，画面已立即清空。");
+        ClearAndStop("stopped", "你已在 Windows 端停止屏幕共享，画面已立即清空。");
+        InvokeStopOnce("pc_operator_stop");
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
-        VideoStageViewbox.Visibility = Visibility.Collapsed;
-        InvokeStopOnce("投屏窗口已关闭");
+        ClearAndStop("stopped", "投屏窗口已关闭，画面已立即清除。");
+        InvokeStopOnce("window_closed");
+        _hudTimer.Stop();
     }
 
     private void InvokeStopOnce(string reason)
@@ -184,4 +823,11 @@ public sealed partial class ScreenShareWindow : Window
         _stopInvoked = true;
         _onStopCommand?.Invoke(reason);
     }
+
+    /// <summary>
+    /// 待呈现的 BGRA 帧：由解码线程放入单槽、UI 线程取走拷贝后归还到共享池。
+    /// </summary>
+    private sealed record PendingBgraFrame(byte[] Buffer, int Length, int Width, int Height, int Rotation,
+        int DegradationLevel, long CaptureTsUs, long EncodeDoneTsUs, long RecvUnixUs, long DecodeUs, long ConvertUs,
+        long ReadyForUiUnixUs);
 }

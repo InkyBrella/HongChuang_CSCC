@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
@@ -38,6 +40,27 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public bool IsPublicNetwork { get; private set; }
 
     public string LastApprovedQrDeviceNotice { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// Raised when a paired phone starts a /v1/media/screen mirroring session on the hosted media plane.
+    /// </summary>
+    public event Action<ScreenSessionMetadata>? ScreenSessionStarted;
+
+    /// <summary>
+    /// Raised for every reassembled inbound media frame. The subscriber takes ownership of the pooled
+    /// buffer, returns it to <c>ArrayPool&lt;byte&gt;.Shared</c>, and closes the ACK feedback loop.
+    /// </summary>
+    public event Action<ScreenInboundPacket>? ScreenFrameReceived;
+
+    /// <summary>
+    /// Raised when the phone toggles the privacy mask. Parameters are the device id and the new masked state.
+    /// </summary>
+    public event Action<string, bool>? ScreenPrivacyChanged;
+
+    /// <summary>
+    /// Raised exactly once when a mirroring session ends. Parameters are the device id and the stop reason.
+    /// </summary>
+    public event Action<string, string>? ScreenSessionStopped;
 
     /// <summary>
     /// Not empty when the last start found an identity file or the paired-device table unreadable. Existing
@@ -211,6 +234,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
                     messageStore.MessageReceived += OnInboundMessageReceived;
                     messageStore.Changed += RaiseMessagesStateChanged;
+                    SubscribeScreenMedia(hostContext.ScreenMedia);
                     discovery.Start();
                     app = newApp;
                 }
@@ -254,6 +278,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     messageStore.Changed -= RaiseMessagesStateChanged;
                 }
 
+                if (hostContext is not null)
+                {
+                    UnsubscribeScreenMedia(hostContext.ScreenMedia);
+                }
+
                 discovery?.Dispose();
                 shareStore?.Dispose();
                 deviceStore?.Dispose();
@@ -285,6 +314,30 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Stops the currently active phone mirroring session, if any, and notifies the phone with the
+    /// supplied terminal reason.
+    /// </summary>
+    /// <param name="reason">Stop reason delivered to the phone and surfaced through <see cref="ScreenSessionStopped"/>.</param>
+    public async Task StopScreenShareAsync(string reason)
+    {
+        HostContext? context;
+        await _gate.WaitAsync();
+        try
+        {
+            context = _hostContext;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        if (context is not null)
+        {
+            await context.ScreenMedia.StopActiveSessionAsync(reason);
         }
     }
 
@@ -498,6 +551,73 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         }
     }
 
+    private void SubscribeScreenMedia(ScreenMediaHub hub)
+    {
+        hub.SessionStarted += OnScreenSessionStarted;
+        hub.BinaryFrameReceived += OnScreenFrameReceived;
+        hub.PrivacyMaskChanged += OnScreenPrivacyChanged;
+        hub.SessionStopped += OnScreenSessionStopped;
+    }
+
+    private void UnsubscribeScreenMedia(ScreenMediaHub hub)
+    {
+        hub.SessionStarted -= OnScreenSessionStarted;
+        hub.BinaryFrameReceived -= OnScreenFrameReceived;
+        hub.PrivacyMaskChanged -= OnScreenPrivacyChanged;
+        hub.SessionStopped -= OnScreenSessionStopped;
+    }
+
+    private void OnScreenSessionStarted(ScreenSessionMetadata metadata)
+    {
+        try
+        {
+            ScreenSessionStarted?.Invoke(metadata);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
+    private void OnScreenFrameReceived(ScreenInboundPacket packet)
+    {
+        if (ScreenFrameReceived is { } handler)
+        {
+            handler(packet);
+            return;
+        }
+
+        // No rendering surface attached: give the pooled buffer straight back and close the ACK loop
+        // so the phone keeps receiving feedback even while the window is closed.
+        uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
+        ArrayPool<byte>.Shared.Return(packet.Buffer);
+        _ = packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true);
+    }
+
+    private void OnScreenPrivacyChanged(string deviceId, bool masked)
+    {
+        try
+        {
+            ScreenPrivacyChanged?.Invoke(deviceId, masked);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
+    private void OnScreenSessionStopped(string deviceId, string reason)
+    {
+        try
+        {
+            ScreenSessionStopped?.Invoke(deviceId, reason);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
     private void RaiseMessagesStateChanged()
     {
         try
@@ -637,6 +757,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 if (_control is not null)
                 {
                     await _control.RevokeAsync(deviceId, cancellationToken);
+                }
+
+                // Revoking a device also tears down its live mirroring session so no frame keeps flowing.
+                if (_hostContext is not null)
+                {
+                    await _hostContext.ScreenMedia.StopActiveSessionAsync("revoked", deviceId);
                 }
             }
             else
@@ -867,6 +993,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         var control = _control;
         var discovery = _discovery;
         var messageStore = _messageStore;
+        var hostContext = _hostContext;
         _app = null;
         _shareStore = null;
         _deviceStore = null;
@@ -908,6 +1035,13 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         {
             messageStore.MessageReceived -= OnInboundMessageReceived;
             messageStore.Changed -= RaiseMessagesStateChanged;
+        }
+
+        if (hostContext is not null)
+        {
+            UnsubscribeScreenMedia(hostContext.ScreenMedia);
+            // Tell the phone the session is over before the server itself goes away.
+            await hostContext.ScreenMedia.StopActiveSessionAsync("host_stopped");
         }
 
         discovery?.Dispose();

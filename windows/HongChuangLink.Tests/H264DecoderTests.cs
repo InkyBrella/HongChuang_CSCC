@@ -14,6 +14,10 @@ internal static class H264DecoderTests
 
     internal static byte[] CombinedAnnexB() => [.. Red, .. Blue];
 
+    internal static byte[] RedAccessUnit() => (byte[])Red.Clone();
+
+    internal static byte[] BlueAccessUnit() => (byte[])Blue.Clone();
+
     [SupportedOSPlatform("windows")]
     public static void Run()
     {
