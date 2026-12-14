@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | **控制平面** | `WSS`（TLS 1.3） + `UDP 45876`（仅发现唤醒） | `/v1/control`、`/v1/events` | 小帧双向异步事件（分享变更、电脑来信推送与回执、在线保活、连接偏好同步、撤销通知、微秒级时钟同步）及重连按序补拉 |
 | **数据平面** | `HTTPS`（TLS 1.3，按信任域复用会话） | `/v1/uploads/*`、`/v1/offers/*`、`/v1/messages` | 1–4 MiB 大分块批量吞吐与最大 64 KiB 幂等文本/链接投递；与控制通道隔离可防止大文件阻塞状态与取消指令 |
-| **媒体平面** | `WSS`（TLS 1.3，阶段 P4 接入） | `/v1/media/screen` | 30fps H.264 压缩视频帧与接收端解码确认（ACK），由应用层在途帧窗口严格抑制缓冲区积压 |
+| **媒体平面** | `WSS`（TLS 1.3） | `/v1/media/screen` | 30fps H.264 压缩视频帧与接收端解码确认（ACK），由应用层在途帧窗口与 0–3 级拥塞控制严格抑制缓冲区积压 |
 
 ## 2. 信任域与 TLS 安全基线
 
@@ -28,6 +28,7 @@
 | [resumable-upload.md](resumable-upload.md) | HarmonyOS → Windows 可恢复分块上传（`/v1/uploads/*`）、锁外流式哈希、可调检查点间隔、掉电恢复不变式与 NTFS `:Zone.Identifier` |
 | [reverse-transfer.md](reverse-transfer.md) | Windows → HarmonyOS 单文件反向分享（`/v1/offers/*`）、`chunkSha256` 逐块摘要清单、无锁并发分块读取与手机端 `DOWNLOAD` 模式直写原子重命名 |
 | [messages.md](messages.md) | 双向幂等文本/链接直传（`POST /v1/messages`、`GET /v1/messages`）、64 KiB UTF-8 上限、`requestId` 去重、有界离线待发队列与电脑→手机离线补拉（`message.new` / `message.ack`） |
+| [media.md](media.md) | 低延迟无声屏幕投射（`WSS /v1/media/screen`）、32 字节大端媒体帧头、接收端 ACK 驱动的在途帧窗口与 0–3 级拥塞控制、横竖屏自适应与跨平面令牌桶调度 |
 
 ## 4. M0 基础连接诊断端点
 
