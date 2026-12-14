@@ -194,7 +194,31 @@ public sealed class ProbeIdentity : IDisposable
             {
                 // The identity keeps the server key so it can sign the next certificate without a restart.
                 var time = clock ?? TimeProvider.System;
-                var server = IssueServerCertificate(authority, serverKey, address, time.GetUtcNow());
+                var now = time.GetUtcNow();
+                X509Certificate2 server;
+                try
+                {
+                    server = IssueServerCertificate(authority, serverKey, address, now);
+                }
+                catch (CryptographicException) when (tier == TierTpm2)
+                {
+                    // The TPM-held root key failed while signing the server leaf: discard the hardware root
+                    // and rebuild a DPAPI-backed authority so the host keeps a working identity.
+                    authority.Dispose();
+                    authorityKey?.Dispose();
+                    authorityKey = null;
+
+                    TryDeletePersistentHardwareKey(root);
+                    var setAsideTpmCa = StateFile.SetAside(Path.Combine(identityRoot, "ca-tpm.cer"));
+                    if (setAsideTpmCa is not null)
+                    {
+                        replaced.Add(setAsideTpmCa);
+                    }
+
+                    authority = CreateDpapiAuthority(Path.Combine(identityRoot, "ca.pfx.enc"));
+                    tier = TierDpapi;
+                    server = IssueServerCertificate(authority, serverKey, address, now);
+                }
                 return new ProbeIdentity(authority, server, serverId, replaced, serverKey, address, time, tier,
                     authorityKey);
             }

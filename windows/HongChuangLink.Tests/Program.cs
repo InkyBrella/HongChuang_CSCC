@@ -150,6 +150,7 @@ await RunP2TrustAndConnectionTestsAsync(token);
 Console.WriteLine("PASS: Hardware root tier fallback/TPM2, client keyTier persistence, persistent conn-stats reuse vs short-lived baseline, and X-Chunk-Sha256 HTTP enforcement.");
 
 await P3LifecycleAndMessageTests.RunAsync(token);
+await P4MediaAndVirtualPhoneTests.RunAsync(token);
 
 if (OperatingSystem.IsWindows())
 {

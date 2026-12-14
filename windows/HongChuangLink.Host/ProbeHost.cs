@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -54,6 +56,21 @@ public sealed class HostContext
     public PairingSession? Pairing { get; init; }
 
     /// <summary>
+    /// The server-side hub that hosts the /v1/media/screen mirroring plane. Defaults to a fresh instance so
+    /// existing construction sites keep working unchanged.
+    /// </summary>
+    public ScreenMediaHub ScreenMedia { get; init; } = new();
+
+    /// <summary>
+    /// The token-bucket limiter shared by the media plane (session counting) and the bulk transfer endpoints
+    /// (consumption) so file traffic yields to screen mirroring.
+    /// </summary>
+    public TransferTrafficLimiter TrafficLimiter { get; init; } = new();
+
+    /// <summary>Maximum silence tolerated on a screen-mirroring WebSocket before the session is closed.</summary>
+    public TimeSpan MediaIdleTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// The bounded, per-device event log that backs cursor-based synchronization with paired phones.
     /// </summary>
     public EventLogStore Events { get; init; } = new();
@@ -71,6 +88,19 @@ public static class ProbeHost
     private static ReadOnlySpan<byte> ControlProbe => "HongChuang-Link M0 WSS probe"u8;
     private static readonly JsonSerializerOptions UploadJson = new(JsonSerializerDefaults.Web);
     private static readonly JsonSerializerOptions OfferJson = new(JsonSerializerDefaults.Web);
+    private static readonly byte[] ThroughputSourceChunk = BuildThroughputSourceChunk();
+
+    private static byte[] BuildThroughputSourceChunk()
+    {
+        // A pre-filled non-zero 64 KiB block keeps the throughput-source endpoint free of disk reads.
+        var chunk = new byte[64 * 1024];
+        for (var i = 0; i < chunk.Length; i++)
+        {
+            chunk[i] = (byte)(i % 255 + 1);
+        }
+
+        return chunk;
+    }
 
     public static WebApplication Build(IPAddress address, int port, X509Certificate2 serverCertificate) =>
         Build(address, port, serverCertificate, null, null, null);
@@ -167,6 +197,8 @@ public static class ProbeHost
             uploadStore.PurgeDeviceUploads(revokedId);
             events.PurgeDevice(revokedId);
             messages.PurgeDeviceIdempotency(revokedId);
+            // Revoking a device tears down its live mirroring session so the screen clears at once.
+            _ = context.ScreenMedia.StopActiveSessionAsync("device_revoked", revokedId);
         };
 
         string? ResolveBearerDeviceId(string? token)
@@ -224,8 +256,8 @@ public static class ProbeHost
             return deviceId;
         }
 
-        EnableUploads(app, uploadStore, Authorize, ResolveBearerDeviceId);
-        EnableOffers(app, shares, Authorize);
+        EnableUploads(app, uploadStore, Authorize, ResolveBearerDeviceId, context.TrafficLimiter);
+        EnableOffers(app, shares, Authorize, context.TrafficLimiter);
 
         app.MapPost("/v1/pair", async (HttpContext http) =>
         {
@@ -655,6 +687,8 @@ public static class ProbeHost
                 return Results.Json(new { code = "device_not_found" }, UploadJson, statusCode: 404);
             }
 
+            // A revoked device stops mirroring before the response returns so the phone clears its screen.
+            await context.ScreenMedia.StopActiveSessionAsync("device_revoked", deviceId);
             await control.RevokeAsync(deviceId!, http.RequestAborted);
             control.NotifyDevicesChanged();
             return Results.Json(new { removed = deviceId }, UploadJson);
@@ -662,6 +696,60 @@ public static class ProbeHost
 
         app.MapGet("/v1/control", async (HttpContext http) =>
             await HandleControlAsync(http, context, ResolveBearerDeviceId, messages));
+
+        app.MapGet("/v1/media/screen", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+
+            // Long-lived credentials must never travel in the URL where they leak into logs and history;
+            // only single-use WebSocket tickets are accepted as query parameters.
+            if (http.Request.Query.ContainsKey("token"))
+            {
+                http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await http.Response.WriteAsJsonAsync(new { code = "unauthorized" }, UploadJson,
+                    http.RequestAborted);
+                return;
+            }
+
+            string? deviceId = null;
+            var queryTicket = http.Request.Query["ticket"].ToString();
+            if (!string.IsNullOrEmpty(queryTicket))
+            {
+                if (sessions.TryConsumeWsTicket(queryTicket, context.Identity, out var ticketDeviceId,
+                        out _, out _) &&
+                    !string.IsNullOrEmpty(ticketDeviceId) && devices.GetDevice(ticketDeviceId) is not null)
+                {
+                    deviceId = ticketDeviceId;
+                }
+            }
+            else
+            {
+                var credential = BearerToken(http.Request.Headers.Authorization);
+                if (!string.IsNullOrEmpty(credential))
+                {
+                    deviceId = ResolveBearerDeviceId(credential);
+                }
+            }
+
+            if (string.IsNullOrEmpty(deviceId) || devices.GetDevice(deviceId) is not { } device)
+            {
+                http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await http.Response.WriteAsJsonAsync(new { code = "unauthorized" }, UploadJson,
+                    http.RequestAborted);
+                return;
+            }
+
+            if (!http.WebSockets.IsWebSocketRequest)
+            {
+                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                return;
+            }
+
+            using var socket = await http.WebSockets.AcceptWebSocketAsync();
+            devices.MarkSeen(deviceId, http.Connection.RemoteIpAddress?.ToString());
+            await context.ScreenMedia.HandleWebSocketAsync(socket, deviceId, device.DeviceName,
+                context.TrafficLimiter, context.MediaIdleTimeout, app.Lifetime.ApplicationStopping);
+        });
 
         app.MapGet("/v1/diagnostics/conn-stats", (HttpContext http) =>
         {
@@ -679,6 +767,123 @@ public static class ProbeHost
                 httpRequests = context.ConnectionTracker.HttpRequests,
                 serverKeyTier = context.Identity.KeyStorageTier
             }, UploadJson);
+        });
+
+        app.MapPost("/v1/diagnostics/media-throttle", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            if (AuthenticatedDeviceId(http.Request.Headers.Authorization) is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            MediaThrottleBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<MediaThrottleBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, UploadJson, statusCode: 400);
+            }
+
+            context.TrafficLimiter.Configure(body?.Enabled ?? context.TrafficLimiter.Enabled,
+                body?.RateBytesPerSecond ?? context.TrafficLimiter.RateBytesPerSecond);
+            return Results.Json(new
+            {
+                enabled = context.TrafficLimiter.Enabled,
+                rateBytesPerSecond = context.TrafficLimiter.RateBytesPerSecond,
+                activeScreenSessions = context.TrafficLimiter.ActiveScreenSessions,
+                isThrottlingActive = context.TrafficLimiter.IsThrottlingActive
+            }, UploadJson);
+        });
+
+        app.MapPost("/v1/diagnostics/throughput-sink", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            if (AuthenticatedDeviceId(http.Request.Headers.Authorization) is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
+            }
+
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 268_435_456;
+            }
+
+            // Drain the request body into a pooled scratch buffer: nothing is written to disk, so the
+            // stopwatch measures the effective inbound network throughput alone.
+            var buffer = ArrayPool<byte>.Shared.Rent(65536);
+            try
+            {
+                long totalBytes = 0;
+                var stopwatch = Stopwatch.StartNew();
+                while (true)
+                {
+                    var read = await http.Request.Body.ReadAsync(buffer, http.RequestAborted);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    totalBytes += read;
+                }
+
+                stopwatch.Stop();
+                return Results.Json(new
+                {
+                    bytes = totalBytes,
+                    elapsedMs = stopwatch.Elapsed.TotalMilliseconds,
+                    mbps = totalBytes / (1024.0 * 1024.0) /
+                        Math.Max(0.001, stopwatch.Elapsed.TotalSeconds)
+                }, UploadJson);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        });
+
+        app.MapGet("/v1/diagnostics/throughput-source", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            if (AuthenticatedDeviceId(http.Request.Headers.Authorization) is null)
+            {
+                http.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await http.Response.WriteAsJsonAsync(new { code = "unauthorized" }, UploadJson,
+                    http.RequestAborted);
+                return;
+            }
+
+            var bytesRaw = http.Request.Query["bytes"].ToString();
+            long bytes = 4_194_304;
+            if (!string.IsNullOrEmpty(bytesRaw) &&
+                (!long.TryParse(bytesRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out bytes) ||
+                 bytes < 1 || bytes > 268_435_456))
+            {
+                http.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await http.Response.WriteAsJsonAsync(new { code = "invalid_bytes" }, UploadJson,
+                    http.RequestAborted);
+                return;
+            }
+
+            http.Response.StatusCode = StatusCodes.Status200OK;
+            http.Response.ContentType = "application/octet-stream";
+            http.Response.ContentLength = bytes;
+
+            // The payload streams from a pre-filled in-memory block, so the measurement reflects pure
+            // outbound network throughput without any disk read.
+            var remaining = bytes;
+            while (remaining > 0)
+            {
+                var slice = ThroughputSourceChunk.AsMemory(0,
+                    (int)Math.Min(remaining, ThroughputSourceChunk.Length));
+                await http.Response.Body.WriteAsync(slice, http.RequestAborted);
+                remaining -= slice.Length;
+            }
         });
 
         app.MapGet("/v1/events", (HttpContext http) =>
@@ -1288,7 +1493,7 @@ public static class ProbeHost
     }
 
     private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize,
-        Func<string, string?>? resolveDeviceId = null)
+        Func<string, string?>? resolveDeviceId = null, TransferTrafficLimiter? limiter = null)
     {
         app.Services.GetRequiredService<HostDisposables>().Register(store);
         app.Lifetime.ApplicationStopped.Register(store.Dispose);
@@ -1339,8 +1544,16 @@ public static class ProbeHost
                     throw new UploadException(400, "invalid_offset");
                 }
 
+                Stream chunkStream = context.Request.Body;
+                if (limiter is not null)
+                {
+                    // Every block read from the wire is charged to the shared token bucket before it
+                    // reaches the store, so upload traffic yields to active screen mirroring.
+                    chunkStream = new ThrottledReadStream(context.Request.Body, limiter);
+                }
+
                 var status = await store.PutChunkAsync(uploadId, offset, context.Request.ContentLength,
-                    context.Request.Body, context.RequestAborted,
+                    chunkStream, context.RequestAborted,
                     expectedChunkSha256: context.Request.Headers["X-Chunk-Sha256"].FirstOrDefault(),
                     ownerDeviceId: OwnerOf(context));
                 return (StatusCodes.Status200OK, status);
@@ -1374,7 +1587,8 @@ public static class ProbeHost
         return authorization[7..];
     }
 
-    private static void EnableOffers(WebApplication app, ShareStore store, Func<string, bool> authorize)
+    private static void EnableOffers(WebApplication app, ShareStore store, Func<string, bool> authorize,
+        TransferTrafficLimiter? limiter = null)
     {
         app.Lifetime.ApplicationStopped.Register(store.Dispose);
         app.MapGet("/v1/offers", async context =>
@@ -1403,6 +1617,22 @@ public static class ProbeHost
                 context.Response.StatusCode = StatusCodes.Status200OK;
                 context.Response.ContentType = "application/octet-stream";
                 context.Response.ContentLength = chunk.Length;
+                if (limiter is { IsThrottlingActive: true })
+                {
+                    // Slice the pooled block into 64 KiB writes so the token bucket paces the download
+                    // while a screen-mirroring session shares the same link.
+                    var pending = chunk.Memory;
+                    while (!pending.IsEmpty)
+                    {
+                        var slice = pending[..Math.Min(pending.Length, 65536)];
+                        await limiter.ConsumeAsync(slice.Length, context.RequestAborted);
+                        await context.Response.Body.WriteAsync(slice, context.RequestAborted);
+                        pending = pending[slice.Length..];
+                    }
+
+                    return;
+                }
+
                 await context.Response.Body.WriteAsync(chunk.Memory, context.RequestAborted);
             }));
     }
@@ -1438,6 +1668,60 @@ public static class ProbeHost
     {
         context.Response.StatusCode = statusCode;
         return context.Response.WriteAsJsonAsync(new { code }, OfferJson, context.RequestAborted);
+    }
+
+    /// <summary>
+    /// Read-oriented pass-through stream that charges every block read from the wrapped request body to the
+    /// shared transfer limiter, so chunked uploads obey the token bucket while screen mirroring is active.
+    /// The limiter is consulted per read and only when throttling is on, so the unthrottled path stays
+    /// allocation- and delay-free.
+    /// </summary>
+    private sealed class ThrottledReadStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly TransferTrafficLimiter? _limiter;
+
+        public ThrottledReadStream(Stream inner, TransferTrafficLimiter? limiter)
+        {
+            _inner = inner;
+            _limiter = limiter;
+        }
+
+        public override bool CanRead => _inner.CanRead;
+
+        public override bool CanSeek => _inner.CanSeek;
+
+        public override bool CanWrite => _inner.CanWrite;
+
+        public override long Length => _inner.Length;
+
+        public override long Position
+        {
+            get => _inner.Position;
+            set => _inner.Position = value;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            var read = await _inner.ReadAsync(buffer, cancellationToken);
+            if (read > 0 && _limiter is { IsThrottlingActive: true })
+            {
+                await _limiter.ConsumeAsync(read, cancellationToken);
+            }
+
+            return read;
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => _inner.SetLength(value);
+
+        public override void Write(byte[] buffer, int offset, int count) => _inner.Write(buffer, offset, count);
     }
 
     private static async Task HandleAsync(HttpContext context, Func<string, bool> authorize,
@@ -1497,6 +1781,7 @@ public static class ProbeHost
     private sealed record AuthChallengeBody(string? DeviceId, string? ClientNonce);
     private sealed record AuthSessionBody(string? ChallengeId, string? DeviceId, string? Signature);
     private sealed record AuthWsTicketBody(string? ClientNonce);
+    private sealed record MediaThrottleBody(bool? Enabled, long? RateBytesPerSecond);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId,
         long? T1, string? MessageId, long? Seq);
     private sealed record MessageCreateBody(string? RequestId, string? Kind, string? Title, string? Content,

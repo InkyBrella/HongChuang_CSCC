@@ -93,6 +93,7 @@ public sealed partial class MainWindow : Window
 
         _diagnostics.InboundMessageReceived += OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged += OnMessagesStateChanged;
+        AttachScreenShareHandlers();
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
         RefreshDiscoveryUi();
@@ -1528,26 +1529,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnOpenScreenShareWindowClick(object sender, RoutedEventArgs e)
-    {
-        if (_screenShareWindow is null)
-        {
-            var devName = _diagnostics.IsRunning && _diagnostics.Pairing is { IsPaired: true }
-                ? "已配对鸿蒙手机"
-                : "待连接鸿蒙手机";
-            _screenShareWindow = new ScreenShareWindow(devName, reason =>
-            {
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    ScenarioBannerText.Text = $"投屏会话已结束：{reason}（画面已清空）。";
-                });
-                _screenShareWindow = null;
-            });
-        }
-
-        _screenShareWindow.Activate();
-    }
-
     private void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (args.SelectedItem is NavigationViewItem { Tag: string tag })
@@ -1693,6 +1674,7 @@ public sealed partial class MainWindow : Window
         _discoveryPruneTimer.Stop();
         _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
+        DetachScreenShareHandlers();
         args.Handled = true;
         try
         {

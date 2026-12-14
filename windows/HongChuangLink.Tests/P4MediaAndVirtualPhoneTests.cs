@@ -1,0 +1,253 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using HongChuangLink.Core;
+using HongChuangLink.Host;
+using HongChuangLink.Media;
+using HongChuangLink.Probe;
+using Microsoft.AspNetCore.Builder;
+
+namespace HongChuangLink.Tests;
+
+internal static class P4MediaAndVirtualPhoneTests
+{
+    public static async Task RunAsync(CancellationToken token = default)
+    {
+        VerifyMediaFrameHeader();
+        if (OperatingSystem.IsWindows())
+        {
+            VerifyStreamingDecoder();
+        }
+
+        await VerifyTransferTrafficLimiterAsync(token);
+        await RunVirtualPhoneEndToEndAsync(token);
+
+        Console.WriteLine("PASS: P4 32-byte media header, streaming MF H.264 + SIMD NV12->BGRA, cross-plane token bucket, virtual-phone G7 client, and ACK window.");
+    }
+
+    private static void VerifyMediaFrameHeader()
+    {
+        var header = new MediaFrameHeader
+        {
+            Version = 1, Flags = MediaFrameFlags.KeyFrame | MediaFrameFlags.CodecConfig, Seq = 0x12345678u,
+            CaptureTsUs = 1000001L, EncodeDoneTsUs = 1002500L, Width = 720, Height = 1280, Rotation = 90,
+            TemporalLayer = 0, DegradationLevel = 2
+        };
+        var packet = header.ToPacket([0, 0, 1, 0x65]);
+        Assert(packet.Length == 36, "The packet must be the 32-byte header followed by the 4-byte payload.");
+        Assert(packet[0] == (byte)'H' && packet[1] == (byte)'L', "The packet must start with the big-endian magic bytes 'HL'.");
+        Assert(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(4, 4)) == 0x12345678u, "The sequence number must round-trip big-endian at offset 4.");
+        Assert(BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(24, 2)) == 720, "The width must round-trip big-endian at offset 24.");
+        Assert(BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(26, 2)) == 1280, "The height must round-trip big-endian at offset 26.");
+        Assert(BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(28, 2)) == 90, "The rotation must round-trip big-endian at offset 28.");
+        Assert(packet[31] == 2, "The degradation level must land in the final header byte at offset 31.");
+        Assert(MediaFrameHeader.TryParse(packet, out var parsed, out var payload) && parsed == header, "TryParse must rebuild a header equal to the original.");
+        Assert(payload.Length == 4 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[3] == 0x65, "TryParse must expose exactly the payload bytes that follow the header.");
+
+        var badMagic = (byte[])packet.Clone();
+        badMagic[0] = (byte)'X';
+        Assert(!MediaFrameHeader.TryParse(badMagic, out _, out _), "A packet with a wrong magic prefix must be rejected.");
+        var badVersion = (byte[])packet.Clone();
+        badVersion[2] = 2;
+        Assert(!MediaFrameHeader.TryParse(badVersion, out _, out _), "A packet with an unknown header version must be rejected.");
+        Assert(!MediaFrameHeader.TryParse(packet.AsSpan(0, 31), out _, out _), "A 31-byte buffer is shorter than the header and must be rejected.");
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void VerifyStreamingDecoder()
+    {
+        using var decoder = new StreamingH264Decoder();
+        byte[]? nv12 = null;
+        Assert(decoder.TryDecode(H264DecoderTests.RedAccessUnit(), 0, ref nv12, out var red, out _), "The first access unit must decode into an NV12 frame.");
+        Assert(red.Width == 64 && red.Height == 64, "The red frame must decode to 64x64.");
+        Assert(decoder.TryDecode(H264DecoderTests.BlueAccessUnit(), 33333, ref nv12, out var blue, out _), "The second access unit must decode into an NV12 frame.");
+        Assert(blue.Width == 64 && blue.Height == 64, "The blue frame must decode to 64x64.");
+
+        var bgra = new byte[blue.Width * blue.Height * 4];
+        Nv12ToBgraConverter.Convert(blue.Buffer.AsSpan(0, blue.ByteLength), blue.Width, blue.Height, bgra, out _);
+        var opaque = true;
+        var colored = false;
+        for (var i = 0; i < bgra.Length; i += 4)
+        {
+            opaque &= bgra[i + 3] == 255;
+            colored |= bgra[i] != 0 || bgra[i + 1] != 0 || bgra[i + 2] != 0;
+        }
+        Assert(opaque, "Every converted pixel must carry an opaque alpha channel of 255.");
+        Assert(colored, "The converted BGRA frame must contain non-black pixels.");
+
+        decoder.Reset();
+        Assert(decoder.TryDecode(H264DecoderTests.RedAccessUnit(), 66666, ref nv12, out var replay, out _), "Decoding must keep working after Reset.");
+        Assert(replay.Width == 64 && replay.Height == 64, "The post-reset frame must still decode to 64x64.");
+    }
+
+    private static async Task VerifyTransferTrafficLimiterAsync(CancellationToken token)
+    {
+        var limiter = new TransferTrafficLimiter();
+        var unthrottled = Stopwatch.StartNew();
+        await limiter.ConsumeAsync(1024 * 1024, token);
+        unthrottled.Stop();
+        Assert(unthrottled.ElapsedMilliseconds < 500, "Consuming without an active screen session must complete immediately.");
+
+        limiter.Configure(true, 512 * 1024);
+        limiter.BeginScreenSession();
+        var throttled = Stopwatch.StartNew();
+        await limiter.ConsumeAsync(256 * 1024, token);
+        await limiter.ConsumeAsync(256 * 1024, token);
+        await limiter.ConsumeAsync(256 * 1024, token);
+        throttled.Stop();
+        Assert(throttled.ElapsedMilliseconds >= 100, $"Three 256 KiB blocks at 512 KiB/s must take at least 100 ms but took {throttled.ElapsedMilliseconds} ms.");
+
+        limiter.EndScreenSession();
+        Assert(!limiter.IsThrottlingActive, "Ending the last screen session must clear IsThrottlingActive.");
+    }
+
+    private static async Task RunVirtualPhoneEndToEndAsync(CancellationToken token)
+    {
+        var root = CreateTempDir();
+        try
+        {
+            var stateDir = Path.Combine(root, "state");
+            using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, preferHardwareRoot: false);
+            using var devices = new DeviceStore(stateDir);
+            using var shares = new ShareStore();
+            var pairing = new PairingSession { RequireOperatorApproval = false };
+            var context = new HostContext
+            {
+                Identity = identity, DeviceName = "P4 集成测试电脑", Devices = devices,
+                PairRequests = new PairRequestStore(), Control = new ControlChannelHub(),
+                Shares = shares, StorageRoot = root, Messages = new MessageStore(Path.Combine(root, "messages")),
+                Pairing = pairing
+            };
+
+            var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, context);
+            try
+            {
+                await app.StartAsync(token);
+                var origin = new Uri(app.Urls.Single());
+                using var vphone = VirtualPhoneClient.CreateNew("127.0.0.1", origin.Port, identity.CaDerBase64, identity.ServerPublicKeyPin);
+
+                var invitation = pairing.Issue(origin.ToString(), identity.CaDerBase64, identity.ServerPublicKeyPin)
+                    ?? throw new InvalidOperationException("Issuing the QR invitation failed.");
+                string qrToken;
+                using (var document = JsonDocument.Parse(invitation))
+                {
+                    qrToken = document.RootElement.GetProperty("token").GetString()
+                        ?? throw new InvalidOperationException("The QR invitation carries no token.");
+                }
+
+                await vphone.PairWithQrTokenAsync(qrToken, ct: token);
+                await vphone.AuthenticateSessionAsync(token);
+
+                var (status, _, duplicate) = await vphone.SendMessageAsync("Hello from G7 VirtualPhone, P4", requestId: "req_p4_001", ct: token);
+                Assert(status == 201 && !duplicate, "A fresh message must be accepted with status 201.");
+                var (repeatStatus, _, repeatDuplicate) = await vphone.SendMessageAsync("Hello from G7 VirtualPhone, P4", requestId: "req_p4_001", ct: token);
+                Assert(repeatStatus == 200 && repeatDuplicate, "Replaying the same request id must return 200 with duplicate == true.");
+
+                var uploadPayload = RandomNumberGenerator.GetBytes(200 * 1024);
+                var uploadPath = Path.Combine(root, "p4-upload.bin");
+                await File.WriteAllBytesAsync(uploadPath, uploadPayload, token);
+                await vphone.UploadFileAsync(uploadPath, token);
+                var inboxPath = Path.Combine(root, "inbox", "p4-upload.bin");
+                Assert(File.Exists(inboxPath) && (await File.ReadAllBytesAsync(inboxPath, token)).SequenceEqual(uploadPayload), "The uploaded file must land in {storageRoot}/inbox byte-identical to the source.");
+
+                var offerPayload = RandomNumberGenerator.GetBytes(150 * 1024);
+                var offerPath = Path.Combine(root, "p4-offer.bin");
+                await File.WriteAllBytesAsync(offerPath, offerPayload, token);
+                await shares.PublishAsync(offerPath, token);
+                var downloadedPath = Path.Combine(root, "p4-offer-downloaded.bin");
+                await vphone.DownloadActiveOfferAsync(downloadedPath, token);
+                Assert((await File.ReadAllBytesAsync(downloadedPath, token)).SequenceEqual(offerPayload), "The downloaded offer must be byte-identical to the published file.");
+
+                await VerifyDiagnosticsEndpointsAsync(origin, identity, vphone, token);
+
+                using var annexB = new MemoryStream();
+                for (var i = 0; i < 12; i++)
+                {
+                    annexB.Write(i % 2 == 0 ? H264DecoderTests.RedAccessUnit() : H264DecoderTests.BlueAccessUnit());
+                }
+                var report = await vphone.StreamH264Async(annexB.ToArray(), fps: 60, bandwidthLimitKbps: 0, ackWindowEnabled: true, maxFrames: 12, ct: token);
+                Assert(report.SentFrames > 0, "The screen stream must send at least one frame.");
+                Assert(report.AckedFrames == report.SentFrames, $"The ack window must confirm every sent frame (sent {report.SentFrames}, acked {report.AckedFrames}).");
+
+                var settle = Stopwatch.StartNew();
+                while (context.TrafficLimiter.ActiveScreenSessions != 0 && settle.ElapsedMilliseconds < 5000)
+                {
+                    await Task.Delay(20, token);
+                }
+                Assert(context.TrafficLimiter.ActiveScreenSessions == 0, "The screen session must be unregistered from the traffic limiter once the stream ends.");
+            }
+            finally
+            {
+                await app.DisposeAsync();
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static async Task VerifyDiagnosticsEndpointsAsync(Uri origin, ProbeIdentity identity, VirtualPhoneClient vphone, CancellationToken token)
+    {
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+        var mediaThrottle = new Uri(origin, "/v1/diagnostics/media-throttle");
+        var throughputSink = new Uri(origin, "/v1/diagnostics/throughput-sink");
+        var throughputSource = new Uri(origin, "/v1/diagnostics/throughput-source?bytes=65536");
+
+        Assert((await client.PostAsync(mediaThrottle, new StringContent("{}", Encoding.UTF8, "application/json"), token)).StatusCode == HttpStatusCode.Unauthorized, "media-throttle without a token must return 401.");
+        Assert((await client.PostAsync(throughputSink, new ByteArrayContent(new byte[64 * 1024]), token)).StatusCode == HttpStatusCode.Unauthorized, "throughput-sink without a token must return 401.");
+        Assert((await client.GetAsync(throughputSource, token)).StatusCode == HttpStatusCode.Unauthorized, "throughput-source without a token must return 401.");
+
+        var sessionToken = vphone.SessionToken ?? throw new InvalidOperationException("The virtual phone has no session token.");
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", sessionToken);
+        Assert((await client.PostAsync(mediaThrottle, new StringContent("{}", Encoding.UTF8, "application/json"), token)).StatusCode == HttpStatusCode.OK, "media-throttle with a session token must return 200.");
+        Assert((await client.PostAsync(throughputSink, new ByteArrayContent(new byte[64 * 1024]), token)).StatusCode == HttpStatusCode.OK, "throughput-sink with a session token must return 200.");
+        using var sourced = await client.GetAsync(throughputSource, token);
+        Assert(sourced.StatusCode == HttpStatusCode.OK && (await sourced.Content.ReadAsByteArrayAsync(token)).Length == 65536, "throughput-source with a session token must return 200 with the requested 64 KiB.");
+    }
+
+    private static SocketsHttpHandler CreateHandler(X509Certificate2 authority)
+    {
+        var policy = new X509ChainPolicy { TrustMode = X509ChainTrustMode.CustomRootTrust, RevocationMode = X509RevocationMode.NoCheck };
+        policy.CustomTrustStore.Add(authority);
+        return new SocketsHttpHandler { UseProxy = false, SslOptions = { CertificateChainPolicy = policy } };
+    }
+
+    private static string CreateTempDir()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "hc-p4-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        return directory;
+    }
+
+    private static void TryDelete(string directory)
+    {
+        try
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+}
