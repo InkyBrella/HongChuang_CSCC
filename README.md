@@ -2,29 +2,33 @@
 
 > **项目名称**：鸿窗互联（HongChuang-Link）
 > **赛事与选题方向**：2026 全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛）· **鸿蒙操作系统专项赛 — 方向（2）基于鸿蒙操作系统开发用户级应用程序**
-> **题目内容与目标**：围绕非同源操作系统（HarmonyOS NEXT 手机 ↔ 任意 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**协议自足、信任可验证、崩溃恢复可枚举、实时投屏延迟可度量**的跨系统互联应用及配套操作系统教学实验平台。
-> **系统设计文档入口**：👉 **[《鸿窗互联系统设计与实现文档》（docs/design-document.md）](docs/design-document.md)**
+> **所选赛题**：【待填：官网确认赛题名称】
+> **题目内容与核心目标**：围绕非同源异构操作系统（HarmonyOS NEXT 手机 ↔ 任意品牌 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**全栈开源、协议自足、信任可验证、崩溃恢复可枚举、实时投屏尾延迟可度量**的跨系统互联应用及配套高校操作系统教学实验平台。
+> **系统设计文档入口**：👉 **[《鸿窗互联系统架构与详细设计文档》（docs/design-document.md）](docs/design-document.md)**
+> **作品解说与演示视频**：👉 【待填：百度网盘链接与提取码（在本文第 5 节与 `docs/design-document.md` 首页同步提供）】
 
 ---
 
-## 1. 设计目标与架构概览
+## 1. 设计定位与架构概览
 
-华为多屏协同受限于同品牌硬件与账号体系，主流开源跨平台局域网工具尚未提供 HarmonyOS NEXT 原生端，而基于 `hdc` 的投屏方案依赖开发者调试模式。**鸿窗互联**在非同源的操作系统边界上，利用标准传输协议与双端系统安全、存储及多媒体原语，构建控制、数据、媒体分离的对等三平面架构：
+华为多屏协同受限于同品牌 PC 硬件与云账号体系；已上架应用市场的第三方跨端工具（如连接我的电脑 / HCW、鸿联 HonLink、极光妙传、ToDesk 等）多为闭源商业软件，未公开底层密码学与崩溃一致性机制；主流跨平台开源工具（如 LocalSend）尚未覆盖 HarmonyOS NEXT 原生投屏与硬件密钥架构，而基于 `hdc` 的投屏方案强依赖开发者调试权限。
+
+**鸿窗互联**在非同源操作系统边界上构建全栈 Apache-2.0 开源、控制/数据/媒体物理分流的对等三平面协议栈，并将研发中实证发现的**系统网络栈跨 CA 连接复用缺陷（E9）**、**受 ALICE 启发的持久化屏障崩溃状态枚举（E3）**与**内核缓冲膨胀（Bufferbloat）接收端 ACK 流控（E8）**沉淀为可单机复现的操作系统教学实验包：
 
 ```text
-         HarmonyOS NEXT（ArkTS + C++）                          Windows 11（.NET 10 + WinUI 3）
+         HarmonyOS NEXT（ArkTS + C++17 NAPI）                Windows 11（.NET 10 + WinUI 3）
 ┌──────────────────────────────────────────┐          ┌──────────────────────────────────────────┐
-│ 界面与系统接入：ArkUI Navigation、       │          │ 界面与系统接入：WinUI 3 主窗口/投屏窗、  │ ┐
-│   ScanKit、PasteButton 安全控件、        │          │   系统文件选择器、NTFS 网络来源标记、    │ │ 横切：
-│   DocumentViewPicker DOWNLOAD 模式       │          │   Windows NLA 公用网络防火墙风险检测     │ │ 可观测
+│ 界面与系统接入：ArkUI Navigation、       │          │ 界面与系统接入：WinUI 3 主窗/独立投屏窗、│ ┐
+│   ScanKit、PasteButton 安全控件、        │          │   非跳动浮层通知、端口冲突一键自愈、     │ │ 横切：
+│   系统分享 sendData、DOWNLOAD 直写选择器 │          │   NTFS Zone.Identifier、公用网络风险检测 │ │ 可观测
 ├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │ 与度量
-│ 业务引擎：流式上传/直写原子下载、        │          │ 业务引擎：锁外流式上传存储、无锁并发     │ │ / 崩溃
-│   幂等文本队列、无声采集硬编管线         │          │   反向分享存储、流式 MF+SIMD 解码呈现    │ │ 与故障
-├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │ 验证
-│ 信任与隔离：非对称设备密钥签名挑战、     │          │ 信任与隔离：持久根 CA 与固定叶私钥续期、 │ │
-│   HUKS/Asset 机密存储、信任域会话池      │          │   TPM/DPAPI 信任根、短期会话与单次票据   │ │
+│ 业务引擎：采样续传上传/直写原子下载、    │          │ 业务引擎：锁外流式上传存储、无锁并发     │ │ / 崩溃
+│   幂等文本队列、Surface 直通 TSVC 硬编   │          │   反向分享存储、流式 MF+SSE2 解码呈现    │ │ 枚举与
+├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │ 跨端固
+│ 信任与隔离：HUKS P-256 硬件挑战签名、    │          │ 信任与隔离：TPM 2.0/DPAPI 持久根 CA、    │ │ 定测试
+│   Asset FIRST_UNLOCKED、信任域会话池     │          │   固定叶私钥续期、孤儿 CNG 账本启动清扫  │ │ 向量
 ├──────────────────────────────────────────┤          ├──────────────────────────────────────────┤ │
-│ 生命周期：前后台感知控制状态机、长时任务 │          │ 宿主：Kestrel TLS 1.3，仅绑定选定单播网卡│ ┘
+│ 生命周期：前后台挂起、统一多模式长时任务 │          │ 宿主：Kestrel TLS 1.3 + 跨平面令牌桶限流 │ ┘
 └────────────────────┬─────────────────────┘          └────────────────────┬─────────────────────┘
                      │          控制平面  WSS    /v1/control               │
                      ├─────────────────────────────────────────────────────┤
@@ -34,13 +38,13 @@
                      └───────────────  同一局域网 · TLS 1.3  ──────────────┘
 ```
 
-### 已落地的核心机制
-- **带外认证配对与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **Commit-Reveal 6 位 SAS 免扫码数字比较配对**；手机端生成 ECDSA P-256 密钥对（阶段 P2 升级至 HUKS 硬件不可导出密钥），网络全程**零长期明文凭据传输**，每次会话通过双向随机数挑战签名换取短期内存令牌与 30 秒单次即焚 WebSocket 票据。
-- **信任域隔离会话复用**：Kestrel 宿主强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，并在 `/v1/control` 首帧校验服务端私钥签名 `serverProof`，彻底阻断跨信任域连接串用。
-- **面向双端存储栈的零冗余 I/O 与掉电恢复**：
-  - **HarmonyOS 下载端**：采用 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录 `.part` 临时文件，结合逐块 `chunkSha256` 即时校验与流式全文件摘要，校验通过后**同目录原子 `rename`**，将 1 GiB 文件下载从“写 2 遍、读 3 遍”降为“写 1 遍、零额外重读”，且绝不在用户目录留下残缺文件。
-  - **Windows 接收与分享端**：`UploadStore` 在锁外读取网络分块以防慢速连接阻塞控制操作，复用 `ArrayPool` 与长文件句柄，维护流式 `IncrementalHash` 与可调检查点刷盘间隔，支持三阶段掉电故障恢复、损坏孤儿目录自动清理、落盘 SHA-256 复核及 NTFS `:Zone.Identifier` 安全标记；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发分块读取。
-- **顺应鸿蒙资源管控的连接生命周期**：UDP 45876 局域网发现绑定单网卡子网（公用网络默认抑制广播），手机端采用会话临时随机发现 ID 且不周期广播以保护隐私；`/v1/control` 支持 45 秒空闲超时、1s..30s 指数退避加信标/网络唤醒，并在应用退后台且无活跃传输时主动挂起释放资源。
+### 已落地的核心系统机制
+- **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（连续 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
+- **信任域隔离会话复用**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），彻底阻断系统 `http` 模块跨自定义 CA 连接复用漏洞。
+- **零冗余 I/O 账本与可枚举验证的断电崩溃恢复**：
+  - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录隐藏 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**，实测将下载物理磁盘读写从 `2.0× 写 + 3.0× 读` 降至 **`1.0× 写 + 0.0× 额外读`**。
+  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个掉电状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`3.06 GiB/s`**）。
+- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与横竖屏黑边自动剥离；在 `2 Mbps` 受限链路上，接收端 `screen.ack` 驱动的在途窗口将 P95 排队延迟从无流控的 `2411.27 ms` 压降至 **`103.03 ms`**（**削减 95.7%**），配合跨平面令牌桶 `TransferTrafficLimiter` 防止并发大文件抢占无线空口。
 
 ---
 
@@ -48,58 +52,65 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++ NAPI / Stage 模型，兼容 API 24，编译 SDK API 26；为匹配本地真机调试签名 Profile 绑定，开发包名保持 `com.example.hongchuanglink`） |
-| `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（支持 TPM 2.0 PCP / DPAPI）与动态 IP SAN 叶证书签发续期、状态文件原子持久化 |
-| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、设备信任表、UDP 发现、WSS 控制与媒体中枢、可恢复上传、无锁反向分享与跨平面令牌桶调度 |
-| `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
-| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）桌面应用程序与独立实时投屏窗口 |
-| `windows/HongChuangLink.Probe/` | 命令行诊断探针、TCP 吞吐基线工具与全协议兼容的虚拟手机（G7）第二独立参考客户端 |
-| `windows/HongChuangLink.Tests/` | 自动化端到端集成测试套件（覆盖真实 Kestrel TLS 1.3、配对、挑战认证、崩溃状态枚举、流式硬编解码、虚拟手机端到端推流等 18 组测试） |
-| `protocol/` | 跨操作系统通信协议规范集 |
-| `docs/` | 赛事合规清单、基础版本与增量说明、AI 工具使用声明、预研与设计文档 |
+| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，兼容 API 24，编译 SDK API 26；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
+| `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（TPM 2.0 PCP / DPAPI）、固定叶私钥动态签发续期、孤儿 CNG 密钥启动清扫账本、原子加密状态文件 |
+| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、崩溃状态枚举器、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
+| `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
+| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
+| `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
+| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**23 项独立 `[Fact]` 测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、锁序并发压力、崩溃状态枚举、流式硬编解码与虚拟手机全链路推流） |
+| `protocol/` | 跨操作系统线级通信协议规范分册与跨端共享密码学测试向量（`protocol/test-vectors/auth-and-sas-v1.json`） |
+| `docs/` | **14 章系统设计文档**、**E1–E11 全量实测基准报告与原始 JSON**、**3 份操作系统教学实验指导书**、真机预研与参赛合规披露 |
 
 ---
 
-## 3. 构建与自动化测试复现
+## 3. 构建、自动化测试与基准复现
 
 ### 3.1 Windows 端（.NET 10 SDK）
 
-环境要求：Windows 11（22H2 及以上）、`.NET SDK 10.0`（跨平台核心库 `Core`、`Host` 与 `Tests` 亦可在 Linux `.NET 10` 环境下直接构建并运行测试）。
+环境要求：Windows 11（22H2 及以上）、`.NET SDK 10.0`（跨平台核心库 `Core`、`Host`、`Probe` 与 `Tests` 亦可在 Linux `.NET 10` 容器中直接构建并通过全部跨平台 `xUnit` 测试，已接入 GitHub Actions `ubuntu-latest` + `windows-latest` 双流水线）。
 
 ```powershell
-# 1. 全解决方案 Release 构建（要求 0 警告、0 错误）
-dotnet build windows/HongChuangLink.slnx -c Release
+# 1. 全解决方案 Release 零警告构建（0 warnings, 0 errors）
+dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 
-# 2. 运行全套 18 组端到端集成测试与流式 Media Foundation H.264 解码测试
-dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build
+# 2. 运行全套 23 项标准 xUnit 集成与跨端测试向量套件
+dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
-# 3. 启动 Windows 11 WinUI 3 桌面端（或直接运行编译产物 HongChuangLink.App.exe）
+# 3. 一键复现 5 轮 E1–E11 性能、崩溃状态枚举与 2 Mbps 弱网流控基准
+dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./bench-out --rounds 5
+
+# 4. 启动 Windows 11 WinUI 3 桌面端
 dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Release -p:Platform=x64
-```
-
-若仅在无桌面环境的 Linux CI 容器中验证核心协议与崩溃恢复测试：
-
-```bash
-dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release
 ```
 
 ### 3.2 HarmonyOS 端（DevEco Studio / Hvigor）
 
 环境要求：DevEco Studio（含 HarmonyOS NEXT SDK API 26，工程 `compatibleSdkVersion` 为 API 24）。
 
-1. **命令行无签名编译校验**（验证全量 ArkTS 类型检查与资源打包，产出 `entry-default-unsigned.hap`）：
+1. **命令行无签名完整编译校验**（执行 CMake/Ninja C++17 原生编译、全量 ArkTS 类型检查与 HAP 打包）：
    ```powershell
    cd harmonyos
-   hvigorw assembleHap --no-daemon
+   hvigorw assembleHap --mode module -p product=default --no-daemon
    ```
-2. **真机 / 模拟器签名安装**：在 DevEco Studio 中打开 `harmonyos/` 目录，进入 `File -> Project Structure -> Signing Configs` 勾选 `Automatically generate signature` 完成本机开发者自动签名（本地签名材料受 `.gitignore` 保护，请勿提交至版本库），随后点击运行安装至 HarmonyOS NEXT 设备。
+2. **真机签名部署**：在 DevEco Studio 中打开 `harmonyos/` 目录，于 `File -> Project Structure -> Signing Configs` 配置本机开发者真机调试签名（本地签名材料受 `.gitignore` 保护，严禁提交入库），点击运行或通过 `hdc install` 安装至 HarmonyOS NEXT 真机。
 
 ---
 
-## 4. 协议与文档导航
+## 4. 设计文档、教学实验与协议导航
 
-### 通信协议规范（`protocol/`）
-- [协议总览与诊断探针](protocol/README.md)
+### 系统设计、实测基准与操作系统教学包（`docs/`）
+| 文档 | 说明 |
+| --- | --- |
+| [**系统架构与详细设计文档（14 章完整版）**](docs/design-document.md) | 问题定位、同类产品诚实对比、STRIDE 威胁模型、三平面架构与锁序、核心子系统源码详解、E1–E11 实测结果与排错复盘 |
+| [**实验 E1–E11 全量实测基准与复现报告**](docs/benchmarks/e1-e11-full-report.md) | 区分真机 WLAN 与物理主机 5 轮重复测量的均值、标准差、P50/P95/P99 及 `docs/benchmarks/data/` 原始 JSON 索引 |
+| [**操作系统综合教学实验指导书（总览 + Lab 1–3）**](docs/teaching/README.md) | 3 门可单机免手机独立复现的 OS 课程实验：[实验一（崩溃一致性枚举）](docs/teaching/lab1-durability-and-crash-consistency.md)、[实验二（跨系统信任与连接池隔离）](docs/teaching/lab2-trust-and-connection-pool.md)、[实验三（零冗余 I/O 与 Bufferbloat 流控）](docs/teaching/lab3-bufferbloat-and-ack-flow-control.md) |
+| [真机发现：HarmonyOS 网络栈跨 CA 连接复用实证](docs/findings/trust-context-reuse.md) | 真机 8 步对照矩阵原始证据、OpenHarmony `netstack` 机制剖析与 `TrustedDeviceSession` 隔离方案 |
+| [真机预研：原生无声录屏硬编与后台长时任务实测](docs/spikes/p1-harmonyos-native-and-bg.md) | 真机 `OMX.hisi.video.encoder.avc` TSVC 硬编探测与退后台 20s+ 连续采集保活验证 |
+| [参赛合规清单](docs/compliance.md) · [基础版本与增量贡献](docs/base-version.md) · [AI 工具使用声明](docs/ai-usage.md) | 华东区域赛技术方案逐条核对、演进脉络与全新增量模块说明、AI 辅助边界与人工把关记录 |
+
+### 跨系统线级协议规范（`protocol/`）
+- [协议总览与诊断探针](protocol/README.md) · [共享固定测试向量](protocol/test-vectors/auth-and-sas-v1.json)
 - [带外设备配对与非对称挑战认证契约](protocol/pairing-and-auth.md)
 - [局域网发现与生命周期控制通道契约](protocol/discovery-and-control.md)
 - [HarmonyOS → Windows 可恢复分块上传契约](protocol/resumable-upload.md)
@@ -107,26 +118,16 @@ dotnet run --project windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c
 - [双向幂等文本与链接消息契约](protocol/messages.md)
 - [低延迟无声屏幕投射与在途帧拥塞控制契约](protocol/media.md)
 
-### 系统设计文档与参赛合规披露（`docs/`）
-| 文档 | 说明 |
-| --- | --- |
-| [**系统设计与实现文档**](docs/design-document.md) | 架构原理、信任模型、持久化与崩溃一致性、无声投屏流控、实测基准与工程权衡详细解释 |
-| [真机发现：系统网络栈跨信任域连接复用分析](docs/findings/trust-context-reuse.md) | HarmonyOS 系统 HTTP 栈跨不同根 CA 复用 TLS 连接的真机复现证据与工程隔离方案 |
-| [参赛合规清单](docs/compliance.md) | 队伍信息、华东区域赛技术方案逐条对照与功能界面外壳清零台账 |
-| [基础版本与增量贡献](docs/base-version.md) | 早期原型演进脉络、迁入代码范围、本赛事全新增量模块与命名清理记录 |
-| [AI 辅助工具使用声明](docs/ai-usage.md) | 使用的 AI 辅助工具清单、人工审查门禁与模块负责人分工 |
-| [第三方组件清单](THIRD-PARTY-NOTICES.md) | 直接与传递 NuGet 依赖、合成测试码流及图片资源的来源与许可证 |
-
 ---
 
 ## 5. 作品解说与演示视频
 
-- 百度网盘分享链接：【待填：功能封板录制完成后填入百度网盘链接与提取码，并在 `docs/design-document.md` 同步提供】
+- **百度网盘分享链接**：【待填：录制上传后填入百度网盘链接与提取码，并在 [`docs/design-document.md`](docs/design-document.md) 首页同步填入】
 
 ---
 
 ## 6. 开源许可证
 
 - **源代码**：采用 [Apache License 2.0](LICENSE) 授权。
-- **文档**（`docs/`、`protocol/` 及各级 `README.md`）：采用 [CC BY-SA 4.0](LICENSE-docs) 授权。
-- **版权与第三方声明**：详见 [NOTICE](NOTICE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+- **文档与教学实验资料**（`docs/`、`protocol/` 及各级 `README.md`）：采用 [CC BY-SA 4.0](LICENSE-docs) 授权。
+- **版权与第三方组件声明**：详见 [NOTICE](NOTICE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

@@ -1,52 +1,52 @@
 # 基础版本与增量贡献说明
 
-赛事技术方案要求：作品基于已有作品开发或重构演进时，须在仓库中明确标明基础版本，并在设计文档和答辩 PPT 中设独立章节说明本作品在其之上的增量贡献。本文件如实记录鸿窗互联（`HongChuang_CSCC`）的代码演进脉络。
+赛事技术方案要求：作品基于已有作品开发或重构演进时，须在仓库中明确标明基础版本，并在设计文档和答辩 PPT 中设独立章节说明本作品在其之上的增量贡献。本文件如实记录鸿窗互联（`HongChuang_CSCC`）的代码演进脉络与全新增量。
 
-标“【待填】”的条目需团队成员按真实开发背景核实填写后删除标记。
+标“【待填】”的实名归属条目由团队成员按真实开发背景核实填写后删除标记。
 
 ## 1. 演进渊源与基础版本信息
 
-本参赛仓库（`HongChuang_CSCC`）面向全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛·鸿蒙操作系统专项赛）建立，其代码演进经历两个前置阶段：
+本参赛仓库（`HongChuang_CSCC`）面向 2026 全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛·鸿蒙操作系统专项赛）建立，其代码演进经历两个前置阶段：
 
 1. **早期原型 `File-Transfer`**（基础起点）：提供最初的 HarmonyOS 单设备局域网文件上传/下载 ArkTS 业务雏形与旧版 Go 语言接收端原型（本仓库不含任何 Go 代码）。
-2. **前序工程 `HongChuang_Link`**（前期迭代工作区）：在团队前期开发中构建了 Windows `.NET 10` + WinUI 3 双端工程、局域网自动发现、Commit-Reveal 6 位 SAS 免扫码配对、ECDSA P-256 非对称挑战-应答认证、持久控制通道及流式分块传输加固。进入比赛重构阶段后，团队将纯净程序部分剥离旧过程文档迁入 `HongChuang_CSCC`，按赛事规范重构架构与文档体系。
+2. **前序工程 `HongChuang_Link`**（前期迭代工作区）：构建了初始 Windows `.NET 10` + WinUI 3 双端骨架、基础局域网发现与配对传输流程。进入比赛化重构阶段后，团队将纯净代码剥离旧过程文档迁入 `HongChuang_CSCC`，围绕操作系统大赛技术要求完成了硬件信任根、安全审计整改、崩溃一致性枚举、原生无声投屏流控、第二独立参考客户端、实测基准与 OS 教学实验体系的系统级构建。
 
 | 项 | 基础版本（`File-Transfer`）信息 | 前序开发仓库（`HongChuang_Link`）信息 |
 | --- | --- | --- |
 | 标识 / 包名 | 旧包名 `com.example.HWtransfer` | 仓库 `InkyBrella/hongchuang-link`（迁移基线提交 `da4a7b8`） |
-| 组成 | HarmonyOS ArkTS 文件传输客户端雏形 + Go 文件接收端 | HarmonyOS ArkTS 客户端 + Windows `.NET 10`（Kestrel 宿主 / Media Foundation 解码 / WinUI 3 桌面端 / 集成测试套件） |
+| 组成 | HarmonyOS ArkTS 文件传输客户端雏形 + Go 文件接收端 | HarmonyOS ArkTS 客户端 + Windows `.NET 10`（Kestrel 宿主 / WinUI 3 桌面端 / 初始测试套件） |
 | 作者归属 | 【待填：是否为本参赛队成员本人前期作品，写明作者姓名】 | 本参赛队成员【待填：核对成员署名】 |
-| 开发时间 | 【待填】 | 2026 年 12 月 |
+| 开发时间 | 【待填】 | 2026 年 |
 | 用途与参赛史 | 【待填：个人项目 / 课程练习 / 是否参加过其他赛事及结果】 | 本项目比赛化重构前的开发仓库，未参加其他赛事【待确认】 |
-| 原许可证 | 【待填】 | 迁入 `HongChuang_CSCC` 后统一以 Apache-2.0（代码）/ CC BY-SA 4.0（文档）开源 |
+| 开源许可证 | 【待填】 | 迁入 `HongChuang_CSCC` 后统一采用 Apache-2.0（源代码）/ CC BY-SA 4.0（文档）开源 |
 
-## 2. 源自早期 `File-Transfer` 原型的代码范围
+## 2. 源自早期 `File-Transfer` 原型的代码范围及深度重写
 
-以下模块最初由早期 `File-Transfer` 的 ArkTS 业务雏形迁入，并在后续迭代中完成了 API 24/26 适配、信任域隔离会话池、非对称密钥认证与直写原子保存等深度重写：
+以下模块最初源自早期 `File-Transfer` 的 ArkTS 传输雏形，并在后续迭代与 `HongChuang_CSCC` 阶段 P1–P5 中完成了深度架构重写：
 
-| 目录 | 文件 | 初始迁入功能 | 重构后已完成的升级 |
+| 目录 | 文件 | 初始迁入功能 | 本赛事重构后已完成的系统级升级 |
 | --- | --- | --- | --- |
-| `harmonyos/entry/src/main/ets/pairing/` | `PairingCode.ets`、`PairingAsset.ets`、`PairingConnection.ets` | 配对二维码解析、Asset 凭据存储、HTTPS 请求封装 | 升级为 `AssetStoreKit` 紧凑私钥存储（~260B）与沙箱元数据分离；新增按 `address:port\|pin\|caDer` 四元组隔离的 `rcp.Session` 复用池与 401 自动令牌刷新 |
-| `harmonyos/entry/src/main/ets/upload/` | `UploadFile.ets`、`UploadClient.ets`、`UploadDraftStore.ets`、`UploadPanel.ets` | 分块读取上传与草稿持久化 | 新增 `fileShare.persistPermission` 持久化授权尝试、首尾 64 KiB 采样免整文件重算续传、分块指数退避自动重试与活跃传输防后台断连保护 |
-| `harmonyos/entry/src/main/ets/download/` | `DownloadConnection.ets`、`DownloadTask.ets`、`DownloadPanel.ets` | 单文件分块下载与沙箱暂存 | 重构为 `DocumentPickerMode.DOWNLOAD` 直写公共下载目录 `.part`、逐块 `chunkSha256` 即时校验、流式全文件哈希与同目录原子 `fileIo.rename`（将 1 GiB 下载从“写 2 遍读 3 遍”降为“写 1 遍零额外读”） |
+| `harmonyos/entry/src/main/ets/pairing/` | `PairingCode.ets`、`PairingAsset.ets`、`PairingConnection.ets` | 二维码解析、基础凭据存取、HTTPS 封装 | 升级为 `AssetStoreKit` `DEVICE_FIRST_UNLOCKED`（支持首次解锁后锁屏续传）与沙箱元数据分离；基于实验 E9 真机发现构建 `TrustedDeviceSession` 按 `address:port\|pin\|caDer` 四元组隔离的 LRU `rcp.Session` 池；支持 `401` 刷新与 `409 challenge_expired` 解耦 |
+| `harmonyos/entry/src/main/ets/upload/` | `UploadFile.ets`、`UploadClient.ets`、`UploadDraftStore.ets`、`UploadPanel.ets` | 分块读取上传与单槽草稿 | 新增 `fileShare.persistPermission` 持久化只读授权、首尾各 64 KiB 边缘采样快速续传、按 `deviceId` 分槽隔离草稿、单块 `X-Chunk-Sha256`、`409 activeUploadId` 孤儿冲突自动清理重试与统一长时任务联动 |
+| `harmonyos/entry/src/main/ets/download/` | `DownloadConnection.ets`、`DownloadTask.ets`、`DownloadPanel.ets` | 单文件分块下载与沙箱暂存 | 重构为 `DocumentPickerMode.DOWNLOAD` 直写公共下载目录同目录隐藏 `.part`、内存单遍逐块加整文件双层 SHA-256 校验与同目录原子 `fileIo.rename`（实测达成 `1.0× 写 + 0.0× 额外读`） |
 
-## 3. 本项目相对早期原型的全新构建与比赛增量贡献
+## 3. 本项目相对早期原型的全新构建与赛事增量贡献（阶段 P0–P5 全部落地）
 
-以下模块均在早期 `File-Transfer` 原型中不存在，属于本项目自主设计与实现的增量（并随比赛冲刺阶段 P1–P5 持续扩充）：
+以下模块均在早期 `File-Transfer` 原型中不存在，代表本团队在跨系统架构、系统安全、存储崩溃一致性、原生多媒体流控与教学实验化方面的核心增量贡献：
 
-| 类别 | 模块与核心机制 | 代码位置 | 当前状态 |
+| 类别 | 模块与核心机制 | 代码位置 | 完成状态 |
 | --- | --- | --- | --- |
-| **Windows 全栈宿主与安全身份** | 持久根 CA 与固定叶私钥动态签发续期、TLS 1.3 强制、零 CNG 孤儿密钥容器、Windows NLA 公用网络防火墙风险检测 | `windows/HongChuangLink.Core/`、`windows/HongChuangLink.Host/ProbeHost.cs`、`windows/HongChuangLink.App/Services/NetworkCategoryDetector.cs` | 已完成（P2 继续升级 TPM 2.0 / CNG 硬件信任根档位） |
-| **带外配对与非对称持有证明** | 二维码本机操作员二次审批（`202 Accepted`）、Commit-Reveal 6 位 SAS 免扫码配对、ECDSA P-256 双向随机数挑战签名换取短期内存令牌与单次即焚 WS 票据（零长期明文密钥过网） | `windows/HongChuangLink.Host/DeviceSessionAuth.cs`、`PairRequestStore.cs`、`PairingSession.cs`；`harmonyos/.../pairing/DeviceKeyAuth.ets`、`discovery/PairRequestClient.ets` | 已完成（P2 手机侧升级接入 HUKS 硬件安全环境） |
-| **局域网发现与生命周期控制平面** | 单网卡子网绑定 UDP 发现（30s 窗口、32 条上限、手机临时随机发现 ID）、CA+PIN 验证换 IP 自愈、45s 空闲超时与前后台感知 `/v1/control` WSS 通道 | `windows/HongChuangLink.Host/LanDiscoveryService.cs`、`ControlChannelHub.cs`；`harmonyos/.../discovery/` | 已完成（P3 增加递增 `seq` 离线事件存储转发、`BackgroundTasksKit` 长时任务与四时间戳时钟同步） |
-| **可恢复传输存储与崩溃一致性验证** | 锁外网络分块读取、`ArrayPool` 与长文件句柄复用、流式 `IncrementalHash`、可调检查点刷盘间隔、孤儿目录清理、落盘 SHA-256 核对、`507`/`500` 精确分类、NTFS `:Zone.Identifier` 标记 | `windows/HongChuangLink.Host/UploadStore.cs`、`ShareStore.cs` | 已完成基础加固（P2 抽象存储接口并新增 ALICE 风格崩溃状态枚举器） |
-| **双端桌面与移动产品界面** | WinUI 3 四栏工作区与二维码审批弹窗、HarmonyOS ArkUI `Navigation` 双标签页与 `PasteButton` 安全控件发送页 | `windows/HongChuangLink.App/`；`harmonyos/entry/src/main/ets/components/`、`pages/Index.ets` | 已完成主体（P3 接入 M2 文本/系统分享，P4 接入 M3 投屏与 HUD） |
-| **流式媒体管线与低延迟无声投屏** | HarmonyOS C++ NAPI `AVScreenCapture` → `AVCodec` H.264 硬编、接收端 ACK 驱动在途帧拥塞控制、Windows Media Foundation 流式解码渲染与实时指标 HUD | `harmonyos/entry/src/main/cpp/`（待建）、`windows/HongChuangLink.Media/` | 已完成 Windows MF H.264 基础解码校验；P1 预研后在 P4 端到端落地 |
-| **自动化验证、参考客户端与 OS 教学包** | 13 组端到端集成测试套件（2,458 行）、`.NET` 虚拟手机参考客户端、3 个操作系统教学实验与 11 组实测基准 | `windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`docs/teaching/` | 13 组测试已全绿；虚拟手机、xUnit 迁移与教学包在 P4–P5 完成 |
+| **双端硬件信任根与密钥自洁** | Windows TPM 2.0 PCP / DPAPI 持久根 CA、固定叶私钥 12h 热续期、`active-leaf-cng.txt` 崩溃孤儿 CNG 容器启动清扫、物理局域网网卡优先分类与公用网络风险检测；HarmonyOS HUKS TEE 硬件不可导出 ECDSA P-256 密钥对 | `windows/HongChuangLink.Core/ProbeIdentity.cs`、`windows/HongChuangLink.App/Services/`；`harmonyos/.../pairing/DeviceKeyAuth.ets` | **✅ 已完成** |
+| **带外配对安全窗口与双向挑战认证** | 二维码操作员二次确认（批准自动关窗）、免扫码默认关闭 + 2 分钟人工安全窗口 + 3 次异常自动熔断、Commit-Reveal 6 位 SAS、双向 P-256 挑战换取内存令牌与 30s 单次即焚 `wsTicket`、严格单向锁序防死锁 | `windows/HongChuangLink.Host/DeviceSessionAuth.cs`、`PairRequestStore.cs`、`PairingSession.cs`；`harmonyos/.../discovery/PairRequestClient.ets` | **✅ 已完成** |
+| **生命周期控制平面与事件纪元分页** | 单子网 UDP 发现（手机会话随机 ID 零周期广播）、同 CA+PIN 换 IP 自愈、单调时钟 RTT 收敛降频、服务端 `serverEpoch` 纪元轮换 + 未送达消息启动重挂 + `128 KiB` UTF-8 字节预算分页、统一多模式长时任务（`dataTransfer` + `audioRecording`） | `windows/HongChuangLink.Host/EventLogStore.cs`、`MessageStore.cs`、`ControlChannelHub.cs`；`harmonyos/.../discovery/ControlChannelManager.ets`、`services/BackgroundTransferService.ets` | **✅ 已完成** |
+| **零权限双向幂等消息与系统分享** | 零 `READ_PASTEBOARD` 权限下 `PasteButton` 安全控件 + `ohos.want.action.sendData` 冷热启动桥接、64 KiB 幂等消息存储、模块级异步互斥待发队列（永不因 401 误删用户待发数据） | `windows/HongChuangLink.App/MainWindow.Messages.cs`；`harmonyos/.../messages/MessageClient.ets`、`services/SystemShareBridge.ets` | **✅ 已完成** |
+| **写透屏障上传存储与崩溃状态枚举** | 锁外网络流读取与锁外流式哈希（`IsBusy` 细粒度互斥）、8 MiB 检查点写透屏障、完成记录 `O(1)` 恢复、30 分钟孤儿接管与 7 天保留清理、外部装饰器注入的受 ALICE 启发崩溃状态枚举器（106 状态 0 违例） | `windows/HongChuangLink.Host/UploadStore.cs`、`StorageFileSystem.cs`、`CrashStateEnumerator.cs`、`ShareStore.cs` | **✅ 已完成** |
+| **原生无声投屏、流控与跨平面调度** | C++17 NAPI `AVScreenCapture → Surface → AVCodec` 硬件 TSVC H.264 编码、横竖屏自适应与居中黑边剥离、32 字节大端媒体帧头、接收端 `screen.ack` 0–3 级拥塞流控、隐私窗口毛玻璃遮罩、Windows 流式 Media Foundation 解码 + SSE2 SIMD `NV12→BGRA` 呈现、跨平面令牌桶 `TransferTrafficLimiter` | `harmonyos/entry/src/main/cpp/screen_stream_napi.cpp`、`ets/media/`；`windows/HongChuangLink.Media/`、`Host/ScreenMediaHub.cs`、`TransferTrafficLimiter.cs`、`App/ScreenMirrorWindow.xaml.cs` | **✅ 已完成** |
+| **跨端测试向量、参考客户端、E1–E11 基准与 OS 教学包** | 跨端共享测试向量 `auth-and-sas-v1.json` 及双端自检、23 项标准 `xUnit` 测试套件、Linux + Windows 全解决方案双 CI 流水线、G7 `.NET` 虚拟手机第二独立参考客户端、`--run-benchmarks` 5 轮实测引擎与 3 份可单机复现的 OS 教学实验指导书 | `protocol/test-vectors/`、`windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`harmonyos/.../ProtocolVectorSelfTest.ets`、`docs/benchmarks/`、`docs/teaching/` | **✅ 已完成** |
 
 ## 4. 历史遗留命名统一清理记录
 
-迁入代码中残留的 10 处旧工程命名已在 `HongChuang_CSCC` 阶段 P0 中一次性统一为 `hongchuang-link` / `HongChuangLink` 命名空间：
+迁入代码中残留的 10 处旧工程命名已于阶段 P0 全部统一为 `hongchuang-link` / `HongChuangLink`（开发调试包名保留 `com.example.hongchuanglink` 以匹配本地真机 `.p7b` 调试 Profile 绑定）：
 
 | 位置 | 清理前旧值 | 清理后新值 |
 | --- | --- | --- |

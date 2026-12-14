@@ -2,199 +2,365 @@
 
 > **赛事**：2026 全国大学生计算机系统能力大赛操作系统设计赛（华东区域赛）
 > **赛道**：鸿蒙操作系统专项赛 · 方向（2）基于鸿蒙操作系统开发用户级应用程序
+> **项目名称**：鸿窗互联（HongChuang-Link）—— 面向 HarmonyOS NEXT 与 Windows 11 的跨系统局域网直连协同与操作系统教学实验平台
 > **赛题**：【待填：官网确认赛题名称】
 > **团队**：【待填：高校名称 · 队伍名（队伍 ID）】
-> **文档状态**：随阶段 P0–P5 同步演进版（第 1–5 章及第 6 章已落地机制已对齐当前代码基线；阶段 P1–P5 实验测量与新增模块随开发完结当天填入，所有性能指标严格以真机与物理主机实测为准）。
+> **作品解说与演示视频（百度网盘）**：【待填：录制上传后填入百度网盘链接与提取码，与仓库根目录 `README.md` 保持一致】
 
 ---
 
-## 1. 背景、问题与同类方案定性对比
+## 1. 背景、问题定位与同类方案对比
 
-### 1.1 异构操作系统互联的真实痛点
-在日常科研、办公与移动协同场景中，“**HarmonyOS NEXT 手机 ↔ 非同品牌 Windows 11 电脑**”之间的高频数据流转（大文件双向传输、剪贴板/链接跨端投递、手机屏幕实时演示）面临明显的生态断层：
-- 同源分布式方案（如华为多屏协同）依托底层分布式软总线，但受限于同品牌 PC 硬件与统一云账号；
-- 第三方远程协作软件依赖账号登录与公网中转服务器，在校园网、实验室隔离内网或隐私敏感场景下不适用；
-- 基于调试桥（`hdc`）的投屏工具要求用户开启开发者模式与 USB/无线调试权限，既降低普通用户可用性，也扩大了系统攻击面。
+### 1.1 非同源操作系统局域网直连的工程挑战
 
-### 1.2 同类方案定性对比（检索核实日期：2026-12-09）
+在高校科研、软件开发、课堂演示与日常办公场景中，“**HarmonyOS NEXT（纯血鸿蒙）手机 ↔ 非华为品牌通用 Windows 11 电脑**”之间存在高频、低延迟、高隐私要求的近场协同需求：大文件（数百 MB 至数 GB 实验数据/视频）双向断点续传、剪贴板文本与网页链接即时互投、以及手机屏幕向电脑端的低延迟实时演示投射。
 
-由于主流开源局域网工具尚未发布 HarmonyOS NEXT 原生客户端，无法在同一台 HarmonyOS NEXT 终端上构造同变量性能对比，本文采用安全与系统能力维度的定性对比：
+从操作系统工程视角审视，这一跨系统场景面临四项典型的底层挑战：
+1. **无公共 PKI 信任根下的局域网安全建链**：私有局域网 IPv4 地址（如 `192.168.x.x`、`10.x.x.x`、`100.64.x.x`）无法申请受公网 CA 信任的 TLS 证书，且 DHCP 动态换 IP 频繁；如何在不引入中心化云账号服务器、不传输长期静态明文密钥的前提下，抵御同一公共/校园 Wi-Fi 下的主动中间人（MITM）攻击，并妥善隔离客户端网络栈连接池与不同自签根 CA 的信任上下文？
+2. **异构文件系统沙箱与断电崩溃一致性**：HarmonyOS NEXT 实施严格的应用沙箱与公共目录受控访问（`CoreFileKit` / `DocumentViewPicker`），传统“先下进沙箱、校验后再拷入公共目录”会造成成倍的闪存读写放大；同时 Windows 接收端若混淆内核页缓存（Page Cache）写入与非易失介质刷盘（Persistence Barrier），在意外断电或系统崩溃后极易产生“元数据偏移超前于有效落盘数据”的静默文件损坏。
+3. **移动操作系统严格后台生命周期管控**：HarmonyOS NEXT 对退入后台且未持有合规长时任务的应用实施秒级冻结与套接字回收；常驻心跳保活既违背系统能效规范又易触发系统强杀，控制与数据协议必须原生顺应“前台活跃 / 后台按需保活 / 静默挂起与事件纪元补拉”的生命周期模型。
+4. **TLS/TCP 承载实时流媒体时的内核缓冲膨胀（Bufferbloat）**：无线空口带宽波动时，若编码端盲目向套接字推送视频帧，超出瓶颈带宽的字节会大量积压在操作系统内核 TCP 发送缓冲区中无法撤回，导致投屏端到端延迟在数秒内线性雪崩至数秒级。
 
-| 方案 | HarmonyOS NEXT ↔ 任意 Windows 11 | 双向大文件断点续传 | 屏幕投射 | 纯局域网免账号 | 免开发者调试模式 | 开源与可审计安全模型 |
+### 1.2 同类产品与开源方案定性对比（检索核实基线：2026-12）
+
+目前围绕 HarmonyOS NEXT 与 Windows 互联，市场上已存在官方同品牌方案、若干已上架华为应用市场的第三方跨端商业/闭源应用，以及主流跨平台开源工具。本文如实梳理各方案的能力边界与本项目的差异化定位：
+
+| 方案类别与代表产品 | HarmonyOS NEXT ↔ 任意品牌 Windows 11 | 双向大文件断点续传与崩溃恢复对账 | 实时屏幕投射 | 纯局域网直连且免云账号登录 | 免开启开发者 USB/无线调试 | 开源可审计协议、独立参考客户端与 OS 教学实验支撑 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 华为多屏协同 / 电脑管家 | 不支持非华为电脑 | 支持 | 支持 | 需同一华为账号 | 是 | 闭源商业软件 |
-| LocalSend | 未检索到 HarmonyOS NEXT 原生端 | 支持（其他平台） | 不支持 | 是 | 是 | 开源（MIT，单向自签 TLS） |
-| KDE Connect / 微软手机连接 | 不支持 HarmonyOS NEXT | 支持 | 部分 | 视方案而定 | 是 | KDE 开源 / 微软闭源 |
-| ToDesk（鸿蒙版） | 支持 | 支持 | 远程控制 | 否（需账号与云端信令/中转） | 是 | 闭源商业软件 |
-| 基于 `hdc` 的开源投屏工具 | 仅面向早期 OpenHarmony 或调试态 | 不支持 | 支持 | 是 | **否（强依赖开发者调试）** | 开源，无应用层配对鉴权 |
-| **鸿窗互联（本项目）** | **原生支持** | **支持（含掉电恢复与逐块校验）** | **支持（阶段 P4 无声投屏）** | **是** | **是** | **Apache-2.0 开源 + 带外配对与非对称持有证明** |
+| **华为多屏协同 / 电脑管家** | 仅限华为 PC（受硬件与分布式软总线绑定限制） | 支持 | 支持（含反向键鼠控制） | 需登录同一华为账号 | 是 | 闭源系统级商业组件 |
+| **第三方鸿蒙跨端互联应用**（如 **连接我的电脑 / HCW `com.hcw.mirror`**、**鸿联 HonLink**、**极光妙传**） | **支持**（已上架华为应用市场，面向任意 Windows 电脑提供传输或投屏能力） | 部分支持文件互传（未公开底层持久化屏障与掉电恢复协议） | HCW 等支持镜像/协同；极光妙传侧重互传 | 视具体应用功能与会员策略而定 | 是 | **闭源商业/免费应用**（未开源双端源码、未公开密码学线级协议与流控/崩溃验证基准） |
+| **ToDesk / 向日葵（鸿蒙版）** | 支持 | 支持 | 支持远程桌面 | **否**（依赖账号体系与公网信令/中转服务器） | 是 | 闭源商业远程控制软件 |
+| **LocalSend / KDE Connect** | 主流开源跨平台工具，**尚未提供或未完整覆盖 HarmonyOS NEXT 原生端投屏与硬件密钥架构** | 支持基础传输 | LocalSend 不支持投屏 | 是 | 是 | 开源（MIT / GPL），LocalSend 采用单向自签证书无双向挑战持有证明 |
+| **基于 `hdc` 的投屏工具** | 支持任意电脑 | 仅调试命令拷文件 | 支持 | 是 | **否（强依赖开发者模式与调试授权，高权限攻击面大）** | 部分开源，无应用层带外配对与设备级鉴权 |
+| **鸿窗互联（本项目）** | **原生支持**（HarmonyOS NEXT API 24/26 ↔ Windows 11） | **支持（最大 8 GiB，写透屏障 + 崩溃状态枚举 0 违例 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
 
-### 1.3 与鸿蒙分布式理念的定位关系
-鸿蒙分布式软总线解决了**同源操作系统设备**之间的自动发现、可信认证组网与分业务流传输。本项目**并非系统级软总线服务**，而是在**非同源异构操作系统（HarmonyOS NEXT 与 Windows 11）的应用层边界**上，使用标准开放协议（UDP 子网信标、TLS 1.3、HTTPS 分块流、WSS 控制与媒体流）结合双端原生安全与存储原语，实现“发现 → 带外认证 → 三平面分流传输”的同构工程闭环。
+> [!NOTE]
+> **本项目的核心定位**：本项目并非填补“商业软件功能空白”的简单工具复刻，而是面向操作系统设计赛构建一套**全栈开源、协议自足、安全与持久化不变式可形式化/枚举检验、性能与尾延迟可精确复现度量**的跨异构操作系统协同参考实现，并将研发过程中发现的真实系统网络栈跨 CA 连接复用缺陷（实验 E9）、文件系统持久化屏障崩溃枚举（实验 E3）与内核缓冲膨胀流控（实验 E8）转化为可单机复现的高校操作系统教学实验平台。
+
+### 1.3 与鸿蒙分布式架构的关系界定
+
+HarmonyOS 分布式软总线在**同源操作系统设备**之间提供内核与系统服务级的自动发现、可信组网及流式传输。**鸿窗互联不是系统级软总线替代品**，而是在**非同源操作系统（HarmonyOS NEXT 与 Windows 11）的用户态应用边界**上，完全基于开放传输标准（UDP 子网受限信标、TLS 1.3、HTTPS 分块流、WSS 控制与二进制媒体帧）与双端原生安全、存储、多媒体系统原语（鸿蒙 `HUKS`、`AssetStoreKit`、`RemoteCommunicationKit`、`CoreFileKit`、`BackgroundTasksKit`、`AVScreenCapture` + `AVCodec`；Windows `CNG/TPM 2.0`、`DPAPI`、`Kestrel TLS 1.3`、`Media Foundation`、SSE2 SIMD），实现“发现 → 带外双向认证 → 控制/数据/媒体三平面隔离协同”的完整系统闭环。
 
 ---
 
-## 2. 需求定义与非目标边界
+## 2. 需求定义与明确的非目标边界
 
-### 2.1 核心目标
-1. **信任可验证**：无公网 CA 条件下建立防局域网中间人（MITM）的设备级双向信任，网络全程不传输任何长期可重放明文密钥，支持跨宿主重启与 IP 变更免重扫恢复，以及任一端即时撤销。
-2. **可靠可验证**：最大 8 GiB 大文件双向分块断点续传，严格保证“先刷数据盘、后提交元数据”的崩溃一致性不变式，消除鸿蒙客户端沙箱双写与校验多遍重读。
-3. **实时可度量**：在用户显式系统授权下实现低延迟无声屏幕投射（阶段 P4），构建接收端确认驱动的在途帧拥塞反馈回路，并以跨设备时钟同步加 240fps 慢动作实拍交叉标定各跳延迟。
+### 2.1 核心系统目标
+1. **信任可验证（G1 / G2）**：在无公网 CA 的动态 IP 局域网中建立防主动中间人的双向设备信任；网络全程**零长期静态明文凭据传输**；解决客户端 HTTP 栈跨自定义 CA 连接复用隐患；支持跨电脑重启、跨 Wi-Fi 换 IP 免重新扫码自愈，以及任一端一键撤销即时生效。
+2. **持久与 I/O 可验证（G3 / G5）**：支持最大 `8 GiB` 大文件双向分块断点续传；Windows 接收端严格执行“先刷数据盘、后写透原子替换元数据”的崩溃一致性协议并通过状态枚举检验；HarmonyOS 下载端消除沙箱双写与校验多遍重读，达成 `1.0× 写 + 0.0× 额外磁盘重读`。
+3. **生命周期顺应与幂等消息（G6 / M2）**：零 `READ_PASTEBOARD` 隐私权限声明下通过 `PasteButton` 安全控件与系统分享 `ohos.want.action.sendData` 实现双向 64 KiB 幂等文本/链接与文件投递；后台无传输任务时主动挂起连接，回前台通过携带服务端纪元 `serverEpoch` 与字节预算分页的事件队列无损补拉。
+4. **低延迟实时可度量（G4 / M3）**：每次共享均经系统录屏隐私弹窗显式授权，基于 C++ NAPI 实现无声屏幕采集与硬件 TSVC H.264 编码、横竖屏旋转黑边剥离、接收端解码 `screen.ack` 驱动的在途帧拥塞窗口以及跨平面令牌桶限流。
 
 ### 2.2 明确排除的非目标（Non-Goals）
-- **不做电脑反向控制手机**：HarmonyOS NEXT 对第三方应用向其他应用注入全局触摸/键盘事件实施严格沙箱隔离，强行依赖 `hdc` 注入违背免开发者模式原则。
-- **不传输投屏音频**：聚焦演示与文档审阅场景；按 `AVScreenCapture` 接口约束配置内录参数后，音频缓冲在原生回调内直接释放，绝不编码或发往网络。
-- **不做无长时任务支撑的后台常驻推送唤醒**：顺应 HarmonyOS NEXT 后台冻结策略，无活跃传输或投屏退入后台时主动挂起控制连接，回前台后拉取同步，不引入公网 Push 云服务。
+- **不实现电脑端反向键鼠控制手机**：HarmonyOS NEXT 出于系统安全隔离，禁止普通第三方应用向其他应用或桌面注入全局触摸/键盘事件；借助 `hdc` 调试通道注入则违背“免开发者调试模式”的安全底线。
+- **不采集与传输投屏音频**：聚焦课堂演示、代码/文档审阅与移动应用展示场景；按鸿蒙 `AVScreenCapture` 与后台录屏保活约束配置音频结构后，麦克风显式关闭（`SetMicrophoneEnabled(false)`），内录音频缓冲在原生回调内直接丢弃释放，绝不编码或发往网络。
+- **不维持无长时任务支撑的后台常驻网络唤醒**：不接入第三方公网推送云，亦不采用违规后台保活黑科技；应用退至后台且无活跃文件传输或投屏时，主动断开控制 WebSocket 让应用自然接受系统挂起。
 
 ---
 
-## 3. 总体架构、线程模型与状态机
+## 3. 总体架构、线程并发模型与生命周期状态机
 
-### 3.1 对等三平面协议栈
-系统按延迟敏感度与带宽占用特征拆分为**控制平面**（`WSS /v1/control`）、**数据平面**（`HTTPS /v1/uploads`、`/v1/offers`、`/v1/messages`）和**媒体平面**（`WSS /v1/media/screen`），物理连接相互独立，防止大文件分块塞满内核 TCP 发送缓冲区拖慢控制信令与实时视频帧。
+### 3.1 对等三平面协议栈架构
 
-### 3.2 双端线程与并发模型
+为防止大文件分块塞满单条 TCP 连接的内核发送缓冲区（造成数百毫秒的应用层队头阻塞），系统在传输层将控制信令、批量文件/消息数据与实时屏幕媒体物理拆分为三个独立的 TLS 1.3 承载平面：
 
-| 端侧 | 执行上下文 / 线程 | 核心职责与并发约束 |
-| --- | --- | --- |
-| **HarmonyOS** | ArkUI 主线程 | 页面导航、控制通道状态机、轻量元数据串行队列（`DeviceSettingsStore.runExclusive`）；禁止同步阻塞整文件读写 |
-| **HarmonyOS** | 异步文件与网络 I/O（按需 `taskpool`） | `fileIo` 分块异步读写、`cryptoFramework` 流式增量哈希、`rcp.Session` 池化分块传输 |
-| **HarmonyOS** | 原生编码回调线程（阶段 P4） | 从 `AVCodec` 取出压缩码流封装 32 字节帧头入队；严禁在回调线程内阻塞或调用 `Flush/Stop/Destroy` |
-| **Windows** | Kestrel I/O 线程池 | 处理三个平面的 TLS 1.3 网络收发；`UploadStore` 在互斥锁外接收网络分块，`ShareStore` 通过引用计数租约无锁并发 `RandomAccess.ReadAsync` |
-| **Windows** | 专用媒体解码线程（阶段 P4） | 从有界通道消费 H.264 帧执行低延迟流式解码与 SIMD NV12→BGRA 转换（解码不可跳、呈现可跳） |
-| **Windows** | WinUI 3 UI 调度线程 | 设备审批弹窗、状态横幅节流刷新（500ms）、将最新解码帧提交至界面位图 |
+```mermaid
+flowchart TB
+    subgraph HMOS["HarmonyOS NEXT 客户端 (ArkTS + C++17 NAPI, API 24/26)"]
+        UI_H["ArkUI 界面与系统接入层<br/>Navigation 双页签 · ScanKit 扫码 · PasteButton 安全控件<br/>SystemShareBridge (sendData) · DocumentViewPicker (DOWNLOAD)"]
+        ENG_H["业务与流控引擎层<br/>UploadClient (采样续传/409自愈) · DownloadTask (直写.part+原子rename)<br/>MessageClient (异步互斥队列) · ScreenShareSession + libhcl_screen.so (Surface直通硬编+TSVC)"]
+        SEC_H["信任与会话隔离层<br/>DeviceKeyAuth (HUKS P-256 硬件签名 / AssetStore FIRST_UNLOCKED)<br/>TrustedDeviceSession (按 address:port|pin|caDer 隔离的 LRU rcp.Session 池)"]
+        LIFE_H["生命周期与发现层<br/>LanDiscovery (临时随机发现ID) · ControlChannelManager (入站串行链/单调时钟同步)<br/>BackgroundTransferService (dataTransfer + audioRecording 统一多模式保活)"]
+        UI_H --> ENG_H --> SEC_H --> LIFE_H
+    end
 
-### 3.3 核心生命周期状态机
+    subgraph WIN["Windows 11 桌面与宿主端 (.NET 10 + WinUI 3 + Media Foundation)"]
+        UI_W["WinUI 3 桌面交互层<br/>MainWindow (非跳动浮层通知/端口冲突一键换端口/二次确认弹窗)<br/>ScreenMirrorWindow (独立投屏窗/全屏快捷键/实时分跳指标 HUD)"]
+        ENG_W["存储、消息与媒体引擎层<br/>UploadStore (锁外流式I/O与哈希+写透屏障) · ShareStore (引用计数租约+RandomAccess无锁读)<br/>MessageStore + EventLogStore (serverEpoch纪元+128KiB字节分页) · StreamingH264Decoder + SSE2 SIMD"]
+        SEC_W["密码学身份与鉴权层<br/>ProbeIdentity (TPM 2.0 PCP / DPAPI 持久根CA + 固定叶私钥续期 + 孤儿CNG账本清扫)<br/>PairingSession + PairRequestStore (2分钟人工窗口+3次熔断) · DeviceSessionAuth (挑战/单次票据)"]
+        HOST_W["网络宿主与跨平面调度层<br/>Kestrel HTTPS/WSS (强制 TLS 1.3 · 单播物理网卡优先绑定)<br/>LanDiscoveryService · ControlChannelHub · ScreenMediaHub · TransferTrafficLimiter (令牌桶)"]
+        UI_W --> ENG_W --> SEC_W --> HOST_W
+    end
+
+    LIFE_H <==>|"控制平面: WSS /v1/control + UDP 45876 子网发现"| HOST_W
+    SEC_H <==>|"数据平面: HTTPS /v1/uploads · /v1/offers · /v1/messages · /v1/events"| HOST_W
+    ENG_H ===>|"媒体平面: WSS /v1/media/screen (32B 大端帧头 + Annex B / screen.ack)"| HOST_W
+```
+
+### 3.2 双端线程模型与关键锁序不变式
+
+| 端侧 | 线程 / 执行上下文 | 核心职责 | 并发控制与锁序约束 |
+| --- | --- | --- | --- |
+| **HarmonyOS** | ArkUI 主线程 | 页面渲染、控制通道状态机、配对交互与设置管理 | 严禁同步整文件哈希或阻塞式大缓冲读写；`DeviceSettingsStore`、`MessageClient` 采用模块级 Promise 异步互斥链串行化首选项读写；`ControlChannelManager` 对每台设备的入站帧通过 `deviceInboundChains` 严格串行落盘后再发 `message.ack` |
+| **HarmonyOS** | 异步 I/O 与加密协程 | `fileIo` 分块读写、`cryptoFramework` / `HUKS` 异步摘要与签名、`rcp.Session` 网络请求 | `UploadDraftStore` 按 `deviceId` 分槽隔离续传草稿；`BackgroundTransferService` 聚合计算当前所需的长时任务模式集合并监听系统 `continuousTaskCancel` 事件 |
+| **HarmonyOS** | C++ `AVCodec` 原生编码回调线程 | `OnNeedOutputBuffer` 提取硬件编码 H.264 码流、检测有效内容包络、封装 32B 帧头并通过 `napi_threadsafe_function` 投递至 ArkTS | **铁律**：回调线程内零睡眠、零网络 I/O，且绝不在回调线程内直接调用 `OH_VideoEncoder_Flush/Stop/Destroy`（统一投递至独立清理线程执行，防止编解码器内部互斥锁自死锁） |
+| **Windows** | Kestrel 异步 I/O 线程池 | 并发处理三个平面的 HTTPS 请求与 WSS 帧 | **严格单向锁序**：涉及设备信任表与会话表联动时（如撤销设备或验签），一律先在 `DeviceStore` 锁外完成快照或严格遵循 `DeviceStore → DeviceSessionAuth` 单向调用，**严禁在持有 `DeviceSessionAuth._gate` 期间反向调用 `DeviceStore`**（根除交叉死锁） |
+| **Windows** | 存储引擎异步状态机 | `UploadStore` 分块落盘与 `ShareStore` 分块读取 | `UploadStore._gate` 仅保护微秒级内存元数据转换；网络请求体读取、断点续传前缀哈希重建与 `CompleteAsync` 全文件复核均在释放 `_gate` 后于锁外流式执行，并由单记录 `IsBusy` 标志阻止同一上传并发重入；`ShareStore` 仅在入口短暂加锁递增读者引用计数，底层 `RandomAccess.ReadAsync` 全程无锁并发 |
+| **Windows** | 专用媒体解码线程与 WinUI UI 线程 | 有界通道消费 H.264 访问单元执行 MFT 解码与 SIMD `NV12→BGRA` 转换，UI 线程渲染最新帧 | 解码线程遵循**“H.264 参考链解码不可跳、UI 位图呈现可跳最新帧”**原则；`DiagnosticsHostService` 停止宿主时采用局部变量快照释放，杜绝 UI 轮询与停止操作并发空引用 |
+
+### 3.3 连接生命周期状态机
 
 ```mermaid
 stateDiagram-v2
     [*] --> 未配对
-    未配对 --> 待双端确认: 扫码(202 Pending) / 免扫码(SAS Commit-Reveal)
-    待双端确认 --> 已配对离线: 操作员允许 + 手机核对确认并落盘信任锚
-    待双端确认 --> 未配对: 拒绝 / 60-120s 超时
-    已配对离线 --> 连接中: 自动连接策略触发 / 手动连接 / 信标唤醒
-    连接中 --> 前台在线: 单次 wsTicket 升级 + hello.serverProof 钉扎验签通过
-    连接中 --> 需重新配对: HTTP 401(保留记录置 needsRepairing)
-    前台在线 --> 后台挂起: 退至后台且无活跃文件传输/投屏(主动断连)
-    后台挂起 --> 连接中: 回到前台自动恢复
-    前台在线 --> 手动已断开: 用户点击断开(抑制自动重连与唤醒)
-    手动已断开 --> 连接中: 用户点击手动连接
-    前台在线 --> 需重新配对: 收到服务端 revoked 帧
-    需重新配对 --> 未配对: 用户确认移除记录或重新配对覆盖
+    未配对 --> 待双端确认: 扫码兑付(202 Pending) / 免扫码窗口开启下提交 SAS Commit-Reveal
+    待双端确认 --> 已配对离线: 电脑操作员允许 + 手机校验落盘(HUKS公钥 + Asset FIRST_UNLOCKED)
+    待双端确认 --> 未配对: 拒绝 / 超时 / 连续3次异常触发配对窗口熔断
+    已配对离线 --> 连接中: 自动重连策略 / 用户手动点击连接 / 同CA+PIN信标换IP自愈
+    连接中 --> 前台在线: 双向P-256挑战换取单次wsTicket + hello.serverProof钉扎验签通过
+    连接中 --> 挑战重试: HTTP 409 challenge_expired (时钟跳变/弱网超时，自动重新申请挑战)
+    挑战重试 --> 连接中: 立即重发起新挑战
+    连接中 --> 需重新配对: HTTP 401 unauthorized (仅标记needsRepairing，绝不清空用户待发消息队列)
+    前台在线 --> 后台挂起: 退至后台且无活跃上传/下载/投屏(主动关闭WSS释放系统资源)
+    后台挂起 --> 连接中: 回到前台自动重连 + 校验serverEpoch分页补拉离线事件
+    前台在线 --> 手动已断开: 用户点击断开连接(抑制自动重连与信标唤醒)
+    手动已断开 --> 连接中: 用户点击连接
+    前台在线 --> 需重新配对: 收到服务端 revoked 控制帧或 HTTP 401
+    需重新配对 --> 未配对: 用户二次确认删除配对记录或重新扫码覆盖
 ```
 
 ---
 
 ## 4. 信任模型与 STRIDE 威胁分析
 
-本文将安全模型严格界定为**“带外认证的设备级双向信任与非对称持有证明”**（不使用不符合 NIST SP 800-207 定义的“零信任”或弱于带外核验的“TOFU”表述）。
+本系统的安全模型界定为**“带外认证的设备级双向信任与非对称持有证明（Out-of-Band Authenticated Mutual Device Trust with Asymmetric Proof-of-Possession）”**。
 
-| STRIDE 威胁类别 | 局域网攻击者能力假设 | 本系统防护机制 |
+### 4.1 STRIDE 威胁建模与防护矩阵
+
+| STRIDE 类别 | 局域网攻击者能力与攻击场景 | 本系统的纵深防御机制 |
 | --- | --- | --- |
-| **S（身份伪造）** | 同一 Wi-Fi 下伪造电脑信标或冒充已配对手机 | TLS 1.3 专属根 CA + 叶公钥 `spkiSha256` 钉扎；免扫码配对经 Commit-Reveal 6 位 SAS 绑定双方公钥；手机每次会话以 ECDSA P-256 私钥签名双向随机数挑战 |
-| **T（数据篡改）** | 篡改传输中的分块或伪造分享文件 | 全平面 TLS 1.3 加密认证；应用层分块 `chunkSha256` 逐块校验 + 整文件流式 SHA-256 端到端校验；源文件本地被改即时触发 `410 offer_gone` |
-| **R（抵赖与抢配）** | 旁人偷拍电脑屏幕二维码在 2 分钟内抢先兑付 | 二维码邀请单次消费且默认进入 `202 Accepted` 待审批队列，WinUI 展示请求手机名称与 IP，须本机操作员点击允许后才写入信任表 |
-| **I（信息泄露）** | 嗅探网络报文、扫描手机长期标识或窃取应用沙箱普通文件 | 网络零长期明文凭据；手机停止周期广播且仅用临时随机发现 ID；私钥与机密材料隔离存放于 HarmonyOS `AssetStoreKit`（阶段 P2 升级至 HUKS 硬件不可导出） |
-| **D（拒绝服务）** | 伪造 `hcl_bye` 秒删设备、高频信标撑爆内存、慢速上传卡死服务 | 移除未认证 `hcl_bye`；发现表硬限 32 条与单 IP 配额；挑战与配对接口按 IP 限流；`UploadStore` 锁外读取网络流，控制广播设 3 秒单连接超时 |
-| **E（权限提升与落盘执行）** | 投递含路径穿越的文件名或诱使 Windows 直接静默执行外来程序 | 严格过滤路径分隔符、控制字符与 `CON/AUX` 等保留设备名；落盘 `inbox/` 自动写入 `:Zone.Identifier`（`ZoneId=3`）激活 SmartScreen |
+| **S — 身份伪造（Spoofing）** | ① 同一 Wi-Fi 下伪造电脑 UDP 信标诱导手机连入恶意服务端；<br/>② 冒充已配对手机访问上传/下载/消息接口；<br/>③ **旁人近距离偷拍电脑屏幕上的配对二维码并抢先发起扫码兑付** | ① 客户端仅信任配对锚定的专属 `caDer` + 服务端固定叶公钥 `spkiSha256` 双重钉扎，且 `/v1/control` 首帧必须通过服务端私钥签名 `serverProof` 校验；<br/>② 网络全程不传输长期静态凭据，每次会话由手机使用 ECDSA P-256 私钥签名绑定了 `serverPin` 的双向随机数挑战；<br/>③ **二维码邀请单次即焚且强制进入 `202 Accepted` 待人工二次确认态**，电脑弹窗显式展示请求手机名称与来源 IP，须电脑前本人点击「允许此设备配对」后方才签发信任（批准后二维码弹窗自动关闭） |
+| **T — 数据篡改（Tampering）** | ① 局域网链路层篡改传输字节；<br/>② 反向分享期间本地源文件被意外或恶意改写导致手机拼出脏文件 | ① 全平面强制 **TLS 1.3**（AEAD 加密认证），拒绝 TLS 1.2 及明文回退；<br/>② 上传携带单块 `X-Chunk-Sha256`（不匹配返回 `422` 且偏移零前移）+ 整文件流式 SHA-256 落盘复核；反向分享预计算全块哈希清单，文件大小或最后修改时间一旦变动立即退役句柄返回 `410 offer_gone` |
+| **R — 抵赖（Repudiation）** | 未经授权的配对尝试、设备撤销或异常爆破发生后缺乏本地可核查状态记录 | 电脑端对每次扫码审批（含请求设备名与远端 IP）、免扫码 SAS 审批、配对窗口异常熔断原因及设备授权撤销均在界面状态通知与持久化设备信任账本（`pairedAtUtc`、`lastSeenUtc`、`lastKnownIp`、`keyTier`）中留存确定性本地审计记录 |
+| **I — 信息泄露（Information Disclosure）** | ① 被动嗅探局域网广播追踪手机长期身份；<br/>② 窃取应用普通沙箱文件提取设备凭证；<br/>③ 投屏期间手机切换到密码输入等敏感窗口导致画面外泄 | ① 手机端**不进行周期性 UDP 广播**，仅在用户主动扫描时使用内存级会话随机 `instanceId`；电脑端在 Windows NLA 识别为“公用网络”时默认抑制自动广播并发出防火墙风险提示；<br/>② 手机私钥优先存于 **HUKS 硬件 TEE**（不可导出），配对资产存入 `AssetStoreKit`（`DEVICE_FIRST_UNLOCKED`）；Windows 根 CA 优先存于 **TPM 2.0 PCP** 或 **DPAPI** 加密文件；普通界面隐藏原始 44 位 Base64 公钥指纹与内部设备 ID；<br/>③ 投屏监测系统隐私窗口状态，触发时实时下发 `screen.privacy` 启用桌面端毛玻璃遮罩，结束共享后立即清空帧缓冲不留残影 |
+| **D — 拒绝服务（Denial of Service）** | ① 伪造未认证离线报文驱逐在线设备；<br/>② 洪泛免扫码配对请求或未消费认证挑战撑爆内存；<br/>③ 建立极慢速 HTTP 上传流占死全局存储锁 | ① 协议废除任何未认证离线通知，发现表设 32 条硬上限与单源 IP 配额；<br/>② **免扫码配对默认关闭**，需电脑端人工开启 **2 分钟限时安全窗口**，待处理请求硬限 64 条、单 IP 限速，且**连续 3 次异常尝试（被拒 / 承诺不匹配 / 超时未揭示）立即自动熔断关闭窗口**；挑战接口限制单源 IP 最多 16 个未消费挑战（超出返回 `429`）；<br/>③ `UploadStore` 在全局锁外接收网络流与计算大文件哈希，控制广播单连接设 3 秒发送超时 |
+| **E — 权限提升（Elevation of Privilege）** | 构造 `../../` 或 `CON/NUL` 恶意文件名穿越写入系统目录，或诱骗 Windows 用户双击静默运行外来可执行文件 | `UploadStore.IsSafeFileName` 严格拦截路径分隔符、控制字符、尾随点/空格及全部 DOS 保留设备名，重名自动编号消解；所有落盘 `inbox/` 的文件自动写入 NTFS `:Zone.Identifier`（`ZoneId=3`）激活 Windows SmartScreen 防护 |
 
-> **明确声明的信任边界外风险**：Windows 同一登录用户会话内已获得同等权限的本地恶意进程（可调用当前用户 DPAPI / 内存读取）不在应用层软件防护范围内。
-
----
-
-## 5. 协议规范总览
-
-完整线级报文格式、状态码与错误处理契约由 `protocol/` 目录下的自足分册定义：
-- [protocol/README.md](../protocol/README.md)：三平面划分与 M0 诊断探针
-- [protocol/pairing-and-auth.md](../protocol/pairing-and-auth.md)：二维码二次审批、Commit-Reveal SAS 与 ECDSA P-256 挑战认证
-- [protocol/discovery-and-control.md](../protocol/discovery-and-control.md)：单子网发现、换地址自愈与生命周期控制通道
-- [protocol/resumable-upload.md](../protocol/resumable-upload.md)：锁外流式可恢复上传与掉电恢复
-- [protocol/reverse-transfer.md](../protocol/reverse-transfer.md)：无锁并发反向分享与鸿蒙 `DOWNLOAD` 模式直写原子保存
-- [protocol/messages.md](../protocol/messages.md)：双向幂等文本/链接直传、有界离线待发队列与电脑→手机离线补拉
+### 4.2 诚实声明的安全边界与当前局限
+1. **同用户会话本地特权边界**：Windows 同一登录用户会话内已获得同等用户权限的本地恶意进程（可直接调用当前用户 DPAPI 解密或读取进程内存）属于操作系统本地用户态隔离边界之外，不在应用层防护声明范围内。
+2. **客户端密钥档位自报属性**：手机在配对请求中上报的 `clientKeyTier`（`huks` 或 `software`）当前未附带硬件远程证书链证明（Key Attestation）。服务端将其作为诊断与界面诚实展示标签（WinUI 显式标注为 `手机上报：HUKS 硬件密钥`），**绝不将其作为放宽权限或绕过挑战验签的授权依据**。
+3. **Windows 叶证书 CNG 容器生命周期**：因 Windows 11 `Schannel` TLS 1.3 运行在独立的 `lsass.exe` 系统进程中，Kestrel 服务端叶证书无法使用纯内存 `EphemeralKeySet`，因此采用 `UserKeySet` 命名容器并在证书轮换与宿主正常退出（`Dispose`）时显式调用 `CngKey.Delete()` 删除；针对进程掉电或被强杀的极端情况，`ProbeIdentity` 通过 `active-leaf-cng.txt` 持久账本在下次启动时自动清扫上次遗留的孤儿软件容器。
 
 ---
 
-## 6. 关键系统设计与鸿蒙特性优化
+## 5. 跨系统通信协议规范体系
 
-### 6.1 信任域隔离会话池（G1）
-- **问题背景**：前期联调记录表明，进程级共享连接池在动态切换自定义 `caData` 时存在跨信任配置复用风险（详见阶段 P1 专项复现报告 `docs/findings/trust-context-reuse.md`）；而早期“每分块新建并销毁 `rcp.Session`”的方式在 1 GiB 传输中引入 512–1024 次重复 TCP + TLS 1.3 握手。
-- **实现机制**：`PairingConnection.ets` 以完整信任域 `address:port|pin|caDer` 为键构建容量上限为 4 的 LRU `rcp.Session` 连接池；由于 HarmonyOS `rcp.Request.configuration` 采用整块替换语义，每次请求在复用底层 TLS 1.3 连接的同时显式携带该信任域专属的 `remoteValidation` 与 `certificatePinning` 配置，发生任何传输/TLS 异常或切换配对时立即驱逐关闭对应会话。
+完整的线级报文结构、字段约束、状态码矩阵与跨端共享密码学测试向量定义于仓库 [`protocol/`](../protocol/) 目录：
 
-### 6.2 双端硬件信任根与非对称持有证明（G2）
-- **手机侧 HUKS 硬件不可导出密钥**：`DeviceKeyAuth.ets` 优先调用 `@kit.UniversalKeystoreKit`（HUKS）在 TEE 安全环境内生成不可导出的 ECDSA P-256 密钥对（`HUKS_STORAGE_ONLY_USED_IN_HUKS`），配对时提交 X.509 SPKI DER（91 字节）并纳入 SAS 摘要，每次会话在硬件安全环境内对双向随机数挑战执行 ASN.1 DER 签名换取 30 分钟内存令牌与 30 秒单次即焚 `wsTicket`（不支持 HUKS 的环境平滑降级至 `AssetStoreKit` 软件密钥，双端登记并展示 `clientKeyTier`）。
-- **电脑侧 TPM 2.0 / DPAPI 根密钥分层**：`ProbeIdentity.cs` 在全新安装时优先通过 `Microsoft Platform Crypto Provider` 在 TPM 2.0 芯片内生成不可导出的 ECDSA P-256 根 CA 私钥（`serverKeyTier = tpm2`），不可用时自动回退至 DPAPI 加密持久化的用户密钥库（`dpapi`）；叶证书轮换与释放时显式清理 CNG 容器，实测 `%APPDATA%\Microsoft\Crypto\Keys` 零孤儿文件泄漏。
-
-### 6.3 存储崩溃一致性与枚举验证（G3）
-- **写透预写序列**：`UploadStore.cs` 实现“预分配 `PreallocationSize` → 锁外缓冲网络块与单遍 `X-Chunk-Sha256` 校验 → 写长句柄 `ActiveStream` → `Flush(true)` 刷数据盘 → `WriteThrough` 写 `meta.json.tmp` 并 `Flush(true)` → `MoveFileExW(MOVEFILE_WRITE_THROUGH)` 原子替换 `meta.json`”，支持可调检查点间隔 `commitIntervalChunks`、按 `deviceId` 隔离续传、7 天过期清理及 `inbox/` SHA-256 复核。
-- **ALICE 风格崩溃状态枚举验证**：抽象 `IStorageFileSystem` 记录磁盘操作轨迹，`CrashStateEnumerator` 穷举掉电瞬间未落盘操作的全部合法重排子集；实测正常实现在 35/29 个崩溃状态下 **0 违例**，而“省去数据 `fsync`”“省去元数据 `fsync`”“非原子直接覆写元数据”三种错误变异均被 100% 检出违例反例（详见 [docs/benchmarks/p2-e1-e3.md](benchmarks/p2-e1-e3.md)）。
-
-### 6.4 面向鸿蒙存储栈的零冗余下载与采样续传（G5）
-- **实现机制**：`DownloadTask.ets` 利用 HarmonyOS `DocumentPickerMode.DOWNLOAD` 获取公共下载目录下的应用专属持久化目录，分块直写同目录隐藏 `.part` 文件，在内存中同步完成逐块 `chunkSha256` 校验与整文件流式 `SHA-256` 累加，`fsync` 后直接执行同文件系统原子 `fileIo.rename`。正常路径下将 1 GiB 下载的磁盘 I/O 从“2 GiB 写 + 3 GiB 读”降至“1 GiB 写 + 0 额外读”。
-
-### 6.5 顺应鸿蒙后台管控的生命周期与双向幂等文本/系统分享（G6 & M2）
-- **前后台连接管控与传输长时任务**：无活跃任务退至后台（`onBackground` / `onPageHide`）时主动挂起控制通道避免无效保活耗电；当存在活跃上传或下载时，`BackgroundTransferService.ets` 以引用计数持有 `BackgroundMode.DATA_TRANSFER` 长时任务并以 800ms 节流刷新系统进度通知，防止 2 秒后台冻结中断传输，任务归零若仍在后台则自动补执行挂起。
-- **每设备事件队列补拉与微秒级时钟同步**：服务端 `EventLogStore` 为每台已配对设备维护独立单调递增 `seq` 的有界事件队列（256 条/设备），支持 `GET /v1/events?after=<seq>` 补拉后台挂起期间错过的 `offer_changed` 与 `message.new` 事件，配合双层 `eventId` 去重与服务端重启游标自愈；控制通道每 5s 执行微秒级四时间戳 `clock.sync` 交换，维护最近 8 个样本的最小 RTT 时钟偏移快照。
-- **零剪贴板权限的双向幂等消息与系统分享**：保持 `module.json5` 零 `READ_PASTEBOARD` 权限声明，通过 `PasteButton` 安全控件与 `ohos.want.action.sendData` 系统分享 `skills`（同时覆盖冷启动 `onCreate` 与热启动 `onNewWant`）接收最大 64 KiB 的文本/链接或单文件；`POST /v1/messages` 按 `(deviceId, requestId)` 幂等落盘并弹出桌面与系统 Toast 通知，断网时自动转入首选项有界待发队列并在重连后自动幂等冲刷，电脑→手机发送亦支持实时横幅、离线补拉与 `message.ack` 送达回执。
-
-### 6.6 低延迟无声投屏与接收端 ACK 驱动在途帧控制（G4，阶段 P1 预研 / P4 落地）
-- 阶段 P1 完成真机 `AVScreenCapture` + `AVCodec` H.264 硬编与后台保活实测后，阶段 P4 落地 32 字节大端媒体帧头、接收端解码确认驱动的在途帧窗口（0–3 级降级）、跨平面令牌桶限速、Windows 流式解码渲染与实时指标 HUD。
+1. **[协议总览与三平面架构（`protocol/README.md`）](../protocol/README.md)**：端口分配、TLS 1.3 密码套件约束与 M0 连通性探针。
+2. **[设备配对与非对称挑战认证（`protocol/pairing-and-auth.md`）](../protocol/pairing-and-auth.md)**：`hcl://pair/v1` 二维码人工审批流、2 分钟限时窗口下的 Commit-Reveal 6 位 SAS 免扫码配对、双向 P-256 挑战转录二进制布局、`409 challenge_expired` 与 `401` 解耦语义。
+3. **[局域网发现与生命周期控制通道（`protocol/discovery-and-control.md`）](../protocol/discovery-and-control.md)**：UDP `45876` 单子网信标、同根 CA+PIN 换 IP 自愈、`/v1/control` 握手 `serverProof` 验签、单调时钟 RTT 测量与收敛降频、`serverEpoch` 事件纪元与 `128 KiB` UTF-8 字节预算分页（`hasMore`）。
+4. **[可恢复分块上传与崩溃一致性（`protocol/resumable-upload.md`）](../protocol/resumable-upload.md)**：1 MiB 分块对齐、单块 `X-Chunk-Sha256`、`409 activeUploadId` 孤儿冲突自愈、30 分钟静默超时自动接管与掉电恢复不变式。
+5. **[单文件反向分享与零冗余下载（`protocol/reverse-transfer.md`）](../protocol/reverse-transfer.md)**：自适应分块大小（1–4 MiB）、源文件变更即时 `410` 失效与客户端同目录 `.part` 原子保存契约。
+6. **[双向幂等文本/链接消息与系统分享（`protocol/messages.md`）](../protocol/messages.md)**：64 KiB UTF-8 载荷上限、`(deviceId, requestId)` 幂等去重、离线待发队列与 `message.ack` 送达确认顺序。
+7. **[低延迟无声屏幕投射与拥塞控制（`protocol/media.md`）](../protocol/media.md)**：32 字节大端二进制媒体帧头（魔数 `'H','L'`、微秒采集/编码时间戳、宽高、旋转角、TSVC 时域层号、降级等级）与 `screen.ack` 反馈流控协议。
+8. **[跨端共享固定测试向量（`protocol/test-vectors/auth-and-sas-v1.json`）](../protocol/test-vectors/auth-and-sas-v1.json)**：由 Windows `xUnit` 测试套件与 HarmonyOS `ProtocolVectorSelfTest.ets` 双向逐字节核验，确保 SAS 计算、ECDSA P-256 DER 签名和 32 字节帧头编码跨语言零偏差。
 
 ---
 
-## 7. 测量方法学与实验结果（随阶段 P1–P5 实测填入）
+## 6. 核心子系统实现详解与鸿蒙特性深度利用
 
-测量铁律：所有指标均在真实硬件上至少重复 5 次（报告均值与标准差；延迟报告 P50/P95/P99 及 240fps 慢动作“玻璃到玻璃”中位数与范围），原始数据与复现脚本归档于 `docs/benchmarks/`。
+### 6.1 信任域隔离会话池与真机网络栈缺陷规避（G1）
 
-- **E1–E11 实验结果占位**：【待阶段 P1–P5 实测完成后按真实数据填入】
+在阶段 P1 的真机预研（实验 E9，详见 [`docs/findings/trust-context-reuse.md`](findings/trust-context-reuse.md)）中，我们通过服务端 TLS 层前挂载的 `ProbeConnectionTracker` 实证发现：HarmonyOS `@kit.NetworkKit` 的 `http` 模块底层共享 `curl_multi` 连接池在挑选 Keep-Alive 空闲连接时未将 `HttpRequestOptions.caData` 纳入连接池隔离键——当手机先用正确 `CA_A` 访问某 `(host, port)` 后，紧接着用完全错误的 `CA_B` 甚至附加 `Connection: close` 请求同一地址时，仍会直接命中池中旧 TLS 连接并以 `7~12 ms`（`tcpConnections` 增量为 `0`）误返回 `200 OK`。
+
+针对这一操作系统网络栈实证特性，[`TrustedDeviceSession.ets`](../harmonyos/entry/src/main/ets/pairing/TrustedDeviceSession.ets) 与 [`PairingConnection.ets`](../harmonyos/entry/src/main/ets/pairing/PairingConnection.ets) 实施了三层隔离设计：
+1. **废弃散装 `http.createHttp()` 直连**，统一采用 `@kit.RemoteCommunicationKit` 的 `rcp.Session`，以完整信任域四元组 `address:port|spkiPin|caDerSha256` 作为唯一池化键（LRU 容量上限 4）；
+2. **显式重申每请求安全配置**：规避 `rcp.Request.configuration` 整块替换会话级 `security` 配置的陷阱，在每次请求上显式绑定专属 `remoteValidation`（`CA PEM`）、`certificatePinning`（`SHA-256 SPKI Pin`）与 `proxy: 'no-proxy'`；
+3. **变更即焚生命周期**：一旦配对覆盖、主动断开、收到 `401/403` 或发生任何 TLS 传输错误，立即调用 `session.close()` 彻底销毁底层连接池。
+
+### 6.2 双端硬件信任根与免扫码窗口熔断保护（G2）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as 用户 (双端肉眼比对)
+    participant HM as HarmonyOS (HUKS TEE + AssetStore)
+    participant Win as Windows 11 (TPM 2.0 / DPAPI + WinUI 3)
+    Win->>Win: 用户点击「开启 2 分钟免扫码配对窗口」(默认关闭)
+    HM->>HM: HUKS TEE 内生成不可导出 ECDSA P-256 密钥对，生成随机 Np
+    HM->>Win: POST /v1/pair/requests (clientInstanceId, SPKI公钥, Commit=SHA256(Np))
+    Win-->>HM: 202 Accepted (requestId, Ns, caDer, serverSpkiPin)
+    HM->>Win: POST /v1/pair/requests/{id}/reveal (揭示 Np)
+    Win->>Win: 恒定时间核验 SHA256(Np)==Commit (失败计入异常计数，满3次立即熔断关窗)
+    HM->>User: 独立计算并展示 6 位 SAS 码
+    Win->>User: 独立计算并展示 6 位 SAS 码 + 请求设备名与 IP
+    User->>Win: 核对一致后点击「允许配对」
+    User->>HM: 点击「验证码一致，确认保存」
+    HM->>HM: 写入 AssetStore (DEVICE_FIRST_UNLOCKED，支持首次解锁后锁屏续传)
+```
+
+- **手机端（[`DeviceKeyAuth.ets`](../harmonyos/entry/src/main/ets/pairing/DeviceKeyAuth.ets)、[`PairingAsset.ets`](../harmonyos/entry/src/main/ets/pairing/PairingAsset.ets)）**：优先通过 `@kit.UniversalKeystoreKit` 在 TEE 内生成 `HUKS_STORAGE_ONLY_USED_IN_HUKS` 级别的 ECDSA P-256 密钥对；配对元数据与软件回退凭据设置 `asset.Accessibility.DEVICE_FIRST_UNLOCKED`，解决用户开启长时大文件上传后手机自动息屏锁屏导致无法续签会话令牌的问题。
+- **电脑端（[`ProbeIdentity.cs`](../windows/HongChuangLink.Core/ProbeIdentity.cs)、[`PairRequestStore.cs`](../windows/HongChuangLink.Host/PairRequestStore.cs)）**：全新状态目录优先通过 `Microsoft Platform Crypto Provider` 在 TPM 2.0 硬件内生成不可导出根 CA 私钥（`tpm2`），无 TPM 环境自动回退至当前用户 DPAPI 保护的加密根证书（`dpapi`），并在回退跨整秒边界时自动刷新时间并夹取叶证书 `NotBefore >= issuer.NotBefore`；服务端固定叶证书公钥（SPKI PIN 恒定）并按 12 小时有效期提前 1 小时热续签，手机无需重新配对即可跨天无缝重连。
+
+### 6.3 写透持久化屏障、锁外流式哈希与受 ALICE 启发的崩溃枚举（G3）
+
+在 [`UploadStore.cs`](../windows/HongChuangLink.Host/UploadStore.cs) 中，为同时兼顾高并发响应性、大文件低内存开销与掉电数据零损坏：
+1. **锁外重 I/O 与 `IsBusy` 细粒度互斥**：全局异步锁 `_gate` 仅在校验偏移与切换内存状态时短暂持有；分块网络流读取（租用 `ArrayPool<byte>.Shared`）、单块 `X-Chunk-Sha256` 校验、跨重启断点续传时的历史前缀流式哈希重建、以及 `CompleteAsync` 落盘文件复核**全部移出全局锁外执行**，仅通过当前记录的 `IsBusy` 布尔锁防止同一 `uploadId` 并发修改，从而保证单个慢速弱网上传或数 GiB 文件校验绝不阻塞其他控制与消息操作。
+2. **检查点批处理写透屏障**：持久化宿主默认每 `8` 个分块（`8 MiB`）或到达文件末尾时执行一次强持久化屏障——先对 `PreallocationSize` 预分配的 `data.part` 调用 `Flush(flushToDisk: true)`，再以 `FileOptions.WriteThrough` 写出 `meta.json.tmp` 并刷盘，最后通过 P/Invoke `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 同卷原子替换 `meta.json`。
+3. **启动 `O(1)` 恢复与全周期垃圾回收**：`Recover()` 对已处于 `completed` 状态的记录仅做 `O(1)` 目标文件存在性与长度核对（免除启动重读收件箱历史大文件），对 `receiving` 记录截断或回退至安全持久偏移，对全状态超 `7` 天的历史上传目录自动物理清理，并对静默超 `30` 分钟的陈旧活动任务支持自动接管或通过 `409 activeUploadId` 引导客户端幂等清理重试。
+4. **生产零污染的外部装饰器崩溃状态枚举（[`CrashStateEnumerator.cs`](../windows/HongChuangLink.Host/CrashStateEnumerator.cs)）**：生产代码不含任何测试变异分支；枚举器通过 `SimulatedStorageFileSystem` 记录持久化屏障间的底层写操作，穷举未刷盘操作子集重排、512 字节单扇区撕裂、取消路径与二次恢复崩溃，并通过外部 `MutatingStorageFileSystem` 注入三类违规反模式验证检出能力。
+
+### 6.4 面向鸿蒙存储栈的零冗余下载与边缘采样续传（G5）
+
+- **下载侧零冗余直写（[`DownloadTask.ets`](../harmonyos/entry/src/main/ets/download/DownloadTask.ets)）**：调用 `DocumentPickerMode.DOWNLOAD` 获取公共下载目录下的应用专属持久化目录，网络分块在内存中单遍完成 `chunkSha256` 校验与全文件流式 `SHA-256` 累加后直接写入同目录隐藏 `.part` 文件，`fsync` 后同目录原子 `fileIo.rename`，将磁盘物理读写从传统沙箱方案的 `2× 写 + 3× 读` 降至 **`1× 写 + 0× 额外读`**。
+- **上传侧边缘采样快速续传（[`UploadFile.ets`](../harmonyos/entry/src/main/ets/upload/UploadFile.ets)）**：通过 `fileShare.persistPermission` 持久化源文件只读授权；草稿保存文件大小、修改时间及首尾各 `64 KiB` 边缘采样 SHA-256 指纹，网络闪断续传时无需把数 GiB 源文件从头重读一遍即可在毫秒级确认源文件未被替换。
+
+### 6.5 生命周期感知控制通道、事件纪元分页与双向无权限消息（G6 / M2）
+
+- **统一多模式长时任务协调（[`BackgroundTransferService.ets`](../harmonyos/entry/src/main/ets/services/BackgroundTransferService.ets)）**：统一汇总当前活跃的文件传输（需 `dataTransfer`）与屏幕共享（需 `audioRecording`）状态，调用支持 `bgModes: string[]` 数组的 API 12+ 接口动态申请或更新系统长时任务，并订阅 `continuousTaskCancel` 事件——一旦用户在系统通知栏手动终止保活，立即优雅停止采集或安全挂起传输草稿。
+- **事件纪元 `serverEpoch` 与 `128 KiB` UTF-8 字节预算分页（[`EventLogStore.cs`](../windows/HongChuangLink.Host/EventLogStore.cs)、[`MessageStore.cs`](../windows/HongChuangLink.Host/MessageStore.cs)）**：服务端每次启动生成随机 128-bit `serverEpoch`，并调用 `MessageStore.ListUndeliveredOutbound()` 将上次停机前尚未收到手机 `message.ack` 的离线消息自动重挂入新事件队列；手机回前台补拉 `/v1/events?after=<seq>` 时，若发现 `serverEpoch` 变化则自动将本地游标归零重拉，单页响应按累计 `128 KiB` UTF-8 字节预算截断并置 `hasMore = true`（客户端最多连续翻 32 页），兼顾超大 64 KiB 剪贴板文本不撑爆单次 JSON 解析内存与跨宿主重启零消息丢失。
+- **单调时钟同步收敛**：控制通道采用 `systemDateTime.getUptime(STARTUP)` 单调运行时间计算微秒级四时间戳 RTT，彻底免疫系统壁钟 NTP 跳变；攒满 8 个有效样本收敛后自动从 `5s` 降频至 `60s` 低功耗巡检。
+
+### 6.6 原生无声投屏、横竖屏黑边剥离与接收端 ACK 在途帧流控（G4 / M3）
+
+- **采集—硬编 Surface 直通管线（[`screen_stream_napi.cpp`](../harmonyos/entry/src/main/cpp/screen_stream_napi.cpp)）**：C++17 NAPI 模块配置 `OH_VideoEncoder`（H.264/AVC，`AV_PIXEL_FORMAT_SURFACE_FORMAT`，优先开启硬件 `VIDEO_ENCODER_TEMPORAL_SCALABILITY` 时域分层），通过 `OH_VideoEncoder_GetSurface` 将生产者 `OHNativeWindow*` 直连 `OH_AVScreenCapture_StartScreenCaptureWithSurface`，**消除采集侧 CPU 像素拷贝**；原生回调封装 32 字节大端媒体帧头后经线程安全队列交由 ArkTS WSS 通道发送。
+- **横竖屏自适应与居中信箱黑边剥离**：针对手机横屏切换时系统虚拟显示画布旋转或产生四周黑边的问题，采集与解码管线协同探测有效非黑像素包络并经连续稳定帧防抖后平滑重配编码/渲染视口尺寸，根治横竖屏切换断流与画面缩在中央黑框的问题。
+- **接收端 ACK 驱动在途窗口与跨平面令牌桶（[`ScreenCongestionController.ets`](../harmonyos/entry/src/main/ets/media/ScreenCongestionController.ets)、[`ScreenMediaHub.cs`](../windows/HongChuangLink.Host/ScreenMediaHub.cs)、[`TransferTrafficLimiter.cs`](../windows/HongChuangLink.Host/TransferTrafficLimiter.cs)）**：电脑端每完成一帧 Media Foundation 解码即回传 `screen.ack(seq)`；手机端限制在途未确认帧上限（默认 4 帧），一旦无线带宽跌落导致在途打满，先在 L1 轻度拥塞下无状态丢弃 TSVC `TemporalLayer = 1` 非参考增强层帧（解码器不断参考链、零花屏），持续积压进入 L2/L3 时清空待发旧 P 帧、动态下调编码码率并请求新 IDR 关键帧；同时宿主 `TransferTrafficLimiter` 在投屏活跃期间自动将并发文件上传/下载平滑限制在 `8 MiB/s`，保护实时媒体流免受同机大流量抢占。
 
 ---
 
-## 8. 关键设计取舍论证
+## 7. 测量方法学与实验 E1–E11 实测结果
 
-1. **为何三个平面分离连接**：控制信令要求毫秒级响应，大文件传输会填满单条 TCP 发送缓冲造成数百毫秒队头阻塞，必须物理分流。
-2. **为何媒体与传输承载于 TLS 1.3 over TCP 而非自定义 UDP**：局域网内制约实时投屏延迟的主因是套接字缓冲区积压（Bufferbloat）而非无线丢包；通过在应用层引入接收端 ACK 在途帧窗口将积压截留在应用待发队列主动丢帧，可在复用成熟 TLS 1.3 安全通道的同时消除缓冲膨胀。
-3. **为何视频编码选用 H.264（VBR）而非 HEVC**：Windows 11 默认安装环境不保证预装 HEVC 视频扩展，选用 H.264 可确保任意目标电脑开箱即用 Media Foundation 解码；同时 HarmonyOS `AVCodec` 的 SQR 码控仅限 H.265，故 H.264 匹配 VBR 结合运行期动态量化参数（QP）/帧率调节。
-4. **为何不使用系统托管 `request.agent` 上传下载**：本项目需强绑定专属自签根 CA、叶公钥 SPKI 钉扎、动态分块偏移对账及实时逐块哈希校验，自定义 `rcp.Session` 信任域连接池具备完整可观测与安全控制力。
+### 7.1 测量规范与环境矩阵
+
+所有性能、崩溃一致性与流控数据均在真实硬件上由编译产物实测生成，原始 JSON 与复现指南归档于 [`docs/benchmarks/e1-e11-full-report.md`](benchmarks/e1-e11-full-report.md) 及 [`docs/benchmarks/data/`](benchmarks/data/)。本报告严格区分两类实测环境：
+- **真机无线环境 A**：**HUAWEI nova 14 Ultra（`MRT-AL10`，HarmonyOS NEXT API 26）** ↔ **Windows 11 家庭中文版 `10.0.22631`（Intel Core i5-12500H，16 逻辑处理器，`.NET 10.0.16`）**，同一局域网 WLAN TLS 1.3 直连；
+- **物理主机可复现环境 B**：同一台 Windows 11 物理主机（NVMe SSD，Kestrel TLS 1.3 持久化宿主 + 协议全兼容 G7 `VirtualPhoneClient`），**每组实验连续重复 5 轮**，报告跨轮均值 ± 样本标准差及 P50 / P95 / P99 分位数（单行复现命令：`dotnet run --project windows/HongChuangLink.Probe -c Release -- --run-benchmarks --out docs/benchmarks/data --rounds 5`）。
+
+### 7.2 信任、连接池与网络栈实证结果（实验 E1、E9 及硬件信任根）
+
+1. **双端硬件信任根实测**：
+   - 鸿蒙真机 `MRT-AL10` 执行 HUKS 自检（[`p2-huks-probe.json`](benchmarks/data/p2-huks-probe.json)）：TEE 内成功生成 ECDSA P-256 硬件密钥（91 字节 SPKI DER，71 字节 ASN.1 DER 签名，`huks_service` `TEEC_InvokeCommand` 单次签名会话耗时 `9 ms`）；
+   - Windows 11 主机执行 `--key-tier`（[`p2-key-tier.json`](benchmarks/data/p2-key-tier.json)）：全新状态目录成功启用 `Microsoft Platform Crypto Provider` 硬件根密钥（`keyStorageTier: "tpm2"`），已有安装保持 `dpapi` 平滑兼容以免破坏既有配对信任锚。
+2. **实验 E1（信任域会话复用 vs 短连接开销）**：
+
+| 测试环境与连接模式 | 样本规模 | 每轮新建 TCP 连接增量 | 均值 ± 标准差 | P50 延迟 | P95 延迟 | P99 / Max 延迟 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **真机 WLAN · V1 短连接** | 20 次请求 | `21` | `116.55 ms` | `110.00 ms` | `174.00 ms` | `186.00 ms` (Max) |
+| **真机 WLAN · V2 会话池复用** | 20 次请求 | **`0`** | **`38.50 ms`** (-67.0%) | **`33.00 ms`** | **`62.00 ms`** | `78.00 ms` (Max) |
+| **物理主机 · V1 短连接** | 5 轮 × 20 (`n=100`) | 每轮恒为 `20` | `11.973 ± 0.453 ms` | `11.587 ms` | `14.196 ms` | `17.014 ms` (P99) |
+| **物理主机 · V2 会话池复用** | 5 轮 × 20 (`n=100`) | 每轮恒为 **`0`** | **`0.306 ± 0.050 ms`** (39.1×) | **`0.295 ms`** | **`0.462 ms`** | **`0.496 ms`** (P99) |
+
+3. **实验 E9（HarmonyOS 网络栈跨自定义 CA 连接复用 8 步矩阵，真机 `MRT-AL10`）**：
+   - `http` 模块在步骤 1 建立 `CA_A` 连接（`129 ms`, `tcp=1`）后，步骤 2 切换**错误 `CA_B`**（`12 ms`, `tcp=1`）与步骤 3 附加 `Connection: close`（`7 ms`, `tcp=1`）均跳过 TLS 握手误返回 `200 OK`；
+   - `rcp.Session` 在步骤 5 单会话连续 3 次请求保持 `tcpDelta = 0`（`43 ms`），而在步骤 6/7 新建 `Session_B(CA_B)` 时无论 `Session_A` 存活或已关闭，均 100% 触发独立握手并以 `1007900035 SSL connect error` 阻断（完整原始数据见 [`docs/findings/trust-context-reuse.md`](findings/trust-context-reuse.md)）。
+
+### 7.3 存储吞吐、崩溃状态枚举与故障自愈结果（实验 E2、E3、E4、E5、E11）
+
+1. **实验 E2（16 MiB 上传检查点刷盘间隔权衡，5 轮物理 NVMe 实测）**：
+
+| `commitIntervalChunks` | 数据流 `Flush(true)` 次数 | 原子重命名次数 | 耗时均值 ± 标准差 | 有效落盘吞吐均值 ± 标准差 | 折合比特率 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| `1`（每 `1 MiB`） | 17 | 20 | `162.277 ± 12.237 ms` | `99.053 ± 7.567 MiB/s` | `830.92 Mbps` |
+| `4`（每 `4 MiB`） | 5 | 8 | `112.941 ± 5.865 ms` | `141.967 ± 7.212 MiB/s` | `1190.90 Mbps` |
+| **`8`（生产默认 `8 MiB`）** | **3** (-82.4%) | **6** | **`109.991 ± 11.558 ms`** | **`146.894 ± 17.043 MiB/s`** (+48.3%) | **`1232.23 Mbps`** |
+| `16`（每 `16 MiB`） | 2 | 5 | `104.834 ± 6.773 ms` | `153.136 ± 9.939 MiB/s` | `1284.60 Mbps` |
+
+2. **实验 E3（受 ALICE 启发的持久化屏障崩溃状态枚举，`2,109,497 B` 跨块负载）**：
+
+| 实现与外部装饰器变异模式 | `interval=1` (状态/违例) | `interval=2` (状态/违例) | `interval=8` (状态/违例) | 枚举检验结论 |
+| --- | :---: | :---: | :---: | --- |
+| **`None`（生产标准写透屏障）** | `41` / **`0`** | `36` / **`0`** | `29` / **`0`** | **合计 106 个崩溃状态 0 违例** |
+| `OmitDataFlushBeforeMeta`（省数据刷盘） | `53` / **43** | `45` / **33** | `31` / **18** | 100% 捕获元数据偏移超前于有效落盘数据 |
+| `PersistMetaBeforeDataWrite`（顺序反转） | `39` / **12** | `34` / **11** | `27` / **8** | 100% 捕获未写先提交违例 |
+| `InPlaceNonAtomicMetaWrite`（原地覆写撕裂） | `35` / **4** | `31` / **3** | `25` / **2** | 100% 捕获扇区撕裂导致已确认会话丢失 |
+
+3. **实验 E4 & E11（故障注入自愈与中途掉电重启续传，各 5 轮）**：
+   - 分块单字节翻转 → `422` 拦截并重传自愈：**`35.964 ± 10.333 ms`**（100% 成功）；
+   - 反向分享源文件被改 → `410 offer_gone` 拦截：**`1.305 ± 2.037 ms`**（P50 `0.396 ms`）；
+   - 活动上传孤儿冲突 → `409 activeUploadId` 自动 `DELETE` 接管：**`9.168 ± 3.896 ms`**（100% 成功）；
+   - 宿主重启 `serverEpoch` 轮换 → 未达消息重挂与客户端游标归零补拉：**`0.176 ± 0.385 ms`**（零消息丢失）；
+   - **E11 断电恢复**：`12 MiB` 文件在 `interval=4` 下写完第 7 块时崩溃，新实例 `UploadStore.Recover()` 耗时 **`2.057 ± 0.354 ms`**（P50 `1.967 ms`），5/5 轮精确回退至 `4 MiB` 持久检查点，续传剩余 `8 MiB` 并完成锁外前缀哈希重建与收件箱校验耗时 `60.887 ± 5.910 ms`，整文件 SHA-256 100% 一致。
+
+4. **实验 E5（无锁并发读取与下载零冗余 I/O 字节账本，5 轮）**：
+   - `ShareStore` 32 MiB 分块读取：单路均值 **`993.093 ± 79.689 MiB/s`**，4 路无锁并发聚合均值 **`3057.862 ± 1020.748 MiB/s`**（P50 **`3334.983 MiB/s`**，峰值 `4076.98 MiB/s`）；
+   - 16 MiB 文件下载落盘账本：传统沙箱中转方案物理写入 `33,554,432 B`（**`2.0×`**）、读取 `50,331,648 B`（**`3.0×`**）；本项目直写同目录 `.part` + 单遍内存增量哈希 + 原子 `rename` 物理写入 `16,777,216 B`（**`1.0×`**）、额外磁盘回读 **`0 B`（`0.0×`）**。
+
+### 7.4 无声投屏分跳耗时、Bufferbloat 拥塞流控与跨平面限流结果（实验 E6、E7、E8、E10）
+
+1. **实验 E6 & E7（真机硬编与桌面端流式解码 + SIMD 转换耗时）**：
+   - 真机 `MRT-AL10` 海思硬件编码器 `OMX.hisi.video.encoder.avc` 原生支持硬件 TSVC，退后台 20s+ 配合 `audioRecording` 保活连续输出 `1,525` 帧零断流；
+   - 真机 ↔ Windows 11 WLAN 实时投屏 HUD 实测：**`720×1280 @ 30fps`** 桌面端解码 `1.28 ms` + SIMD `NV12→BGRA` `1.59 ms` + 位图呈现 `6.32 ms`（单帧桌面端总处理 **`9.19 ms`**）；**`1088×1920 @ 30fps`** 稳态接收/呈现 `31.4 fps`，桌面端解码 `4.03 ms` + SIMD `2.92 ms` + 呈现 `9.84 ms`（合计 **`16.79 ms`** `< 33.33 ms` 帧周期）；
+   - 本机 5 轮微秒级算子基准（E7）：`720×1280` SSE2 SIMD `NV12→BGRA` P50 **`1.890 ms`**（`1889.5 μs`），`1088×1920` P50 **`4.350 ms`**（`4349.5 μs`）。
+
+2. **实验 E8（`2 Mbps` 受限信道下关闭 vs 开启接收端 ACK 在途窗口，5 轮 × 90 帧 @ 30fps，源码率 `3.32 Mbps`）**：
+
+| 拥塞控制模式 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大延迟均值 | 平均主动丢弃非关键帧 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **关闭 ACK 窗口（Bufferbloat 雪崩）** | `1243.474 ± 14.184 ms` | **`2411.268 ± 12.922 ms`** | `2504.782 ms` | `2518.567 ms` | `0` 帧 |
+| **开启接收端 ACK 窗口（窗口上限 4）** | **`58.801 ± 6.151 ms`** (-95.3%) | **`103.033 ± 13.152 ms`** (-95.7%) | **`116.670 ms`** | **`124.827 ms`** | `39.2` 帧 / 90 帧 |
+
+```mermaid
+xychart-beta
+    title "实验 E8：2 Mbps 受限链路下 Bufferbloat 线性雪崩 vs 接收端 ACK 窗口流控"
+    x-axis "已确认帧样本序号" [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
+    y-axis "帧确认端到端延迟 (ms)" 0 --> 1500
+    line "无流控 (ackWindow=false)" [30.2, 124.1, 262.3, 416.7, 554.9, 691.8, 828.6, 968.0, 1107.3, 1261.9, 1401.5]
+    line "开启 ACK 窗口 (ackWindow=true)" [0.6, 16.4, 61.4, 91.6, 78.7, 16.2, 61.5, 94.7, 62.1, 16.0, 124.1]
+```
+
+3. **实验 E10（投屏期间并发 16 MiB `/v1/offers` 生产文件下载的跨平面令牌桶整形，5 轮）**：
+   - 关闭限流器时，并发批量文件流突发飙升至 **`1735.400 ± 290.756 Mbps`**；
+   - 开启 `TransferTrafficLimiter`（活跃投屏自动激活 `8 MiB/s` 持续速率 + `2 MiB` 突发容量）后，并发数据面速率被极其平稳地约束在 **`76.200 ± 0.310 Mbps`**（理论预期 `76.7 Mbps`），媒体帧确认 P95 延迟稳定保持在 **`16.730 ± 0.074 ms`**。
 
 ---
 
-## 9. 系统局限与未来工作
+## 8. 关键架构取舍论证
 
-1. 不支持电脑端反向键鼠控制手机（受限于 HarmonyOS NEXT 三方应用输入注入安全边界）。
-2. 无活跃长时任务退入后台时不维持局域网常驻连接唤醒，消息与分享变更在回到前台时同步补齐。
-3. Windows 端当前采用 Media Foundation 低延迟软件解码与 SIMD 像素转换（720p30 CPU 开销可控），未来可扩展 D3D11 硬件纹理解码与 `SwapChainPanel` 着色器直渲以进一步削减桌面端像素域拷贝。
-
----
-
-## 10. 操作系统教学价值（阶段 P5 定稿 `docs/teaching/`）
-
-围绕本工程提炼三组可独立复现的操作系统实验（其中实验一、三仅需单台安装 `.NET 10 SDK` 的电脑即可完成）：
-1. **实验一（文件系统持久性与崩溃一致性）**：对比内核页缓存（杀进程不丢数据）与掉电持久性（`Flush(true)` + 原子重命名），运行崩溃状态枚举器观察违例反例。
-2. **实验二（跨系统信任建立与硬件密钥隔离）**：复现错误 IP SAN / 错误 CA 拒绝、挑战签名防重放及应用安全控件最小权限模型。
-3. **实验三（I/O 拷贝账本与反馈拥塞控制）**：量化会话复用与直写原子保存的 I/O 收益，使用参考客户端限速回放观察在途帧窗口对延迟雪崩的抑制。
+1. **为何拆分为控制、数据、媒体三条独立连接而非单连接多路复用**：单条 TCP 连接上的 HTTP/2 或自定义帧多路复用虽然节省连接数，但仍共享同一个内核 TCP 拥塞窗口与发送缓冲区，一旦出现单个无线重传或大块写入，控制信令与实时视频帧仍遭受传输层队头阻塞（TCP-level Head-of-Line Blocking）；独立连接配合应用层 `TransferTrafficLimiter` 可实现真正的差异化优先级与零队头干扰。
+2. **为何实时投屏承载于 TLS 1.3 over TCP + 应用层 ACK 窗口，而非自定义裸 UDP**：在校园/办公同一 Wi-Fi AP 下，导致投屏卡顿延迟的主因是无线速率瞬降引发的**缓冲区膨胀**而非随机高丢包；实验 E8 证明，只要通过接收端 `screen.ack` 将在途未确认帧限制在 4 帧以内，并在用户态主动卸载 TSVC 非参考层帧，就能在直接复用标准 TLS 1.3 强加密认证与免防火墙额外开洞的前提下，将 2 Mbps 弱网 P95 排队延迟压制在 ~103 ms，避免自行实现 DTLS/SRTP 密钥协商与 FEC 分片重组的巨大安全风险。
+3. **为何视频编码选用 H.264（VBR + 硬件 TSVC）而非 HEVC/H.265**：Windows 11 默认全新装机环境不保证预装收费的 HEVC 视频扩展，而 Media Foundation `CLSID_CMSH264DecoderMFT` 在所有 Windows 10/11 主机上 100% 开箱内置；同时鸿蒙硬件 AVC 编码器原生支持 TSVC 时域分层，契合弱网无花屏丢帧需求。
+4. **为何自建 `TrustedDeviceSession` 连接池而非使用系统后台 `request.agent` 托管上传下载**：系统托管任务不支持按动态配对的自签根 CA 与叶公钥 SPKI 指纹执行细粒度钉扎隔离，亦无法支持单块 `X-Chunk-Sha256` 即时返回 `422` 回退与跨平面实时令牌桶联动。
 
 ---
 
-## 11. 开发过程与排错复盘
+## 9. 系统局限与未来演进方向
 
-1. **Windows 11 Schannel TLS 1.3 与临时密钥容器泄漏治理**：Kestrel 叶证书直接使用 `EphemeralKeySet` 会因 Schannel 运行于 `lsass.exe` 进程隔离导致 TLS 1.3 握手 `EOF` 失败；改为根 CA 用 `EphemeralKeySet`、叶证书用 `UserKeySet` 并在轮换与 `Dispose()` 时显式调用 `ECDsaCng.Key.Delete()`，实测同时达成 TLS 1.3 稳定握手与 `Crypto\Keys` 零容器文件残留。
-2. **跨平台 ECDSA P-256 签名编码互通**：HarmonyOS `cryptoFramework` `ECC256|SHA256` 默认输出 ASN.1 DER 序列，而 `.NET` `ECDsa` 默认按 IEEE P1363 定长拼接格式解析；服务端显式指定 `DSASignatureFormat.Rfc3279DerSequence` 与 `ImportSubjectPublicKeyInfo` 实现字节级互通。
-3. **HarmonyOS `rcp.Request.configuration` 整块覆盖陷阱**：复用池化 `rcp.Session` 时，若单次请求为挂载 `tracing` 流式接收回调而设置了 `request.configuration`，会整体覆盖会话级 `security` 配置；必须在每次请求配置中显式重申 `caPem`、`certificatePinning` 与 `no-proxy`。
-4. **Windows 同卷覆盖重命名的锁异常差异**：目标 `meta.json` 被并发句柄锁定时，Windows `File.Move(..., overwrite: true)` 可能抛出 `UnauthorizedAccessException` 而非 `IOException`；持久化异常捕获必须同时覆盖两类异常以回滚内存 `CommittedOffset`。
+1. **反向输入控制限制**：受 HarmonyOS NEXT 三方应用安全沙箱约束，不支持电脑端键鼠反向操控手机屏幕。
+2. **后台静默唤醒边界**：无活跃长时任务退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐。
+3. **桌面端 GPU 零拷贝渲染演进**：当前 Windows 端采用 Media Foundation 低延迟解码配合 SSE2 SIMD `NV12→BGRA` 转换（1080p30 单帧解码+转换合计约 `7 ms`，CPU 余量充裕）；后续可进一步引入 D3D11VA 硬件纹理解码与 WinUI `SwapChainPanel` HLSL 着色器直渲，彻底消除桌面端 CPU 内存像素搬运。
+4. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书。
 
 ---
 
-## 12. 基础版本与增量贡献
+## 10. 操作系统教学实验平台价值
 
-详见独立披露文档 [docs/base-version.md](base-version.md)。
+围绕本工程的核心系统机制，我们在 [`docs/teaching/`](teaching/README.md) 中配套编写了 **3 份可直接用于高校《操作系统》课程的实验指导书**（依托内置 G7 `.NET` 虚拟手机参考客户端，**全部三门实验的基础必做部分在单台安装 `.NET 10 SDK` 的普通电脑上即可零手机独立完成**）：
+
+1. **[实验一：操作系统页缓存、持久化屏障与断点续传崩溃状态枚举](teaching/lab1-durability-and-crash-consistency.md)** —— 区分进程强杀与断电崩溃，动手运行受 ALICE 启发的状态枚举器剖析三类文件系统持久化缺陷与检查点吞吐权衡。
+2. **[实验二：跨系统信任建立、非对称持有证明与网络栈跨信任域连接复用陷阱](teaching/lab2-trust-and-connection-pool.md)** —— 验证 Commit-Reveal SAS、双向挑战信道绑定及 `http` vs `rcp.Session` 连接池信任隔离。
+3. **[实验三：零冗余 I/O 账本、内核缓冲膨胀（Bufferbloat）与接收端确认流控](teaching/lab3-bufferbloat-and-ack-flow-control.md)** —— 定量核验 `1.0× 写 / 0.0× 额外读` 下载账本、无锁 `RandomAccess` 并发伸缩性与 2 Mbps 瓶颈链路下的延迟雪崩抑制曲线。
+
+---
+
+## 11. 典型系统级排错复盘
+
+1. **高并发鉴权与设备撤销的反向锁序死锁根治**：代码审计发现早期 `DeviceSessionAuth.ExchangeSession` 在持有自身 `_gate` 锁期间回调 `DeviceStore.VerifySignature`（获取 `DeviceStore._gate`），而 `DeviceStore.Remove` 撤销设备时在持有 `DeviceStore._gate` 期间调用 `DeviceSessionAuth.RevokeDevice`（获取 `DeviceSessionAuth._gate`），构成经典的 AB-BA 哲学家死锁隐患。重构后将全部密码学重运算与跨模块回调移出 `DeviceSessionAuth._gate` 锁外，并在 `DeviceStore` 侧遵循“锁内移除持久化、锁外触发会话吊销通知”的严格单向锁序，经 6 线程高并发交叉压力测试（`P45ASecurityAndDeadlockTests`）验证零死锁。
+2. **TPM 回退跨整秒边界引发的 X.509 证书有效期异常**：在无 TPM 权限环境回退至 DPAPI 生成根证书时，若操作恰好跨越系统时钟整秒边界，新签发根证书的 `NotBefore`（截断至秒级）可能比函数入口提前捕获的时间戳晚 1 秒，导致签发叶证书抛出 `notBefore earlier than issuerCertificate.NotBefore`。通过在回退分支刷新当前时钟并在 `IssueServerCertificate` 中增加 `notBefore < issuerNotBefore` 下界夹取彻底根治。
+3. **Windows 11 `Schannel` `lsass.exe` 进程隔离与孤儿 CNG 密钥清扫**：Kestrel 在 Windows 上启用 TLS 1.3 时无法消费 `EphemeralKeySet` 纯内存叶私钥；改用命名 `UserKeySet` + 正常释放显式 `Delete()` + `active-leaf-cng.txt` 启动孤儿清扫账本后，同时兼顾了 TLS 1.3 握手兼容性与崩溃后密钥目录自洁。
+4. **手机横屏切换导致投屏意外终止与黑边缩框**：早期手机横竖屏切换时系统录屏帧尺寸变化触发解码/位图尺寸失配断流；通过 C++ 编码层与桌面解码呈现层动态感知宽高重配、结合非黑像素有效区域包络检测与稳定帧防抖裁切，实现了横竖屏丝滑无缝切换。
+5. **跨平台 ECDSA P-256 签名格式与 JSON UTF-8 编码对齐**：对齐鸿蒙 `cryptoFramework` ASN.1 DER 签名与 `.NET` `DSASignatureFormat.Rfc3279DerSequence`；修正 `MessageStore` 使用 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` 原生 UTF-8 落盘，消除中文文本转义 `\uXXXX` 造成的 6 倍磁盘与分页体积膨胀。
+
+---
+
+## 12. 基础版本与本赛事增量贡献
+
+本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码熔断与双向非对称挑战、信任域隔离会话池、锁外流式上传与崩溃状态枚举器、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、23 项 `xUnit` 自动化测试套件及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
+
+---
 
 ## 13. 第三方组件与开源许可证
 
-详见根目录 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)、[LICENSE](../LICENSE)（Apache-2.0）与 [LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）。
+- **源代码许可证**：本项目全部原创双端源代码采用 **[Apache License 2.0](../LICENSE)** 开源授权。
+- **文档与教学实验许可证**：`docs/`、`protocol/` 及各级 `README.md` 采用 **[CC BY-SA 4.0](../LICENSE-docs)** 授权。
+- **第三方依赖与测试资源来源**：直接与传递 NuGet 组件（`QRCoder`、`Vortice.MediaFoundation`、`xUnit` 等）、鸿蒙系统 SDK Kit 及合成 H.264 测试样本的许可证与用途逐项登记于根目录 **[`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md)** 与 **[`NOTICE`](../NOTICE)**。
+
+---
 
 ## 14. AI 辅助工具使用声明
 
-详见独立披露文档 [docs/ai-usage.md](ai-usage.md)。
+开发过程中所使用的 AI 辅助工具清单、辅助边界、人工代码审查与自动化测试门禁，以及团队成员模块负责人分工详见独立披露文档 **[`docs/ai-usage.md`](ai-usage.md)**。所有实验与基准指标 100% 采自真实硬件运行输出，绝无任何 AI 生成或估算数据。
 
 ---
 

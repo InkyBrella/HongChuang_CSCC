@@ -2,11 +2,11 @@
 
 依据《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》。赛道：**鸿蒙操作系统专项赛 · 方向（2）基于鸿蒙操作系统开发用户级应用程序**。
 
-状态一栏随工程推进如实维护；标“【待填】”的字段为团队报名信息，正式提交前须全部填实并清零。
+状态一栏已对齐功能封板代码与文档基线；标“【待填】”的字段为参赛学生实名报名与网盘视频信息，正式提交前由队长核对填实即可清零。
 
 ## 1. 队伍与项目信息
 
-技术方案四.1 要求官方 GitLab 项目名为“选题方向-自定义名称”，项目描述须包含下列信息：
+技术方案四.1 要求官方 GitLab 项目名为“选题方向-自定义名称”，项目描述与 `README.md` 须包含下列信息：
 
 | 项 | 内容 |
 | --- | --- |
@@ -14,43 +14,40 @@
 | 队伍 ID | 【待填】 |
 | 队伍名 | 【待填】 |
 | 所选赛题（官网发布的题目名称） | 【待填】 |
-| 选题方向 | 鸿蒙操作系统专项赛 · 方向（2） |
+| 选题方向 | 鸿蒙操作系统专项赛 · 方向（2）基于鸿蒙操作系统开发用户级应用程序 |
 | 项目名称 | 鸿窗互联（HongChuang-Link） |
-| 官方 GitLab 项目名 | 【待填，格式：选题方向-自定义名称】 |
+| 官方希冀 GitLab 仓库（仅限 HTTPS） | `https://gitlab.eduxiji.net/T2026104239913926/project3331748-429993.git` |
 
 ## 2. 技术方案条款逐条对照
 
 | 条款 | 赛事要求 | 本仓库落实方式 | 当前状态 |
 | --- | --- | --- | --- |
-| 一.1 | 在官网发布的题目中选择赛题 | 在赛事平台确认赛题，写入上表、`README.md` 与设计文档首页 | 待填赛题名 |
-| 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)；设计文档与答辩 PPT 专设章节 | 清单已建；设计文档与 PPT 待合稿 |
-| 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 完整披露基础版本演进关系与增量模块 | 已建，含团队背景待填项 |
-| 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | 已完成 |
-| 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端独立工程、[README.md](../README.md) 构建复现说明、模块与契约注释 | 工程与构建说明已就绪；全量注释随模块持续补齐 |
-| 三.3 | 设计文档：设计框架和开发流程、实现重点与创新点、功能与性能测试 | `docs/design-document.md`（14 章结构，含威胁模型、线程与状态机、11 组实测实验与取舍论证） | 随模块同步撰写中 |
-| 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、阶段提交记录 | CI 配置已建；官方 GitLab HTTPS 远端已绑定 |
-| 三.3 | 演示视频，README 中给出链接 | `README.md`“演示视频”章节 | 功能封板后录制补充 |
-| 三.3（2） | 在比赛托管平台上按要求公开代码和文档 | 按赛事平台阶段要求配置仓库可见性 | 待官方 GitLab 绑定后核对 |
-| 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内开发，通过项目链接提交 | 绑定赛事平台自动创建的 GitLab HTTPS 仓库（`gitlab.eduxiji.net`）同步提交 | 已绑定官方 GitLab HTTPS 远端 |
-| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露工具链、辅助范围、人工审查与测试把关机制 | 已建，含负责人待填项 |
+| 一.1 | 在官网发布的题目中选择赛题 | 在赛事平台确认赛题名称后填入上表、[README.md](../README.md) 与 [docs/design-document.md](design-document.md) 首页 | 待队长填赛题名 |
+| 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与测试资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)；设计文档第 13 章专设章节说明 | **✅ 已完成**（待确认应用图标来源） |
+| 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 与设计文档第 12 章完整披露基础版本演进脉络与本赛事全新增量模块 | **✅ 已完成**（待填实成员署名） |
+| 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | **✅ 已完成** |
+| 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端全量源码均已补齐规范中文架构与接口注释；[README.md](../README.md) 提供完整构建与复现命令 | **✅ 已完成** |
+| 三.3 | 设计文档：设计框架和开发流程、实现重点与创新点、功能与性能测试 | [docs/design-document.md](design-document.md)（完整 14 章终稿，含诚实市场对比、STRIDE 分析、源码详解、E1–E11 实测表与图表），并在 `README.md` 顶部提供醒目链接 | **✅ 已完成** |
+| 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.github/workflows/ci.yml`（Linux + Windows 全解决方案双流水线）、`.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、`docs/benchmarks/`、`docs/teaching/` 及线性阶段提交历史 | **✅ 已完成** |
+| 三.3 | 演示视频上传至百度网盘，在设计文档和项目仓库 `README.md` 内双处做链接 | 已在 [README.md](../README.md)（顶部与第 5 节）和 [docs/design-document.md](design-document.md) 首页预留双处百度网盘链接位 | 待录制上传后填入 |
+| 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内使用 HTTPS 推送，提交纯仓库地址 | 已绑定官方希冀 GitLab HTTPS 远端 `gitlab`（不使用 SSH，提交网址不带多余后缀） | **✅ 已绑定远端** |
+| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链、审查门禁、23 项 `xUnit` 测试把关及人工职责边界 | **✅ 已完成**（待填成员姓名） |
 
-## 3. 待替换的功能界面外壳台账（已 100% 清零）
+## 3. 功能界面外壳清零台账（100% 清零）
 
-仓库已彻底移除不会纳入赛题范围的假开关（原设置页空壳通知偏好、番茄钟、Windows 日历实验开关）及恒真死分支。原保留的 2 处核心功能入口已于阶段 P3 与阶段 P4 **全部替换为真实端到端实现，待替换外壳数量已归零**：
+仓库已移除所有演示占位开关及死分支，全部核心功能入口均为真实端到端实现：
 
-| 位置 | 当前状态 | 对应阶段 |
+| 位置 | 当前状态 | 完成阶段 |
 | --- | --- | --- |
-| HarmonyOS 发送确认页“确认发送”（`harmonyos/entry/src/main/ets/pages/Index.ets` `handleSendDraft`）及 Windows 收件箱文本/链接区 | **✅ 已清零（阶段 P3）**：已接入 `POST /v1/messages` 64 KiB 幂等投递、首选项离线重发队列、电脑→手机双向发送与离线补拉，以及系统分享 `ohos.want.action.sendData` `skills`；全仓已无“将在 M2 阶段接入”占位提示 | 阶段 P3（已完成） |
-| HarmonyOS 共享屏幕页“发起屏幕共享”（`harmonyos/entry/src/main/ets/components/PairingAndShareViews.ets`）及 Windows 投屏窗口（`windows/HongChuangLink.App/ScreenShareWindow.xaml`） | **✅ 已清零（阶段 P4）**：已接入 `libhcl_screen.so` 原生无声屏幕采集与硬件 TSVC H.264 编码、接收端 ACK 驱动的 0–3 级在途帧拥塞控制、横竖屏自适应与隐私遮罩、Windows 流式 Media Foundation 解码 + SIMD `NV12→BGRA` 呈现；全仓已无“将在 M3 阶段接入”占位提示 | 阶段 P4（已完成） |
+| HarmonyOS 发送确认页、系统分享桥接及 Windows 双向文本/链接消息页 | **✅ 已清零**：完整支持 `POST /v1/messages` 64 KiB 幂等投递、首选项离线待发队列、电脑→手机离线重挂与 `serverEpoch` 字节分页补拉、系统分享 `ohos.want.action.sendData` | 阶段 P3 & P4.5 |
+| HarmonyOS 共享屏幕页及 Windows 独立实时投屏窗口 | **✅ 已清零**：完整支持 `libhcl_screen.so` 原生无声采集 + 硬件 TSVC H.264 编码、横竖屏自适应与黑边剥离、接收端 `screen.ack` 0–3 级拥塞流控、隐私窗口遮罩、Windows 流式 Media Foundation 解码 + SSE2 SIMD `NV12→BGRA` 呈现与毫秒电子秒表 | 阶段 P4 & P4.5 |
 
-## 4. 最终提交前核查表
+## 4. 最终提交前人工核查清单
 
-- [ ] 第 1、2 节表格中所有“【待填】”与“待办”均已填实清零。
-- [ ] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md` 中无任何“【待填】”标记。
-- [x] 第 3 节的 2 处功能界面外壳已全部替换为真实端到端实现，全仓检索不到“将在 M2/M3 阶段接入”等占位提示。
-- [ ] 在干净机器上克隆仓库，按 `README.md` 命令可一次构建双端工程并跑通全部自动化测试与教学实验。
-- [ ] `README.md` 中的演示视频链接可正常公开访问。
-- [ ] `docs/design-document.md`（及导出 PDF）与答辩 PPT 均包含“第三方代码与资源说明”及“基础版本与本赛事增量贡献”独立章节。
+- [ ] 将本文件第 1 节、`README.md`、`docs/design-document.md`、`docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md` 中仅剩的团队实名报名信息与百度网盘视频链接填实，确认全仓检索 `【待填` 结果为 0。
+- [x] 全套 23 项标准 `xUnit` 测试（`dotnet test`）与 HarmonyOS `hvigorw assembleHap` 零错误通过，全部 JSON 文件无 UTF-8 BOM。
+- [x] 实验 E1–E11 真实多轮测量原始 JSON 与 3 份可单机复现的操作系统教学实验指导书已完整归档。
+- [ ] 执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab，并在网页端无痕窗口核对 `README.md` 链接与百度网盘视频可正常打开；提交平台仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 
 ---
 
