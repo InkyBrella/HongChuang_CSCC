@@ -298,11 +298,19 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   };
   const response = await performRequest(url, 'POST', headers, JSON.stringify(body), caPem, info.spkiSha256, true);
   if (response.statusCode !== 201) {
+    await deleteDeviceKeyIfHuks(keyPair.privateKeyDerBase64).catch(() => {});
+    if (response.statusCode === 403 && response.body.indexOf('pairing_window_closed') >= 0) {
+      throw new Error('请先在电脑端点击「允许附近手机配对」开启 2 分钟配对窗口。');
+    }
+    if (response.statusCode === 429) {
+      throw new Error('配对请求过于频繁，请稍后再试。');
+    }
     throw new Error('电脑拒绝了配对请求。');
   }
   const payload = JSON.parse(response.body) as PairRequestTicketPayload | null;
   if (payload === null || typeof payload.requestId !== 'string' || typeof payload.ns !== 'string' ||
     typeof payload.pollToken !== 'string' || payload.pollToken.length === 0) {
+    await deleteDeviceKeyIfHuks(keyPair.privateKeyDerBase64).catch(() => {});
     throw new Error('电脑返回的配对请求无效。');
   }
   const nsBytes = hexToBytes(payload.ns);
@@ -313,6 +321,7 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   const revealResponse = await performRequest(revealUrl, 'POST', revealHeaders, JSON.stringify(revealBody),
     caPem, info.spkiSha256, true);
   if (revealResponse.statusCode !== 200) {
+    await deleteDeviceKeyIfHuks(keyPair.privateKeyDerBase64).catch(() => {});
     throw new Error('电脑拒绝了配对校验。');
   }
   const verificationCode = await computeSasCode(info.caDer, info.spkiSha256, id, keyPair.publicKeySpkiBase64,

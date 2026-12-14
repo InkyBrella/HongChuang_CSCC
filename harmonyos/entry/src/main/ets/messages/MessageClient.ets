@@ -827,6 +827,20 @@ export async function tryMarkEventIdSeen(context: common.Context, deviceId: stri
 }
 
 /**
+ * 仅重置入站事件游标与已见事件表，保留用户离线待发消息队列不丢失，
+ * 用于被动失配或远端撤销通知等不应清空待发队列的场景。
+ *
+ * @param context 应用上下文
+ * @param deviceId 电脑设备 ID
+ */
+export async function resetDeviceEventCursorOnly(context: common.Context, deviceId: string): Promise<void> {
+  const store = await getMessageStore(context);
+  await store.delete(lastSeqKey(deviceId));
+  await store.delete(seenEventIdsKey(deviceId));
+  await store.flush();
+}
+
+/**
  * 重置指定电脑的事件同步状态：删除补拉游标与事件去重表，
  * 并清空该电脑的离线待发队列（用于删除配对或重新配对）。
  *

@@ -293,6 +293,9 @@ export struct DevicesTabView {
           this.showActionStatus(next.statusText, false, true);
           await this.reloadPaired();
           this.onRefreshPairing();
+        } else {
+          // 电脑端拒绝、超时或请求失效时，明确展示失败原因而非静默消失
+          this.showActionStatus(next.statusText, true, false);
         }
       }
     } finally {
