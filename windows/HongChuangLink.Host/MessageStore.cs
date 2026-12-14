@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace HongChuangLink.Host;
@@ -80,7 +81,10 @@ public sealed class MessageStore
     private const int MaxRecentIdempotencyEntries = 1024;
     private const string FileName = "messages.json";
 
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
 
     private readonly object _gate = new();
     private readonly string _directory;
@@ -363,6 +367,21 @@ public sealed class MessageStore
             return query
                 .OrderByDescending(record => record.CreatedAtUtc)
                 .Take(effectiveLimit)
+                .ToArray();
+        }
+    }
+
+    /// <summary>
+    /// 按创建时间升序返回所有尚未确认送达对端手机的电脑外发消息快照，供宿主重启后重新挂载至事件流。
+    /// </summary>
+    /// <returns>未送达的 <c>pc_to_phone</c> 消息只读列表。</returns>
+    public IReadOnlyList<StoredMessageRecord> ListUndeliveredOutbound()
+    {
+        lock (_gate)
+        {
+            return _messages
+                .Where(record => record.Direction == DirectionPcToPhone && !record.DeliveredToPeer)
+                .OrderBy(record => record.CreatedAtUtc)
                 .ToArray();
         }
     }

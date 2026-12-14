@@ -8,6 +8,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using HongChuangLink.Core;
 using Microsoft.AspNetCore.Builder;
@@ -80,13 +81,26 @@ public sealed class HostContext
     /// persistent host creates one under the storage root.
     /// </summary>
     public MessageStore? Messages { get; init; }
+
+    /// <summary>
+    /// 持久化宿主断点续传刷盘检查点间隔（按分块数计，默认 8 块即 8 MiB 一次元数据持久化屏障）。
+    /// </summary>
+    public int UploadCommitIntervalChunks { get; init; } = 8;
+
+    /// <summary>
+    /// 手机端上传文件校验通过并落入收件箱后的回调通知（在存储锁外触发）。
+    /// </summary>
+    public Action<UploadCompletedNotification>? OnUploadCompleted { get; init; }
 }
 
 public static class ProbeHost
 {
     private const int MaxMessageBytes = 4096;
     private static ReadOnlySpan<byte> ControlProbe => "HongChuang-Link M0 WSS probe"u8;
-    private static readonly JsonSerializerOptions UploadJson = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions UploadJson = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
     private static readonly JsonSerializerOptions OfferJson = new(JsonSerializerDefaults.Web);
     private static readonly byte[] ThroughputSourceChunk = BuildThroughputSourceChunk();
 
@@ -179,9 +193,15 @@ public static class ProbeHost
         var control = context.Control;
         var shares = context.Shares;
         var sessions = context.Sessions;
-        var uploadStore = new UploadStore(context.StorageRoot);
+        var uploadStore = new UploadStore(context.StorageRoot,
+            commitIntervalChunks: context.UploadCommitIntervalChunks);
+        if (context.OnUploadCompleted is not null)
+        {
+            uploadStore.UploadCompleted += context.OnUploadCompleted;
+        }
         var events = context.Events;
         var messages = context.Messages ?? new MessageStore(Path.Combine(context.StorageRoot, "messages"));
+        RehydrateUndeliveredMessages(context, devices, events, messages);
 
         devices.DeviceReplaced += replacedId =>
         {
@@ -936,13 +956,24 @@ public static class ProbeHost
                 return Results.Json(new { code = "invalid_limit" }, UploadJson, statusCode: 400);
             }
 
-            var result = events.QueryAfter(deviceId, afterSeq, limit);
+            var maxBytesRaw = http.Request.Query["maxBytes"].ToString();
+            var maxBytes = EventLogStore.DefaultMaxQueryPayloadBytes;
+            if (!string.IsNullOrEmpty(maxBytesRaw) &&
+                (!int.TryParse(maxBytesRaw, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out maxBytes) || maxBytes < 1024))
+            {
+                return Results.Json(new { code = "invalid_max_bytes" }, UploadJson, statusCode: 400);
+            }
+
+            var result = events.QueryAfter(deviceId, afterSeq, limit, maxBytes);
             return Results.Json(new
             {
                 deviceId = result.DeviceId,
+                serverEpoch = result.ServerEpoch,
                 afterSeq = result.AfterSeq,
                 latestSeq = result.LatestSeq,
                 truncated = result.Truncated,
+                hasMore = result.HasMore,
                 events = result.Events
             }, UploadJson);
         });
@@ -1111,6 +1142,102 @@ public static class ProbeHost
         return (record, envelope, sent);
     }
 
+    private static void RehydrateUndeliveredMessages(HostContext context, DeviceStore devices,
+        EventLogStore events, MessageStore messages)
+    {
+        var undelivered = messages.ListUndeliveredOutbound();
+        if (undelivered.Count == 0)
+        {
+            return;
+        }
+
+        var mountedByDevice = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var record in undelivered)
+        {
+            if (devices.GetDevice(record.DeviceId) is null)
+            {
+                continue;
+            }
+
+            if (!mountedByDevice.TryGetValue(record.DeviceId, out var mountedIds))
+            {
+                mountedIds = CollectMountedMessageIds(events, record.DeviceId);
+                mountedByDevice[record.DeviceId] = mountedIds;
+            }
+
+            if (!mountedIds.Add(record.MessageId))
+            {
+                continue;
+            }
+
+            events.Append(record.DeviceId, "message.new", new
+            {
+                messageId = record.MessageId,
+                kind = record.Kind,
+                title = record.Title,
+                content = record.Content,
+                createdAtMs = record.CreatedAtUtc.ToUnixTimeMilliseconds(),
+                senderName = context.DeviceName
+            });
+        }
+    }
+
+    private static HashSet<string> CollectMountedMessageIds(EventLogStore events, string deviceId)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        long cursor = 0;
+        while (true)
+        {
+            var page = events.QueryAfter(deviceId, cursor, EventLogStore.MaxQueryLimit, int.MaxValue);
+            foreach (var envelope in page.Events)
+            {
+                if (string.Equals(envelope.Type, "message.new", StringComparison.Ordinal) &&
+                    TryExtractMessageId(envelope.Payload, out var messageId))
+                {
+                    ids.Add(messageId);
+                }
+            }
+
+            if (!page.HasMore || page.Events.Count == 0)
+            {
+                break;
+            }
+
+            cursor = page.Events[^1].Seq;
+        }
+
+        return ids;
+    }
+
+    private static bool TryExtractMessageId(object? payload, out string messageId)
+    {
+        messageId = string.Empty;
+        if (payload is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var element = payload is JsonElement jsonElement
+                ? jsonElement
+                : JsonSerializer.SerializeToElement(payload, UploadJson);
+            if (element.ValueKind == JsonValueKind.Object &&
+                element.TryGetProperty("messageId", out var property) &&
+                property.ValueKind == JsonValueKind.String &&
+                property.GetString() is { Length: > 0 } id)
+            {
+                messageId = id;
+                return true;
+            }
+        }
+        catch (Exception error) when (error is JsonException or NotSupportedException)
+        {
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Builds a minimal TLS 1.3 probe used by the trust-matrix spike. A connection middleware placed before
     /// the HTTPS handshake counts every TCP connection, so a client reusing one socket is distinguishable
@@ -1235,6 +1362,7 @@ public static class ProbeHost
                 type = "hello",
                 version = 1,
                 serverId = context.Identity.ServerId,
+                serverEpoch = context.Events.ServerEpoch,
                 deviceName = context.DeviceName,
                 deviceId,
                 autoConnectMode = context.Devices.AutoConnectMode,
@@ -1763,7 +1891,7 @@ public static class ProbeHost
         }
         catch (UploadException error)
         {
-            await WriteErrorAsync(context, error.StatusCode, error.Code);
+            await WriteErrorAsync(context, error.StatusCode, error.Code, error.ActiveUploadId);
         }
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
@@ -1785,15 +1913,20 @@ public static class ProbeHost
         return authorize(authorization[7..]);
     }
 
-    private static Task WriteErrorAsync(HttpContext context, int statusCode, string code)
+    private static Task WriteErrorAsync(HttpContext context, int statusCode, string code,
+        string? activeUploadId = null)
     {
         context.Response.StatusCode = statusCode;
-        return context.Response.WriteAsJsonAsync(new UploadError(code), UploadJson, context.RequestAborted);
+        return string.IsNullOrEmpty(activeUploadId)
+            ? context.Response.WriteAsJsonAsync(new UploadError(code), UploadJson, context.RequestAborted)
+            : context.Response.WriteAsJsonAsync(new UploadConflictError(code, activeUploadId), UploadJson,
+                context.RequestAborted);
     }
 
     private sealed record UploadCreateRequest(string? RequestId, string? FileName, long? Size, string? Sha256);
 
     private sealed record UploadError(string Code);
+    private sealed record UploadConflictError(string Code, string ActiveUploadId);
     private sealed record PairRequest(string? Token, string? ClientName, string? ClientInstanceId,
         string? ClientPublicKey, string? ClientKeyTier);
     private sealed record PairRequestBody(string? ClientName, string? Platform, string? ClientInstanceId,

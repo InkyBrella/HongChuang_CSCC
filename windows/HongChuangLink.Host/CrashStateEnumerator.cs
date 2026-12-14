@@ -5,6 +5,175 @@ namespace HongChuangLink.Host;
 
 public sealed record CrashEnumerationReport(int TotalStatesChecked, int ViolationCount, IReadOnlyList<string> Violations);
 
+/// <summary>
+/// 在存储文件系统边界注入顺序与原子性故障变异的装饰器，使生产存储实现保持零变异分支。
+/// </summary>
+public sealed class MutatingStorageFileSystem : IStorageFileSystem
+{
+    private readonly IStorageFileSystem _inner;
+    private readonly UploadStorageMutation _mutation;
+    private readonly List<DeferredWrite> _deferredWrites = new();
+
+    public MutatingStorageFileSystem(IStorageFileSystem inner, UploadStorageMutation mutation)
+    {
+        ArgumentNullException.ThrowIfNull(inner);
+        _inner = inner;
+        _mutation = mutation;
+    }
+
+    public void CreateDirectory(string path) => _inner.CreateDirectory(path);
+
+    public IEnumerable<string> EnumerateDirectories(string path) => _inner.EnumerateDirectories(path);
+
+    public void DeleteDirectory(string path, bool recursive) => _inner.DeleteDirectory(path, recursive);
+
+    public bool FileExists(string path) => _inner.FileExists(path);
+
+    public long GetFileLength(string path) => _inner.GetFileLength(path);
+
+    public byte[] ReadAllBytes(string path) => _inner.ReadAllBytes(path);
+
+    public void DeleteFile(string path) => _inner.DeleteFile(path);
+
+    public void WriteThroughFile(string path, ReadOnlySpan<byte> bytes)
+    {
+        if (_mutation == UploadStorageMutation.InPlaceNonAtomicMetaWrite &&
+            path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+        {
+            var finalPath = path[..^4];
+            _inner.WriteInPlaceNonAtomic(finalPath, bytes);
+            return;
+        }
+
+        _inner.WriteThroughFile(path, bytes);
+    }
+
+    public void WriteInPlaceNonAtomic(string path, ReadOnlySpan<byte> bytes) =>
+        _inner.WriteInPlaceNonAtomic(path, bytes);
+
+    public void MoveFileWriteThrough(string sourcePath, string destinationPath, bool overwrite)
+    {
+        if (_mutation == UploadStorageMutation.InPlaceNonAtomicMetaWrite &&
+            sourcePath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
+            !_inner.FileExists(sourcePath))
+        {
+            return;
+        }
+
+        _inner.MoveFileWriteThrough(sourcePath, destinationPath, overwrite);
+
+        if (_mutation == UploadStorageMutation.PersistMetaBeforeDataWrite &&
+            _deferredWrites.Count > 0 &&
+            string.Equals(Path.GetFileName(destinationPath), "meta.json", StringComparison.OrdinalIgnoreCase))
+        {
+            FlushDeferredWrites();
+        }
+    }
+
+    public long GetAvailableFreeSpace(string rootPath) => _inner.GetAvailableFreeSpace(rootPath);
+
+    public IStorageWriteStream OpenOrCreateDataStream(string path, long preallocationSize = 0)
+    {
+        var innerStream = _inner.OpenOrCreateDataStream(path, preallocationSize);
+        return _mutation switch
+        {
+            UploadStorageMutation.OmitDataFlushBeforeMeta => new OmitFlushWriteStream(innerStream),
+            UploadStorageMutation.PersistMetaBeforeDataWrite => new DeferredWriteStream(this, innerStream),
+            _ => innerStream
+        };
+    }
+
+    public Stream OpenReadStream(string path) => _inner.OpenReadStream(path);
+
+    public void TryWriteMarkOfTheWeb(string destinationPath) => _inner.TryWriteMarkOfTheWeb(destinationPath);
+
+    private void FlushDeferredWrites()
+    {
+        var pending = new List<DeferredWrite>(_deferredWrites);
+        _deferredWrites.Clear();
+
+        var touchedStreams = new List<IStorageWriteStream>();
+        foreach (var write in pending)
+        {
+            write.InnerStream.Seek(write.Offset);
+            write.InnerStream.WriteAsync(write.Data, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            if (!touchedStreams.Contains(write.InnerStream))
+            {
+                touchedStreams.Add(write.InnerStream);
+            }
+        }
+
+        foreach (var stream in touchedStreams)
+        {
+            stream.FlushToDiskAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        }
+    }
+
+    private void DropDeferredWrites(IStorageWriteStream innerStream) =>
+        _deferredWrites.RemoveAll(item => ReferenceEquals(item.InnerStream, innerStream));
+
+    private sealed record DeferredWrite(IStorageWriteStream InnerStream, long Offset, byte[] Data);
+
+    private sealed class OmitFlushWriteStream : IStorageWriteStream
+    {
+        private readonly IStorageWriteStream _inner;
+
+        public OmitFlushWriteStream(IStorageWriteStream inner) => _inner = inner;
+
+        public void Seek(long offset) => _inner.Seek(offset);
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken) =>
+            _inner.WriteAsync(buffer, cancellationToken);
+
+        public void SetLength(long length) => _inner.SetLength(length);
+
+        public ValueTask FlushToDiskAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public void Dispose() => _inner.Dispose();
+    }
+
+    private sealed class DeferredWriteStream : IStorageWriteStream
+    {
+        private readonly MutatingStorageFileSystem _owner;
+        private readonly IStorageWriteStream _inner;
+        private long _position;
+
+        public DeferredWriteStream(MutatingStorageFileSystem owner, IStorageWriteStream inner)
+        {
+            _owner = owner;
+            _inner = inner;
+        }
+
+        public void Seek(long offset) => _position = offset;
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
+        {
+            if (!buffer.IsEmpty)
+            {
+                _owner._deferredWrites.Add(new DeferredWrite(_inner, _position, buffer.ToArray()));
+                _position += buffer.Length;
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        public void SetLength(long length)
+        {
+            _owner.DropDeferredWrites(_inner);
+            _position = Math.Min(_position, length);
+            _inner.SetLength(length);
+        }
+
+        public ValueTask FlushToDiskAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
+        public void Dispose()
+        {
+            _owner.DropDeferredWrites(_inner);
+            _inner.Dispose();
+        }
+    }
+}
+
 public sealed class SimulatedCrashFileSystem : IStorageFileSystem
 {
     private const int CrashHeadBytes = 4096;
@@ -166,11 +335,11 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
         _snapshots.Add(Clone());
         if (landsData)
         {
-            CaptureHeadSnapshot();
+            CapturePendingSnapshots();
         }
     }
 
-    private void CaptureHeadSnapshot()
+    private void CapturePendingSnapshots()
     {
         if (_pending.Count == 0)
         {
@@ -191,6 +360,29 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
         }
 
         _snapshots.Add(head);
+
+        if (_pending.Count >= 2)
+        {
+            var firstOnly = Clone();
+            var first = _pending[0];
+            firstOnly.ApplyToFiles(first.Path, first.Offset, first.Data);
+            _snapshots.Add(firstOnly);
+
+            var lastOnly = Clone();
+            var last = _pending[^1];
+            lastOnly.ApplyToFiles(last.Path, last.Offset, last.Data);
+            _snapshots.Add(lastOnly);
+        }
+
+        foreach (var pending in _pending)
+        {
+            if (pending.Data.Length > CrashHeadBytes)
+            {
+                var tornSector = Clone();
+                tornSector.ApplyToFiles(pending.Path, pending.Offset, pending.Data.AsSpan(0, CrashHeadBytes));
+                _snapshots.Add(tornSector);
+            }
+        }
     }
 
     private void EnsureParentDirectory(string path)
@@ -231,6 +423,7 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
     private void FlushStream(long streamId)
     {
         _snapshots.Add(Clone());
+        CapturePendingSnapshots();
 
         foreach (var pending in _pending)
         {
@@ -307,6 +500,9 @@ public static class CrashStateEnumerator
         var simRoot = Path.Combine(baseRoot, "store");
         var simInbox = Path.Combine(baseRoot, "inbox");
         var fileSystem = new SimulatedCrashFileSystem();
+        IStorageFileSystem storeFileSystem = mutation == UploadStorageMutation.None
+            ? fileSystem
+            : new MutatingStorageFileSystem(fileSystem, mutation);
         var violations = new List<string>();
         var checkedStates = 0;
         var durableAckedOffset = 0L;
@@ -344,6 +540,8 @@ public static class CrashStateEnumerator
                         violations.Add($"state {checkedStates}: durably acknowledged upload disappeared after crash");
                     }
 
+                    await VerifySecondRecoveryAsync(snapshot.Clone(), simRoot, simInbox, commitIntervalChunks,
+                        uploadId, expectedStatus: null, checkedStates, violations, cancellationToken);
                     continue;
                 }
 
@@ -382,11 +580,14 @@ public static class CrashStateEnumerator
                         violations.Add($"state {checkedStates}: committed offset regressed to {status.CommittedOffset} < {durableAck}");
                     }
                 }
+
+                await VerifySecondRecoveryAsync(snapshot.Clone(), simRoot, simInbox, commitIntervalChunks,
+                    uploadId, status, checkedStates, violations, cancellationToken);
             }
         }
 
         var sha256 = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
-        using var store = new UploadStore(simRoot, simInbox, commitIntervalChunks, fileSystem: fileSystem, mutation: mutation);
+        using var store = new UploadStore(simRoot, simInbox, commitIntervalChunks, fileSystem: storeFileSystem);
         var created = await store.CreateAsync(NewRequestId(), "payload.bin", payload.Length, sha256, cancellationToken);
         uploadId = created.Status.UploadId;
         await EvaluateAsync(fileSystem.DrainSnapshots(), 0, completedAck: false);
@@ -411,6 +612,249 @@ public static class CrashStateEnumerator
         await EvaluateAsync(new[] { fileSystem.Clone() }, durableAckedOffset, completedAck: true);
 
         return new CrashEnumerationReport(checkedStates, violations.Count, violations);
+    }
+
+    /// <summary>
+    /// 枚举并验证“首块刷盘 -> 从崩溃快照恢复并续传第二块 -> 取消上传”路径下的全部崩溃快照一致性。
+    /// </summary>
+    public static async Task<CrashEnumerationReport> VerifyCancelAndResumeWorkloadAsync(byte[] payload,
+        int commitIntervalChunks = 1, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+
+        var baseRoot = Path.Combine(Path.GetTempPath(), "hc-crashcancel-" + Guid.NewGuid().ToString("N"));
+        var simRoot = Path.Combine(baseRoot, "store");
+        var simInbox = Path.Combine(baseRoot, "inbox");
+        var fileSystem = new SimulatedCrashFileSystem();
+        var violations = new List<string>();
+        var checkedStates = 0;
+        var durableAckedOffset = 0L;
+        var uploadId = string.Empty;
+
+        async Task EvaluatePhaseAsync(IEnumerable<SimulatedCrashFileSystem> snapshots, long durableAck,
+            bool cancelPhase, bool cancelCompleted)
+        {
+            var dataPath = Path.Combine(simRoot, "uploads", uploadId, "data.part");
+            foreach (var snapshot in snapshots)
+            {
+                checkedStates++;
+                if (!InspectRawSnapshot(snapshot, simRoot, simInbox, uploadId, payload, checkedStates, violations))
+                {
+                    continue;
+                }
+
+                if (cancelCompleted && snapshot.FileExists(dataPath))
+                {
+                    violations.Add($"state {checkedStates}: cancelled upload retained data.part after CancelAsync returned");
+                }
+
+                if (snapshot.EnumerateFileContents(simInbox).Any())
+                {
+                    violations.Add($"state {checkedStates}: cancelled workload leaked file into inbox");
+                }
+
+                UploadStatus? status = null;
+                try
+                {
+                    using var recovered = new UploadStore(simRoot, simInbox, commitIntervalChunks, fileSystem: snapshot);
+                    status = await recovered.GetAsync(uploadId, cancellationToken);
+                }
+                catch (UploadException error) when (error.StatusCode == 404)
+                {
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    violations.Add($"state {checkedStates}: recovery threw {error.GetType().Name}");
+                    continue;
+                }
+
+                if (status is null)
+                {
+                    if (durableAck > 0 || cancelCompleted)
+                    {
+                        violations.Add($"state {checkedStates}: acknowledged upload disappeared after crash");
+                    }
+
+                    await VerifySecondRecoveryAsync(snapshot.Clone(), simRoot, simInbox, commitIntervalChunks,
+                        uploadId, expectedStatus: null, checkedStates, violations, cancellationToken);
+                    continue;
+                }
+
+                if (status.State == "completed")
+                {
+                    violations.Add($"state {checkedStates}: uncompleted/cancelled upload recovered as completed");
+                }
+                else if (status.State == "failed")
+                {
+                    violations.Add($"state {checkedStates}: upload unexpectedly recovered as failed");
+                }
+                else if (status.State == "receiving")
+                {
+                    if (cancelCompleted)
+                    {
+                        violations.Add($"state {checkedStates}: upload remained receiving after CancelAsync returned");
+                    }
+
+                    var committed = status.CommittedOffset;
+                    var consistent = committed >= durableAck && committed <= payload.Length &&
+                                     snapshot.FileExists(dataPath) &&
+                                     snapshot.GetFileLength(dataPath) == committed &&
+                                     snapshot.ReadAllBytes(dataPath).AsSpan(0, (int)committed)
+                                         .SequenceEqual(payload.AsSpan(0, (int)committed));
+                    if (!consistent)
+                    {
+                        violations.Add($"state {checkedStates}: receiving upload inconsistent at offset {committed} (durableAck={durableAck})");
+                    }
+                }
+                else if (status.State == "cancelled")
+                {
+                    if (!cancelPhase)
+                    {
+                        violations.Add($"state {checkedStates}: upload recovered as cancelled before CancelAsync started");
+                    }
+
+                    if (snapshot.FileExists(dataPath))
+                    {
+                        violations.Add($"state {checkedStates}: recovered cancelled upload still has data.part");
+                    }
+                }
+                else
+                {
+                    violations.Add($"state {checkedStates}: unexpected upload state '{status.State}'");
+                }
+
+                await VerifySecondRecoveryAsync(snapshot.Clone(), simRoot, simInbox, commitIntervalChunks,
+                    uploadId, status, checkedStates, violations, cancellationToken);
+            }
+        }
+
+        var sha256 = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+        int chunkSize;
+        using (var initialStore = new UploadStore(simRoot, simInbox, commitIntervalChunks, fileSystem: fileSystem))
+        {
+            var created = await initialStore.CreateAsync(NewRequestId(), "cancel-resume.bin", payload.Length, sha256,
+                cancellationToken);
+            uploadId = created.Status.UploadId;
+            chunkSize = created.Status.ChunkSize;
+            if (payload.Length <= chunkSize)
+            {
+                throw new ArgumentOutOfRangeException(nameof(payload),
+                    "Payload must span at least two chunks to verify resume and cancel.");
+            }
+
+            await EvaluatePhaseAsync(fileSystem.DrainSnapshots(), durableAckedOffset, cancelPhase: false,
+                cancelCompleted: false);
+
+            var initialChunksToWrite = payload.Length > (long)chunkSize * commitIntervalChunks
+                ? Math.Clamp(commitIntervalChunks, 1, 64)
+                : 1;
+            var offset = 0L;
+            for (var chunkIndex = 0; chunkIndex < initialChunksToWrite; chunkIndex++)
+            {
+                var length = (int)Math.Min(chunkSize, payload.Length - offset);
+                using var body = new MemoryStream(payload, (int)offset, length, writable: false);
+                var flushesBefore = fileSystem.FlushCount;
+                var chunkStatus = await initialStore.PutChunkAsync(uploadId, offset, length, body, cancellationToken);
+                await EvaluatePhaseAsync(fileSystem.DrainSnapshots(), durableAckedOffset, cancelPhase: false,
+                    cancelCompleted: false);
+                if (fileSystem.FlushCount > flushesBefore)
+                {
+                    durableAckedOffset = Math.Max(durableAckedOffset, chunkStatus.CommittedOffset);
+                }
+
+                offset += length;
+            }
+        }
+
+        var resumedFileSystem = fileSystem.Clone();
+        using var resumedStore = new UploadStore(simRoot, simInbox, commitIntervalChunks, fileSystem: resumedFileSystem);
+        await EvaluatePhaseAsync(resumedFileSystem.DrainSnapshots(), durableAckedOffset, cancelPhase: false,
+            cancelCompleted: false);
+
+        var resumedStatus = await resumedStore.GetAsync(uploadId, cancellationToken);
+        if (resumedStatus.State != "receiving" || resumedStatus.CommittedOffset < durableAckedOffset)
+        {
+            violations.Add(
+                $"resume check: expected receiving at >= {durableAckedOffset}, got ({resumedStatus.State}, {resumedStatus.CommittedOffset})");
+        }
+        else
+        {
+            var offset = resumedStatus.CommittedOffset;
+            var targetChunks = offset == 0 ? 2 : 1;
+            for (var index = 0; index < targetChunks && offset < payload.Length; index++)
+            {
+                var length = (int)Math.Min(chunkSize, payload.Length - offset);
+                using var body = new MemoryStream(payload, (int)offset, length, writable: false);
+                var flushesBefore = resumedFileSystem.FlushCount;
+                var nextStatus = await resumedStore.PutChunkAsync(uploadId, offset, length, body, cancellationToken);
+                await EvaluatePhaseAsync(resumedFileSystem.DrainSnapshots(), durableAckedOffset, cancelPhase: false,
+                    cancelCompleted: false);
+                if (resumedFileSystem.FlushCount > flushesBefore)
+                {
+                    durableAckedOffset = Math.Max(durableAckedOffset, nextStatus.CommittedOffset);
+                }
+
+                offset += length;
+            }
+
+            var cancelled = await resumedStore.CancelAsync(uploadId, cancellationToken);
+            if (cancelled.State != "cancelled")
+            {
+                violations.Add($"cancel result: expected cancelled, got {cancelled.State}");
+            }
+
+            await EvaluatePhaseAsync(resumedFileSystem.DrainSnapshots(), durableAckedOffset, cancelPhase: true,
+                cancelCompleted: false);
+            await EvaluatePhaseAsync(new[] { resumedFileSystem.Clone() }, durableAckedOffset, cancelPhase: true,
+                cancelCompleted: true);
+        }
+
+        return new CrashEnumerationReport(checkedStates, violations.Count, violations);
+    }
+
+    private static async Task VerifySecondRecoveryAsync(SimulatedCrashFileSystem secondSnapshot, string simRoot,
+        string simInbox, int commitIntervalChunks, string uploadId, UploadStatus? expectedStatus, int stateIndex,
+        List<string> violations, CancellationToken cancellationToken)
+    {
+        UploadStatus? secondStatus = null;
+        try
+        {
+            using var secondRecovered = new UploadStore(simRoot, simInbox, commitIntervalChunks,
+                fileSystem: secondSnapshot);
+            secondStatus = await secondRecovered.GetAsync(uploadId, cancellationToken);
+        }
+        catch (UploadException error) when (error.StatusCode == 404)
+        {
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            violations.Add($"state {stateIndex}: second recovery threw {error.GetType().Name}");
+            return;
+        }
+
+        if (expectedStatus is null)
+        {
+            if (secondStatus is not null)
+            {
+                violations.Add($"state {stateIndex}: second recovery resurrected missing upload in state {secondStatus.State}");
+            }
+
+            return;
+        }
+
+        if (secondStatus is null)
+        {
+            violations.Add($"state {stateIndex}: second recovery lost upload that was in state {expectedStatus.State}");
+            return;
+        }
+
+        if (secondStatus.State != expectedStatus.State ||
+            secondStatus.CommittedOffset < expectedStatus.CommittedOffset ||
+            secondStatus.FileName != expectedStatus.FileName)
+        {
+            violations.Add(
+                $"state {stateIndex}: second recovery regressed ({expectedStatus.State}, {expectedStatus.CommittedOffset}) to ({secondStatus.State}, {secondStatus.CommittedOffset})");
+        }
     }
 
     private static bool InspectRawSnapshot(SimulatedCrashFileSystem snapshot, string simRoot, string simInbox,

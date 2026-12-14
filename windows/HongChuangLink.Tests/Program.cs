@@ -152,6 +152,8 @@ Console.WriteLine("PASS: Hardware root tier fallback/TPM2, client keyTier persis
 await P3LifecycleAndMessageTests.RunAsync(token);
 await P4MediaAndVirtualPhoneTests.RunAsync(token);
 await P45ASecurityAndDeadlockTests.RunAsync(token);
+await P45BStorageTests.RunAsync(token);
+await P45BEpochAndMessageTests.RunAsync(token);
 
 if (OperatingSystem.IsWindows())
 {
