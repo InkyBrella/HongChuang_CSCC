@@ -37,7 +37,8 @@ public sealed record PendingPairRequestSnapshot(
     string Platform,
     string RemoteIp,
     string VerificationCode,
-    DateTimeOffset ExpiresAtUtc);
+    DateTimeOffset ExpiresAtUtc,
+    bool IsApprovedAwaitingPhone = false);
 
 /// <summary>
 /// 设备发现与自动重连偏好快照。
@@ -123,7 +124,8 @@ public static class DiscoveryControlBridge
                 item.Platform,
                 item.RemoteIp,
                 item.VerificationCode,
-                item.ExpiresAtUtc))
+                item.ExpiresAtUtc,
+                item.IsApprovedAwaitingPhone))
             .ToList();
     }
 

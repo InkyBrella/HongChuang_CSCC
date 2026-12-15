@@ -42,6 +42,15 @@ public enum PairPollOutcome
     Forbidden
 }
 
+public enum PairAcknowledgeOutcome
+{
+    Redeemed,
+    NotFound,
+    Forbidden,
+    InvalidState,
+    StorageFailed
+}
+
 /// <summary>
 /// In-memory registry of verification-code pairing requests using a Commit-Reveal short authentication string
 /// (SAS). The phone first commits to a nonce, the host answers with its own nonce, the phone reveals its nonce,
@@ -67,10 +76,10 @@ public sealed class PairRequestStore
     public static TimeSpan Lifetime { get; } = TimeSpan.FromSeconds(120);
 
     /// <summary>
-    /// Window during which an approved device identifier remains re-readable by the holder of the poll token
-    /// before transitioning to <see cref="StatusRedeemed"/> if no acknowledgement was received.
+    /// Window during which an operator-approved request awaits the phone's mutual confirmation (<c>/ack</c>)
+    /// before expiring without persisting any device record.
     /// </summary>
-    public static TimeSpan ClaimWindow { get; } = TimeSpan.FromSeconds(30);
+    public static TimeSpan ClaimWindow { get; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// How long a request stays answerable after its expiry time, so a slow poller still learns the outcome.
@@ -245,7 +254,9 @@ public sealed class PairRequestStore
                 List<(string RequestId, bool WasAwaitingReveal)>? superseded = null;
                 foreach (var entry in _byId.Values)
                 {
-                    if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) &&
+                    if ((entry.Status == StatusPending ||
+                         entry.Status == StatusAwaitingReveal ||
+                         (entry.Status == StatusApproved && !entry.Issued)) &&
                         string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
                         string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
                     {
@@ -275,7 +286,9 @@ public sealed class PairRequestStore
                 var pendingFromSource = 0;
                 foreach (var entry in _byId.Values)
                 {
-                    if (entry.Status != StatusPending && entry.Status != StatusAwaitingReveal)
+                    if (entry.Status != StatusPending &&
+                        entry.Status != StatusAwaitingReveal &&
+                        !(entry.Status == StatusApproved && !entry.Issued))
                     {
                         continue;
                     }
@@ -418,10 +431,16 @@ public sealed class PairRequestStore
         {
             windowChanged = PruneLocked();
             result = _byId.Values
-                .Where(entry => entry.Status == StatusPending)
-                .OrderBy(entry => entry.ExpiresAtUtc)
-                .Select(entry => new PendingPairRequestInfo(entry.RequestId, entry.ClientName, entry.Platform,
-                    entry.RemoteIp, entry.VerificationCode, entry.ExpiresAtUtc))
+                .Where(entry => entry.Status == StatusPending || (entry.Status == StatusApproved && !entry.Issued))
+                .OrderBy(entry => entry.Status == StatusApproved ? entry.ClaimExpiresAtUtc : entry.ExpiresAtUtc)
+                .Select(entry => new PendingPairRequestInfo(
+                    entry.RequestId,
+                    entry.ClientName,
+                    entry.Platform,
+                    entry.RemoteIp,
+                    entry.VerificationCode,
+                    entry.Status == StatusApproved ? entry.ClaimExpiresAtUtc : entry.ExpiresAtUtc,
+                    IsApprovedAwaitingPhone: entry.Status == StatusApproved))
                 .ToArray();
         }
 
@@ -435,25 +454,34 @@ public sealed class PairRequestStore
 
     public bool Approve(string? requestId)
     {
-        bool windowChanged;
+        var notifyWindowChanged = false;
         bool approved;
-        lock (_gate)
+        try
         {
-            windowChanged = PruneLocked();
-            if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
+            lock (_gate)
             {
-                approved = false;
-            }
-            else
-            {
-                entry.Status = StatusApproved;
-                approved = true;
+                notifyWindowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
+                {
+                    approved = false;
+                }
+                else
+                {
+                    entry.Status = StatusApproved;
+                    entry.DeviceId ??= NewSecret(16);
+                    entry.Claimable = true;
+                    entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
+                    approved = true;
+                    notifyWindowChanged = true;
+                }
             }
         }
-
-        if (windowChanged)
+        finally
         {
-            RaiseWindowStateChanged();
+            if (notifyWindowChanged)
+            {
+                RaiseWindowStateChanged();
+            }
         }
 
         return approved;
@@ -467,15 +495,68 @@ public sealed class PairRequestStore
             lock (_gate)
             {
                 notifyWindowChanged = PruneLocked();
-                if (requestId is null || !_byId.TryGetValue(requestId, out var entry) || entry.Status != StatusPending)
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
                 {
                     return false;
                 }
 
-                entry.Status = StatusRejected;
-                RecordWindowFailureLocked(_clock.GetUtcNow());
-                notifyWindowChanged = true;
-                return true;
+                if (entry.Status == StatusPending)
+                {
+                    entry.Status = StatusRejected;
+                    RecordWindowFailureLocked(_clock.GetUtcNow());
+                    notifyWindowChanged = true;
+                    return true;
+                }
+
+                if (entry.Status == StatusApproved && !entry.Issued)
+                {
+                    entry.Status = StatusRejected;
+                    entry.Claimable = false;
+                    entry.DeviceId = null;
+                    notifyWindowChanged = true;
+                    return true;
+                }
+
+                return false;
+            }
+        }
+        finally
+        {
+            if (notifyWindowChanged)
+            {
+                RaiseWindowStateChanged();
+            }
+        }
+    }
+
+    public (PairPollOutcome Outcome, string? Status) CancelByClient(string? requestId, string? pollToken)
+    {
+        var notifyWindowChanged = false;
+        try
+        {
+            lock (_gate)
+            {
+                notifyWindowChanged = PruneLocked();
+                if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+                {
+                    return (PairPollOutcome.NotFound, null);
+                }
+
+                if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+                {
+                    return (PairPollOutcome.Forbidden, null);
+                }
+
+                if (!entry.Issued &&
+                    entry.Status is StatusAwaitingReveal or StatusPending or StatusApproved)
+                {
+                    entry.Status = StatusCancelled;
+                    entry.Claimable = false;
+                    entry.DeviceId = null;
+                    notifyWindowChanged = true;
+                }
+
+                return (PairPollOutcome.Ok, entry.Status);
             }
         }
         finally
@@ -488,13 +569,18 @@ public sealed class PairRequestStore
     }
 
     /// <summary>
-    /// Resolves the current status for the poll-token holder. When approved and unclaimed, invokes
-    /// <paramref name="issue"/> once to register the asymmetric device record, keeps the approved device
-    /// identifier re-readable for <see cref="ClaimWindow"/>, and never emits a symmetric credential.
+    /// Side-effect-free status query for the poll-token holder. Operator approval allocates a candidate
+    /// <c>DeviceId</c> in memory, while durable registration in <see cref="DeviceStore"/> is deferred until
+    /// mutual confirmation via <see cref="Acknowledge(string?,string?,Func{string,bool}?)"/>.
     /// </summary>
+    public (PairPollOutcome Outcome, PairRequestResponse? Response) Poll(string? requestId, string? pollToken,
+        string serverId, string serverName) =>
+        Poll(requestId, pollToken, static () => (string.Empty, null), serverId, serverName);
+
     public (PairPollOutcome Outcome, PairRequestResponse? Response) Poll(string? requestId, string? pollToken,
         Func<(string DeviceId, string? Credential)> issue, string serverId, string serverName)
     {
+        _ = issue;
         var windowChanged = false;
         try
         {
@@ -513,22 +599,8 @@ public sealed class PairRequestStore
 
                 if (entry.Status == StatusApproved)
                 {
-                    if (!entry.Issued)
-                    {
-                        var issued = issue();
-                        entry.Issued = true;
-                        entry.Claimable = true;
-                        entry.DeviceId = issued.DeviceId;
-                        entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
-                    }
-
-                    if (entry.Claimable)
-                    {
-                        return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
-                            entry.DeviceId, null, serverId, serverName));
-                    }
-
-                    return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusRedeemed,
+                    entry.DeviceId ??= NewSecret(16);
+                    return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
                         entry.DeviceId, null, serverId, serverName));
                 }
 
@@ -547,35 +619,95 @@ public sealed class PairRequestStore
 
     public bool Acknowledge(string? requestId, string? pollToken)
     {
-        var windowChanged = false;
+        var (outcome, _) = Acknowledge(requestId, pollToken, commitDevice: null);
+        return outcome == PairAcknowledgeOutcome.Redeemed;
+    }
+
+    /// <summary>
+    /// Finalizes mutual confirmation after both the desktop operator clicked Allow (<see cref="StatusApproved"/>)
+    /// and the phone user confirmed the 6-digit SAS code. Invokes <paramref name="commitDevice"/> outside
+    /// <see cref="_gate"/> exactly once to persist the device record, and answers retries idempotently.
+    /// </summary>
+    public (PairAcknowledgeOutcome Outcome, string? DeviceId) Acknowledge(string? requestId, string? pollToken,
+        Func<string, bool>? commitDevice)
+    {
+        var notifyWindowChanged = false;
+        string? candidateDeviceId = null;
+        var needsCommit = false;
         try
         {
             lock (_gate)
             {
-                windowChanged = PruneLocked();
+                notifyWindowChanged = PruneLocked();
                 if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
                 {
-                    return false;
+                    return (PairAcknowledgeOutcome.NotFound, null);
                 }
 
                 if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
                 {
-                    return false;
+                    return (PairAcknowledgeOutcome.Forbidden, null);
                 }
 
-                if (entry.Issued)
+                if (entry.Issued && entry.Status == StatusRedeemed)
                 {
+                    return (PairAcknowledgeOutcome.Redeemed, entry.DeviceId);
+                }
+
+                if (entry.Status != StatusApproved || entry.Committing)
+                {
+                    return (PairAcknowledgeOutcome.InvalidState, null);
+                }
+
+                candidateDeviceId = entry.DeviceId ??= NewSecret(16);
+                if (commitDevice is null)
+                {
+                    entry.Issued = true;
                     entry.Claimable = false;
                     entry.Status = StatusRedeemed;
-                    return true;
+                    notifyWindowChanged = true;
+                    return (PairAcknowledgeOutcome.Redeemed, candidateDeviceId);
                 }
 
-                return false;
+                entry.Committing = true;
+                needsCommit = true;
             }
+
+            if (needsCommit)
+            {
+                var committed = false;
+                try
+                {
+                    committed = commitDevice!(candidateDeviceId!);
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        if (_byId.TryGetValue(requestId!, out var entry))
+                        {
+                            entry.Committing = false;
+                            if (committed)
+                            {
+                                entry.Issued = true;
+                                entry.Claimable = false;
+                                entry.Status = StatusRedeemed;
+                                notifyWindowChanged = true;
+                            }
+                        }
+                    }
+                }
+
+                return committed
+                    ? (PairAcknowledgeOutcome.Redeemed, candidateDeviceId)
+                    : (PairAcknowledgeOutcome.StorageFailed, null);
+            }
+
+            return (PairAcknowledgeOutcome.InvalidState, null);
         }
         finally
         {
-            if (windowChanged)
+            if (notifyWindowChanged)
             {
                 RaiseWindowStateChanged();
             }
@@ -677,7 +809,7 @@ public sealed class PairRequestStore
         Entry? oldestTerminal = null;
         foreach (var entry in _byId.Values)
         {
-            if (entry.Status is not (StatusExpired or StatusRejected or StatusRedeemed))
+            if (entry.Status is not (StatusExpired or StatusRejected or StatusCancelled or StatusRedeemed))
             {
                 continue;
             }
@@ -715,12 +847,15 @@ public sealed class PairRequestStore
             if (entry.Status == StatusPending && now >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
+                windowChanged = true;
             }
 
-            if (entry.Claimable && now >= entry.ClaimExpiresAtUtc)
+            if (entry.Status == StatusApproved && !entry.Issued && entry.Claimable && now >= entry.ClaimExpiresAtUtc)
             {
                 entry.Claimable = false;
-                entry.Status = StatusRedeemed;
+                entry.DeviceId = null;
+                entry.Status = StatusExpired;
+                windowChanged = true;
             }
 
             if (now >= entry.ExpiresAtUtc + Retention)
@@ -827,6 +962,7 @@ public sealed class PairRequestStore
     public const string StatusPending = "pending";
     public const string StatusApproved = "approved";
     public const string StatusRejected = "rejected";
+    public const string StatusCancelled = "cancelled";
     public const string StatusExpired = "expired";
     public const string StatusRedeemed = "redeemed";
 
@@ -846,6 +982,7 @@ public sealed class PairRequestStore
         public byte[] NsBytes { get; init; } = Array.Empty<byte>();
         public DateTimeOffset ExpiresAtUtc { get; init; }
         public string Status { get; set; } = StatusAwaitingReveal;
+        public bool Committing { get; set; }
         public bool Issued { get; set; }
         public bool Claimable { get; set; }
         public string? DeviceId { get; set; }

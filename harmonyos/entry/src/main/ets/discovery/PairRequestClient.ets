@@ -100,6 +100,11 @@ interface PairRequestStatusPayload {
   serverName: string;
 }
 
+interface AckPayload {
+  deviceId?: string | null;
+  status?: string;
+}
+
 function derToPem(caDer: string): string {
   const normalized = caDer.replace(/\s/g, '');
   const lines = normalized.match(/.{1,64}/g) ?? [];
@@ -371,6 +376,32 @@ export async function pollPairRequestOnce(_context: common.Context, info: Discov
   return result;
 }
 
+export function discardPendingPairKey(requestId: string): void {
+  if (requestId.length === 0 || !pendingPrivateKeys.has(requestId)) {
+    return;
+  }
+  const privateKey = pendingPrivateKeys.get(requestId);
+  pendingPrivateKeys.delete(requestId);
+  if (privateKey !== undefined) {
+    deleteDeviceKeyIfHuks(privateKey).catch(() => {});
+  }
+}
+
+export async function cancelPairRequest(info: DiscoverHostInfo | undefined, requestId: string,
+  pollToken: string): Promise<void> {
+  discardPendingPairKey(requestId);
+  if (info !== undefined && requestId.length > 0 && pollToken.length > 0) {
+    const caPem = derToPem(info.caDer);
+    const url = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' +
+      requestId + '/cancel';
+    const headers: rcp.RequestHeaders = { 'X-Pair-Token': pollToken };
+    try {
+      await performRequest(url, 'POST', headers, undefined, caPem, info.spkiSha256, true);
+    } catch (_error) {
+    }
+  }
+}
+
 export async function finalizeConfirmedPairRequest(context: common.Context, info: DiscoverHostInfo,
   requestId: string, pollToken: string, deviceId: string, credential: string): Promise<void> {
   setPairingFilesDir(context.filesDir);
@@ -380,12 +411,37 @@ export async function finalizeConfirmedPairRequest(context: common.Context, info
     caDer: info.caDer,
     pin: info.spkiSha256
   };
+  const caPem = derToPem(info.caDer);
+  const ackUrl = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' + requestId + '/ack';
+  const ackHeaders: rcp.RequestHeaders = { 'X-Pair-Token': pollToken };
+  let ackResponse: HttpTextResponse;
+  try {
+    ackResponse = await performRequest(ackUrl, 'POST', ackHeaders, undefined, caPem, info.spkiSha256, true);
+  } catch (_error) {
+    throw new Error('无法向电脑端发送确认信息，请检查网络连接后重试。');
+  }
+  if (ackResponse.statusCode !== 200) {
+    discardPendingPairKey(requestId);
+    throw new Error('电脑端已取消或连接请求已超时，请重新发起配对。');
+  }
+  let confirmedDeviceId = deviceId;
+  try {
+    const ackPayload = JSON.parse(ackResponse.body) as AckPayload | null;
+    if (ackPayload !== null && typeof ackPayload.deviceId === 'string' && ackPayload.deviceId.length > 0) {
+      confirmedDeviceId = ackPayload.deviceId;
+    }
+  } catch (_error) {
+  }
+  if (confirmedDeviceId.length === 0) {
+    discardPendingPairKey(requestId);
+    throw new Error('电脑端未返回有效的设备标识，请重新发起配对。');
+  }
   const privateKey = pendingPrivateKeys.get(requestId);
   pendingPrivateKeys.delete(requestId);
-  const credentialPair: PairingCredential = { deviceId: deviceId, credential: credential, privateKey: privateKey };
+  const credentialPair: PairingCredential = { deviceId: confirmedDeviceId, credential: credential, privateKey: privateKey };
   await savePairingForDevice(preview, credentialPair, true);
   const record: PairedComputerRecord = {
-    deviceId,
+    deviceId: confirmedDeviceId,
     deviceName: info.deviceName,
     address: info.address,
     port: String(info.httpsPort),
@@ -396,12 +452,4 @@ export async function finalizeConfirmedPairRequest(context: common.Context, info
     lastSeenMs: Date.now()
   };
   await upsertPairedComputerRecord(context, record);
-  const caPem = derToPem(info.caDer);
-  const ackUrl = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' + requestId + '/ack';
-  const ackHeaders: rcp.RequestHeaders = { 'X-Pair-Token': pollToken };
-  try {
-    await performRequest(ackUrl, 'POST', ackHeaders, undefined, caPem, info.spkiSha256, true);
-  } catch (_error) {
-    return;
-  }
 }

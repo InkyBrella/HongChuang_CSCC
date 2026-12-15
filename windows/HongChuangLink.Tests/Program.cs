@@ -912,17 +912,27 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             "approved asymmetric poll returns deviceId without symmetric credential");
         Require(Field(approved.Body, "serverId") == identity.ServerId && Field(approved.Body, "serverName") == "测试电脑",
             "approved poll carries server identity");
+        Require(devices.GetDevices().Count == 0,
+            "mutual confirmation: desktop approval + phone poll must not persist device before phone ack");
+        Require(pairRequests.GetPending().Any(p => p.RequestId == requestId && p.IsApprovedAwaitingPhone),
+            "approved request remains visible in awaiting-phone state until ack or cancel");
 
         // 3A-C9: retrying poll with the valid pollToken within ClaimWindow recovers lost response idempotently.
         var retryApproved = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(Field(retryApproved.Body, "status") == "approved" &&
             Field(retryApproved.Body, "deviceId") == approvedDeviceId &&
-            Field(retryApproved.Body, "credential") is null,
-            "3A-C9 retry poll within claim window returns same approved deviceId");
+            Field(retryApproved.Body, "credential") is null &&
+            devices.GetDevices().Count == 0,
+            "3A-C9 retry poll within claim window returns same candidate deviceId without persisting");
 
         var ackResp = await SendAsync(authClient, AckRequest(origin, requestId, pollToken), token);
-        Require(ackResp.Status == HttpStatusCode.OK && Field(ackResp.Body, "status") == "redeemed",
-            "ack marks pairing request redeemed");
+        Require(ackResp.Status == HttpStatusCode.OK && Field(ackResp.Body, "status") == "redeemed" &&
+            Field(ackResp.Body, "deviceId") == approvedDeviceId,
+            "ack marks pairing request redeemed and commits device record");
+        var retryAckResp = await SendAsync(authClient, AckRequest(origin, requestId, pollToken), token);
+        Require(retryAckResp.Status == HttpStatusCode.OK && Field(retryAckResp.Body, "deviceId") == approvedDeviceId &&
+            devices.GetDevices().Count == 1,
+            "retrying ack is idempotent and does not duplicate device entries");
 
         var redeemed = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(Field(redeemed.Body, "status") == "redeemed" && Field(redeemed.Body, "credential") is null &&
@@ -939,6 +949,51 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         var badCredential = await SendAsync(authClient, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
             approvedSessionToken + "x"), token);
         Require(badCredential.Status == HttpStatusCode.Unauthorized, "wrong session token rejected");
+
+        // Mutual confirmation regression:
+        // 1) Desktop approves, then phone cancels -> neither side persists a paired device.
+        var (cancelAfterApproveId, cancelAfterApproveToken, _) = await SubmitAndRevealSasAsync(authClient, origin,
+            identity, "取消配对手机", "inst-cancel-after-approve", firstPhoneSpki);
+        Require(pairRequests.Approve(cancelAfterApproveId), "approve before phone cancel succeeds");
+        var polledBeforeCancel = await SendAsync(authClient,
+            PollRequest(origin, cancelAfterApproveId, cancelAfterApproveToken), token);
+        Require(Field(polledBeforeCancel.Body, "status") == "approved" && devices.GetDevices().Count == 1,
+            "polling approved request before phone decision does not add device to DeviceStore");
+        var forgedCancelMsg = new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, $"/v1/pair/requests/{cancelAfterApproveId}/cancel"));
+        forgedCancelMsg.Headers.Add("X-Pair-Token", "wrong-token");
+        Require((await SendAsync(authClient, forgedCancelMsg, token)).Status == HttpStatusCode.Forbidden,
+            "cancel with wrong X-Pair-Token is forbidden");
+        var cancelMsg = new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, $"/v1/pair/requests/{cancelAfterApproveId}/cancel"));
+        cancelMsg.Headers.Add("X-Pair-Token", cancelAfterApproveToken);
+        var cancelResp = await SendAsync(authClient, cancelMsg, token);
+        Require(cancelResp.Status == HttpStatusCode.OK && Field(cancelResp.Body, "status") == "cancelled",
+            "phone cancel transitions approved request to cancelled");
+        Require(!pairRequests.GetPending().Any(p => p.RequestId == cancelAfterApproveId),
+            "cancelled request immediately leaves pending banner list");
+        var ackAfterCancel = await SendAsync(authClient,
+            AckRequest(origin, cancelAfterApproveId, cancelAfterApproveToken), token);
+        Require(ackAfterCancel.Status == HttpStatusCode.Conflict && devices.GetDevices().Count == 1,
+            "ack after phone cancel is rejected and DeviceStore stays unchanged");
+
+        // 2) Desktop approves, then desktop withdraws before phone confirms -> DeviceStore stays unchanged.
+        var (withdrawId, withdrawToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
+            "被撤回手机", "inst-desktop-withdraw", firstPhoneSpki);
+        Require(pairRequests.Approve(withdrawId), "approve before desktop withdraw succeeds");
+        Require(pairRequests.Reject(withdrawId), "desktop withdraw while awaiting phone confirmation succeeds");
+        var ackAfterWithdraw = await SendAsync(authClient, AckRequest(origin, withdrawId, withdrawToken), token);
+        Require(ackAfterWithdraw.Status == HttpStatusCode.Conflict && devices.GetDevices().Count == 1,
+            "ack after desktop withdraw is rejected and DeviceStore stays unchanged");
+
+        // 3) Desktop approves, phone never confirms until ClaimWindow expires -> transitions to expired without persisting.
+        var (unclaimedId, unclaimedToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
+            "未确认超时手机", "inst-unclaimed-expire", firstPhoneSpki);
+        Require(pairRequests.Approve(unclaimedId), "approve before claim timeout succeeds");
+        clock.Advance(PairRequestStore.ClaimWindow + TimeSpan.FromSeconds(1));
+        var unclaimedPoll = await SendAsync(authClient, PollRequest(origin, unclaimedId, unclaimedToken), token);
+        Require(Field(unclaimedPoll.Body, "status") == "expired" && devices.GetDevices().Count == 1,
+            "unacknowledged approved request expires cleanly without persisting to DeviceStore");
 
         // Reject flow.
         var (rejectId, rejectPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "被拒手机",
@@ -1165,6 +1220,8 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(restartedPairs.Approve(dedupId1), "first dedup pair request approved");
             var dedupPoll1 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId1, dedupToken1), token);
             var dedupDevice1 = Field(dedupPoll1.Body, "deviceId")!;
+            Require((await SendAsync(authClient, AckRequest(restartedOrigin, dedupId1, dedupToken1), token)).Status ==
+                HttpStatusCode.OK, "first dedup pair request acknowledged");
             var dedupCred1 = await IssueSessionTokenAsync(authClient, restartedOrigin, identity, dedupDevice1,
                 dedupKey1, token);
             Require(restartedDevices.GetDevices().Count == 2, "distinct clientInstanceId adds second device");
@@ -1178,6 +1235,12 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(restartedPairs.Approve(dedupId2), "second dedup pair request approved");
             var dedupPoll2 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId2, dedupToken2), token);
             var dedupDevice2 = Field(dedupPoll2.Body, "deviceId")!;
+            var stillValidBeforeAck = await SendAsync(authClient, Authorized(HttpMethod.Get,
+                new Uri(restartedOrigin, "/v1/devices/self"), dedupCred1), token);
+            Require(stillValidBeforeAck.Status == HttpStatusCode.OK,
+                "existing pairing is not overwritten until phone sends mutual ack");
+            Require((await SendAsync(authClient, AckRequest(restartedOrigin, dedupId2, dedupToken2), token)).Status ==
+                HttpStatusCode.OK, "second dedup pair request acknowledged");
             var dedupCred2 = await IssueSessionTokenAsync(authClient, restartedOrigin, identity, dedupDevice2,
                 dedupKey2, token);
             Require(restartedDevices.GetDevices().Count == 2,
@@ -2896,7 +2959,13 @@ static async Task RunP2TrustAndConnectionTestsAsync(CancellationToken token)
         var polled = await SendAsync(client, pollMsg, token);
         var deviceId = Field(polled.Body, "deviceId")!;
         Require(polled.Status == HttpStatusCode.OK && Field(polled.Body, "status") == "approved",
-            "P2: approved poll returns device id");
+            "P2: approved poll returns candidate device id");
+        Require(devices.GetDevice(deviceId) is null,
+            "P2: candidate device is not persisted before phone ack");
+        var p2AckMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/ack"));
+        p2AckMsg.Headers.Add("X-Pair-Token", pollToken);
+        Require((await SendAsync(client, p2AckMsg, token)).Status == HttpStatusCode.OK,
+            "P2: phone ack commits approved pair request");
         Require(devices.GetDevice(deviceId)?.KeyTier == DeviceStore.KeyTierHuksTee,
             "P2: stored device keeps the reported huks_tee key tier");
 

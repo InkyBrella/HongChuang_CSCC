@@ -219,7 +219,7 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="6">
-                                    <TextBlock Text="有一台手机请求连接到这台电脑" FontSize="16" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="PendingRequestTitleText" Text="有一台手机请求连接到这台电脑" FontSize="16" FontWeight="SemiBold" />
                                     <TextBlock x:Name="PendingRequestClientText"
                                                FontSize="13"
                                                TextWrapping="Wrap" />

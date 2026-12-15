@@ -493,17 +493,7 @@ public static class ProbeHost
             http.Response.Headers.CacheControl = "no-store";
             var requestId = http.Request.RouteValues["requestId"] as string;
             var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
-            var name = pairs.GetDeviceName(requestId);
-            var clientInstanceId = pairs.GetClientInstanceId(requestId);
-            var clientPublicKey = pairs.GetClientPublicKey(requestId);
-            var clientKeyTier = pairs.GetClientKeyTier(requestId);
-            var (outcome, response) = pairs.Poll(requestId, pollToken, () =>
-            {
-                var added = devices.AddDevice(name ?? "HarmonyOS 手机", "harmonyos",
-                    http.Connection.RemoteIpAddress?.ToString(), clientInstanceId, clientPublicKey, clientKeyTier)
-                    ?? throw new InvalidOperationException("Device store is unavailable.");
-                return (added.DeviceId, null);
-            }, context.Identity.ServerId, context.DeviceName);
+            var (outcome, response) = pairs.Poll(requestId, pollToken, context.Identity.ServerId, context.DeviceName);
 
             switch (outcome)
             {
@@ -513,14 +503,9 @@ public static class ProbeHost
                     return Results.Json(new { code = "forbidden" }, statusCode: 403);
             }
 
-            if (response!.Status == PairRequestStore.StatusApproved)
-            {
-                control.NotifyDevicesChanged();
-            }
-
             return Results.Json(new
             {
-                requestId = response.RequestId,
+                requestId = response!.RequestId,
                 status = response.Status,
                 deviceId = response.DeviceId,
                 credential = response.Credential,
@@ -534,12 +519,58 @@ public static class ProbeHost
             http.Response.Headers.CacheControl = "no-store";
             var requestId = http.Request.RouteValues["requestId"] as string;
             var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
-            if (!pairs.Acknowledge(requestId, pollToken))
+            var name = pairs.GetDeviceName(requestId);
+            var clientInstanceId = pairs.GetClientInstanceId(requestId);
+            var clientPublicKey = pairs.GetClientPublicKey(requestId);
+            var clientKeyTier = pairs.GetClientKeyTier(requestId);
+            var remoteIp = http.Connection.RemoteIpAddress?.ToString();
+            var (ackOutcome, confirmedDeviceId) = pairs.Acknowledge(requestId, pollToken, candidateDeviceId =>
+                devices.RecordDevice(candidateDeviceId, null, name ?? "HarmonyOS 手机", "harmonyos",
+                    remoteIp, clientInstanceId, clientPublicKey, clientKeyTier));
+
+            switch (ackOutcome)
             {
-                return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairAcknowledgeOutcome.NotFound:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairAcknowledgeOutcome.Forbidden:
+                    return Results.Json(new { code = "forbidden" }, statusCode: 403);
+                case PairAcknowledgeOutcome.InvalidState:
+                    return Results.Json(new { code = "not_approved" }, statusCode: 409);
+                case PairAcknowledgeOutcome.StorageFailed:
+                    return Results.Json(new { code = "device_store_unavailable" }, statusCode: 503);
             }
 
-            return Results.Json(new { requestId, status = PairRequestStore.StatusRedeemed }, UploadJson);
+            control.NotifyDevicesChanged();
+            return Results.Json(new
+            {
+                requestId,
+                status = PairRequestStore.StatusRedeemed,
+                deviceId = confirmedDeviceId,
+                serverId = context.Identity.ServerId,
+                serverName = context.DeviceName
+            }, UploadJson);
+        });
+
+        app.MapPost("/v1/pair/requests/{requestId}/cancel", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var requestId = http.Request.RouteValues["requestId"] as string;
+            var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
+            var (cancelOutcome, cancelStatus) = pairs.CancelByClient(requestId, pollToken);
+            switch (cancelOutcome)
+            {
+                case PairPollOutcome.NotFound:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairPollOutcome.Forbidden:
+                    return Results.Json(new { code = "forbidden" }, statusCode: 403);
+            }
+
+            control.NotifyDevicesChanged();
+            return Results.Json(new
+            {
+                requestId,
+                status = cancelStatus ?? PairRequestStore.StatusCancelled
+            }, UploadJson);
         });
 
         app.MapPost("/v1/auth/challenge", async (HttpContext http) =>
