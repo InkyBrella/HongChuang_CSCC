@@ -89,7 +89,8 @@ public sealed class UploadStore : IDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, UploadRecord> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _byRequestId = new(StringComparer.Ordinal);
-    private bool _disposed;
+    private volatile bool _disposed;
+    private int _disposeStarted;
 
     /// <summary>
     /// 当上传首次完成完整性校验并移入收件箱后，在释放内部锁之后触发。
@@ -153,6 +154,7 @@ public sealed class UploadStore : IDisposable
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_byRequestId.TryGetValue(requestId!, out var existingId) &&
                 _byId.TryGetValue(existingId, out var existing))
             {
@@ -233,7 +235,7 @@ public sealed class UploadStore : IDisposable
         }
         finally
         {
-            _gate.Release();
+            ReleaseGateQuietly();
         }
     }
 
@@ -247,11 +249,12 @@ public sealed class UploadStore : IDisposable
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return ToStatus(Find(uploadId, ownerDeviceId));
         }
         finally
         {
-            _gate.Release();
+            ReleaseGateQuietly();
         }
     }
 
@@ -269,6 +272,7 @@ public sealed class UploadStore : IDisposable
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var record = Find(uploadId, ownerDeviceId);
             if (record.IsBusy)
             {
@@ -298,7 +302,7 @@ public sealed class UploadStore : IDisposable
         }
         finally
         {
-            _gate.Release();
+            ReleaseGateQuietly();
         }
 
         // 锁外接收网络分块负载并校验单块 SHA-256：多试读 1 字节以拦截实际字节流长于声明长度的越界负载，避免慢速网络长时间占用全局锁 _gate。
@@ -351,6 +355,7 @@ public sealed class UploadStore : IDisposable
             gateHeld = true;
             try
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 var record = Find(uploadId, ownerDeviceId);
                 if (record.IsBusy)
                 {
@@ -380,7 +385,7 @@ public sealed class UploadStore : IDisposable
                         // 释放 _gate 前必须先关闭独占写句柄并置 IsBusy = true，防止并发 PutChunk/Complete/Cancel 在锁外读取期间介入。
                         DisposeActiveStreamQuietly(record);
                         record.IsBusy = true;
-                        _gate.Release();
+                        ReleaseGateQuietly();
                         gateHeld = false;
 
                         IncrementalHash? primedHash = null;
@@ -417,6 +422,12 @@ public sealed class UploadStore : IDisposable
                         }
 
                         record.IsBusy = false;
+                        if (_disposed)
+                        {
+                            primedHash.Dispose();
+                            throw new ObjectDisposedException(nameof(UploadStore));
+                        }
+
                         if (!_byId.TryGetValue(record.UploadId, out var current) ||
                             !ReferenceEquals(current, record) ||
                             record.State != Receiving ||
@@ -506,7 +517,7 @@ public sealed class UploadStore : IDisposable
             {
                 if (gateHeld)
                 {
-                    _gate.Release();
+                    ReleaseGateQuietly();
                 }
             }
         }
@@ -533,6 +544,7 @@ public sealed class UploadStore : IDisposable
         gateHeld = true;
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var record = Find(uploadId, ownerDeviceId);
             if (record.IsBusy)
             {
@@ -604,7 +616,7 @@ public sealed class UploadStore : IDisposable
                 var expectedSha256 = record.Sha256;
 
                 record.IsBusy = true;
-                _gate.Release();
+                ReleaseGateQuietly();
                 gateHeld = false;
 
                 bool destinationMatched;
@@ -631,6 +643,7 @@ public sealed class UploadStore : IDisposable
                 }
 
                 record.IsBusy = false;
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (!_byId.TryGetValue(record.UploadId, out var currentAfterInboxCheck) ||
                     !ReferenceEquals(currentAfterInboxCheck, record) ||
                     record.State != Receiving)
@@ -679,7 +692,7 @@ public sealed class UploadStore : IDisposable
                 else
                 {
                     record.IsBusy = true;
-                    _gate.Release();
+                    ReleaseGateQuietly();
                     gateHeld = false;
 
                     try
@@ -716,6 +729,7 @@ public sealed class UploadStore : IDisposable
                     }
 
                     record.IsBusy = false;
+                    ObjectDisposedException.ThrowIf(_disposed, this);
                     if (!_byId.TryGetValue(record.UploadId, out var currentAfterHash) ||
                         !ReferenceEquals(currentAfterHash, record) ||
                         record.State != Receiving ||
@@ -789,7 +803,7 @@ public sealed class UploadStore : IDisposable
         {
             if (gateHeld)
             {
-                _gate.Release();
+                ReleaseGateQuietly();
             }
         }
 
@@ -810,6 +824,7 @@ public sealed class UploadStore : IDisposable
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var record = Find(uploadId, ownerDeviceId);
             if (record.IsBusy)
             {
@@ -845,7 +860,7 @@ public sealed class UploadStore : IDisposable
         }
         finally
         {
-            _gate.Release();
+            ReleaseGateQuietly();
         }
     }
 
@@ -854,10 +869,28 @@ public sealed class UploadStore : IDisposable
     /// </summary>
     public int PurgeDeviceUploads(string? ownerDeviceId)
     {
+        if (_disposed)
+        {
+            return 0;
+        }
+
         var owner = NormalizeOwner(ownerDeviceId);
-        _gate.Wait();
         try
         {
+            _gate.Wait();
+        }
+        catch (ObjectDisposedException)
+        {
+            return 0;
+        }
+
+        try
+        {
+            if (_disposed)
+            {
+                return 0;
+            }
+
             var purged = 0;
             var targets = _byId.Values
                 .Where(record => record.State != Completed &&
@@ -881,27 +914,34 @@ public sealed class UploadStore : IDisposable
         }
         finally
         {
-            _gate.Release();
+            ReleaseGateQuietly();
         }
     }
 
     /// <summary>
-    /// 释放存储引擎持有的全部活动写入流、增量哈希实例与异步互斥锁。
+    /// 释放存储引擎持有的全部活动写入流、增量哈希实例与异步互斥锁（线程安全且幂等）。
     /// </summary>
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
-        foreach (var record in _byId.Values)
+        _gate.Wait();
+        try
         {
-            CloseRuntimeResources(record);
+            _disposed = true;
+            foreach (var record in _byId.Values)
+            {
+                CloseRuntimeResources(record);
+            }
         }
-
-        _gate.Dispose();
+        finally
+        {
+            _gate.Release();
+            _gate.Dispose();
+        }
     }
 
     // 启动崩溃自愈流程：
@@ -1143,7 +1183,8 @@ public sealed class UploadStore : IDisposable
                         cancellationToken);
                     if (read == 0)
                     {
-                        break;
+                        throw new IOException(
+                            $"The upload staging file ended prematurely before reaching offset {offset}.");
                     }
 
                     hash.AppendData(buffer, 0, read);
@@ -1181,12 +1222,23 @@ public sealed class UploadStore : IDisposable
             }
             finally
             {
-                _gate.Release();
+                ReleaseGateQuietly();
             }
         }
         catch (ObjectDisposedException)
         {
             record.IsBusy = false;
+        }
+    }
+
+    private void ReleaseGateQuietly()
+    {
+        try
+        {
+            _gate.Release();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 

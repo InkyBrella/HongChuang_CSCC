@@ -51,7 +51,7 @@ public readonly struct PooledChunk : IDisposable
     public ReadOnlyMemory<byte> Memory => Buffer.AsMemory(0, Length);
 
     /// <summary>
-    /// 标记分享存储已销毁并退役当前活动分享句柄。
+    /// 归还租借自 ArrayPool 共享内存池的底层分块缓冲区。
     /// </summary>
     public void Dispose()
     {
@@ -81,6 +81,7 @@ public sealed class ShareStore : IDisposable
     private readonly HashSet<string> _retiredOfferIds = new(StringComparer.Ordinal);
     private ShareEntry? _active;
     private bool _disposed;
+    private int _disposeStarted;
 
     /// <summary>
     /// 在分享成功发布或被取消后于锁外触发，向桌面 UI 与 WebSocket 通知桥广播最新公开状态。
@@ -151,29 +152,49 @@ public sealed class ShareStore : IDisposable
         CancellationToken cancellationToken = default)
     {
         var staged = await PrepareAsync(selectedFilePath, cancellationToken);
-        await _operations.WaitAsync(cancellationToken);
-        ShareStatus result;
+        var published = false;
         try
         {
-            lock (_stateGate)
+            try
             {
-                ThrowIfDisposed();
-                if (_active is { } previous)
-                {
-                    RetireLocked(previous);
-                }
-
-                _active = staged;
-                result = ShareStatus.Active(staged.Offer);
+                await _operations.WaitAsync(cancellationToken);
             }
+            catch (ObjectDisposedException)
+            {
+                throw OfferGone();
+            }
+
+            ShareStatus result;
+            try
+            {
+                lock (_stateGate)
+                {
+                    ThrowIfDisposed();
+                    if (_active is { } previous)
+                    {
+                        RetireLocked(previous);
+                    }
+
+                    _active = staged;
+                    published = true;
+                    result = ShareStatus.Active(staged.Offer);
+                }
+            }
+            finally
+            {
+                ReleaseOperationsQuietly();
+            }
+
+            NotifyChanged(result);
+            return result;
         }
         finally
         {
-            _operations.Release();
+            if (!published)
+            {
+                staged.Dispose();
+            }
         }
-
-        NotifyChanged(result);
-        return result;
     }
 
     /// <summary>
@@ -181,26 +202,45 @@ public sealed class ShareStore : IDisposable
     /// </summary>
     public async Task<ShareStatus> CancelAsync(CancellationToken cancellationToken = default)
     {
-        await _operations.WaitAsync(cancellationToken);
+        try
+        {
+            await _operations.WaitAsync(cancellationToken);
+        }
+        catch (ObjectDisposedException)
+        {
+            return ShareStatus.None;
+        }
+
         ShareStatus result;
+        var shouldNotify = false;
         try
         {
             lock (_stateGate)
             {
+                if (_disposed)
+                {
+                    return ShareStatus.None;
+                }
+
                 if (_active is { } active)
                 {
                     RetireLocked(active);
                 }
 
                 result = ShareStatus.None;
+                shouldNotify = true;
             }
         }
         finally
         {
-            _operations.Release();
+            ReleaseOperationsQuietly();
         }
 
-        NotifyChanged(result);
+        if (shouldNotify)
+        {
+            NotifyChanged(result);
+        }
+
         return result;
     }
 
@@ -322,10 +362,15 @@ public sealed class ShareStore : IDisposable
     }
 
     /// <summary>
-    /// 标记分享存储已销毁并退役当前活动分享句柄。
+    /// 标记分享存储已销毁、退役当前活动分享句柄并释放内部信号量（幂等）。
     /// </summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
+        {
+            return;
+        }
+
         _operations.Wait();
         try
         {
@@ -341,6 +386,7 @@ public sealed class ShareStore : IDisposable
         finally
         {
             _operations.Release();
+            _operations.Dispose();
         }
     }
 
@@ -523,6 +569,17 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    private void ReleaseOperationsQuietly()
+    {
+        try
+        {
+            _operations.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     private static bool IsValidFileName(string fileName) => fileName.Length is > 0 and <= 1020 &&
         fileName is not "." and not ".." && !fileName.Any(character => character is '/' or '\\' || char.IsControl(character));
 
@@ -630,8 +687,8 @@ public sealed class ShareStore : IDisposable
         }
 
         /// <summary>
-    /// 标记分享存储已销毁并退役当前活动分享句柄。
-    /// </summary>
-    public void Dispose() => RetireHandle();
+        /// 标记当前分享条目退役；待在途读者计数归零后关闭底层文件句柄。
+        /// </summary>
+        public void Dispose() => RetireHandle();
     }
 }

@@ -65,13 +65,29 @@ public static class Dpapi
             }
             finally
             {
-                // crypt32.dll 通过 LocalAlloc 分配输出缓冲区，必须由调用方通过 LocalFree 成对释放以防非托管内存泄漏。
+                // crypt32.dll 通过 LocalAlloc 分配输出缓冲区，释放前先擦除其中的敏感字节再 LocalFree。
+                ZeroUnmanagedMemory(output.Pointer, output.Size);
                 LocalFree(output.Pointer);
             }
         }
         finally
         {
+            // 释放输入非托管缓冲区前清零明文/密文副本，防止私钥残留于进程非托管堆。
+            ZeroUnmanagedMemory(input.Pointer, input.Size);
             Marshal.FreeHGlobal(input.Pointer);
+        }
+    }
+
+    private static void ZeroUnmanagedMemory(IntPtr pointer, int size)
+    {
+        if (pointer == IntPtr.Zero || size <= 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < size; i++)
+        {
+            Marshal.WriteByte(pointer, i, 0);
         }
     }
 
