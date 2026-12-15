@@ -13,7 +13,13 @@ import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
-import { beginTransferKeepAlive, endTransferKeepAlive, isAbilityInBackground, updateTransferKeepAliveProgress } from '../services/BackgroundTransferService';
+import {
+  beginTransferKeepAlive,
+  endTransferKeepAlive,
+  isAbilityInBackground,
+  registerContinuousTaskCancelHandler,
+  updateTransferKeepAliveProgress
+} from '../services/BackgroundTransferService';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
 import { downloadBlock, DownloadOffer, downloadPairing, OfferChangedError, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
@@ -38,6 +44,7 @@ export interface DownloadDraft {
 
 export interface DownloadControl {
   cancelled: boolean;
+  pauseOnly?: boolean;
 }
 
 export type DownloadStatusKind = 'info' | 'warning' | 'success';
@@ -164,6 +171,29 @@ export function cancelAllActiveDownloads(): void {
   }
 }
 
+/** 系统终止后台长时任务时安全暂停活动下载，保留已落盘的 .part 与草稿供回前台续传。 */
+export function pauseAllActiveDownloadsForSystemCancel(): void {
+  activeDownloadsByDevice.forEach((entry: ActiveDownloadEntry) => {
+    if (!entry.control.cancelled) {
+      entry.control.pauseOnly = true;
+      entry.control.cancelled = true;
+      entry.status = '系统已终止后台保活，下载已安全暂停，回前台点击「继续下载」即可续传。';
+      entry.statusKind = 'warning';
+      emitDownloadSnapshot(entry, buildDownloadSnapshot(entry, true, 'running', '', false, false));
+    }
+  });
+}
+
+let downloadBgCancelHookRegistered: boolean = false;
+function ensureDownloadBgCancelHookRegistered(): void {
+  if (!downloadBgCancelHookRegistered) {
+    downloadBgCancelHookRegistered = true;
+    registerContinuousTaskCancelHandler(() => {
+      pauseAllActiveDownloadsForSystemCancel();
+    });
+  }
+}
+
 /**
  * 启动单写入者后台下载任务，或直接附着到同一设备正在运行的下载实例，
  * 避免页面切换重建组件后并发打开同一 .part 文件造成截断损坏。
@@ -190,6 +220,7 @@ export function startOrAttachDownload(context: common.Context, draft: DownloadDr
     };
   }
   draft.partFilePath = partPath;
+  ensureDownloadBgCancelHookRegistered();
   lastDownloadNoticeByDevice.delete(draft.deviceId);
   const entry: ActiveDownloadEntry = {
     deviceId: draft.deviceId,
@@ -222,6 +253,10 @@ async function runActiveDownloadEntry(context: common.Context, entry: ActiveDown
         : 'SHA-256 校验通过，已直接保存至下载目录：' + directSavedName;
       entry.statusKind = 'success';
       finalSnapshot = buildDownloadSnapshot(entry, false, 'saved_direct', directSavedName, true, false);
+    } else if (entry.control.cancelled && entry.control.pauseOnly === true) {
+      entry.status = '系统已终止后台保活，下载已安全暂停，点击「继续下载」可从断点续传。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
     } else if (entry.control.cancelled) {
       try {
         await clearDownloadInternal(context, entry.draft, entry.partPath);
@@ -252,6 +287,10 @@ async function runActiveDownloadEntry(context: common.Context, entry: ActiveDown
         entry.statusKind = 'warning';
         finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
       }
+    } else if (entry.control.cancelled && entry.control.pauseOnly === true) {
+      entry.status = '系统已终止后台保活，下载已安全暂停，点击「继续下载」可从断点续传。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
     } else if (entry.control.cancelled) {
       try {
         await clearDownloadInternal(context, entry.draft, entry.partPath);
@@ -574,7 +613,8 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
         progress(draft.offset);
         if (draft.offer.size > 0) {
           const pct = Math.min(100, Math.floor((draft.offset * 100) / draft.offer.size));
-          updateTransferKeepAliveProgress('正在接收电脑分享文件', draft.offer.fileName + ' · ' + String(pct) + '%')
+          updateTransferKeepAliveProgress('正在接收电脑分享文件', draft.offer.fileName + ' · ' + String(pct) + '%',
+            false, pct, draft.offer.fileName)
             .catch(() => {
             });
         }

@@ -187,23 +187,33 @@ export struct DevicesTabView {
   }
 
   private prunePairedFromNearby(): void {
-    const pairedEndpoints: Set<string> = new Set<string>();
+    const pairedServerIds: Set<string> = new Set<string>();
+    const pairedEndpointsWithoutServerId: Set<string> = new Set<string>();
     for (let index = 0; index < this.pairedComputers.length; index++) {
-      if (!this.pairedComputers[index].needsRepairing) {
-        pairedEndpoints.add(this.pairedComputers[index].endpoint);
+      const pc = this.pairedComputers[index];
+      if (!pc.needsRepairing) {
+        if (pc.serverId !== undefined && pc.serverId.length > 0) {
+          pairedServerIds.add(pc.serverId);
+        } else {
+          pairedEndpointsWithoutServerId.add(pc.endpoint);
+        }
       }
     }
-    if (this.pairedEndpoint.length > 0) {
+    if (this.pairedEndpoint.length > 0 && pairedServerIds.size === 0) {
       const endpointNeedsRepairing = this.pairedComputers.some((c: PairedComputerItem) =>
         c.endpoint === this.pairedEndpoint && c.needsRepairing);
       if (!endpointNeedsRepairing) {
-        pairedEndpoints.add(this.pairedEndpoint);
+        pairedEndpointsWithoutServerId.add(this.pairedEndpoint);
       }
     }
     const filtered: NearbyComputerItem[] = [];
     for (let index = 0; index < this.nearbyComputers.length; index++) {
       const item = this.nearbyComputers[index];
-      if (!item.isPaired && !pairedEndpoints.has(item.address + ':' + String(item.port))) {
+      const itemServerId = item.serverId !== undefined ? item.serverId : '';
+      const matchedByIdentity =
+        (itemServerId.length > 0 && pairedServerIds.has(itemServerId)) ||
+        pairedEndpointsWithoutServerId.has(item.address + ':' + String(item.port));
+      if (!item.isPaired && !matchedByIdentity) {
         filtered.push(item);
       }
     }

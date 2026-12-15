@@ -51,6 +51,7 @@ export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
 
 export interface NearbyComputerItem {
   instanceId: string;
+  serverId?: string;
   deviceName: string;
   address: string;
   port: number;
@@ -59,6 +60,7 @@ export interface NearbyComputerItem {
 
 export interface PairedComputerItem {
   deviceId: string;
+  serverId?: string;
   deviceName: string;
   endpoint: string;
   isDefault: boolean;
@@ -159,8 +161,10 @@ function syncCachedPairedSets(records: PairedComputerRecord[]): void {
     }
     if (record.serverId.length > 0) {
       cachedPairedServerIds.add(record.serverId);
+    } else {
+      // 仅对尚未收到 hello 回填 serverId 的扫码配对记录保留端点去重，避免 DHCP IP 复用误杀全新电脑。
+      cachedPairedEndpoints.add(record.address + ':' + String(record.port));
     }
-    cachedPairedEndpoints.add(record.address + ':' + String(record.port));
   }
 }
 
@@ -192,6 +196,7 @@ function recordToPairedItem(record: PairedComputerRecord): PairedComputerItem {
   const online = controlChannelManager().isComputerOnline(record.deviceId);
   return {
     deviceId: record.deviceId,
+    serverId: record.serverId,
     deviceName: record.deviceName.length > 0 ? record.deviceName : 'Windows 电脑',
     endpoint: record.address + ':' + record.port,
     isDefault: record.isDefault,
@@ -217,6 +222,7 @@ function discoveredToHostInfo(info: DiscoveredComputerInfo): DiscoverHostInfo {
 function discoveredToNearbyItem(info: DiscoveredComputerInfo): NearbyComputerItem {
   return {
     instanceId: info.instanceId,
+    serverId: info.serverId,
     deviceName: info.deviceName.length > 0 ? info.deviceName : 'Windows 电脑',
     address: info.address,
     port: info.httpsPort,
@@ -333,14 +339,8 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
   }
   const knownIps: string[] = [];
   const pairedServerIds: string[] = [];
-  const pairedEndpoints: Set<string> = new Set<string>();
-  try {
-    const summary = await loadPairingSummary();
-    if (summary !== undefined) {
-      pairedEndpoints.add(summary.address + ':' + String(summary.port));
-    }
-  } catch (_) {
-  }
+  const pairedEndpointsWithoutServerId: Set<string> = new Set<string>();
+  const knownRecordDeviceIds: Set<string> = new Set<string>();
   if (records.length > 0) {
     syncCachedPairedSets(records);
   }
@@ -350,20 +350,33 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
     }
   });
   cachedPairedEndpoints.forEach((endpoint: string) => {
-    pairedEndpoints.add(endpoint);
+    pairedEndpointsWithoutServerId.add(endpoint);
   });
   for (let index = 0; index < records.length; index++) {
     const record = records[index];
+    knownRecordDeviceIds.add(record.deviceId);
     if (record.address.length > 0 && knownIps.indexOf(record.address) < 0) {
       knownIps.push(record.address);
     }
     if (record.needsRepairing === true) {
       continue;
     }
-    if (record.serverId.length > 0 && pairedServerIds.indexOf(record.serverId) < 0) {
-      pairedServerIds.push(record.serverId);
+    if (record.serverId.length > 0) {
+      if (pairedServerIds.indexOf(record.serverId) < 0) {
+        pairedServerIds.push(record.serverId);
+      }
+    } else {
+      pairedEndpointsWithoutServerId.add(record.address + ':' + String(record.port));
     }
-    pairedEndpoints.add(record.address + ':' + String(record.port));
+  }
+  try {
+    const summary = await loadPairingSummary();
+    // 仅当 records 中尚无该设备记录（例如旧版纯 Asset 配对或列表写入缺失）时才退化使用 summary 端点去重，
+    // 避免已标记 needsRepairing 的失配默认电脑被错误隐藏，妨碍用户在附近列表中重新配对。
+    if (summary !== undefined && !knownRecordDeviceIds.has(summary.deviceId)) {
+      pairedEndpointsWithoutServerId.add(summary.address + ':' + String(summary.port));
+    }
+  } catch (_) {
   }
 
   let clientId = '';
@@ -384,9 +397,11 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
   for (let index = 0; index < discovered.length; index++) {
     const info = discovered[index];
     discoveredHosts.set(info.instanceId, discoveredToHostInfo(info));
+    // 已记录 serverId 的旧电脑绝不进入 pairedEndpointsWithoutServerId，确保 DHCP 复用旧 IP 时不误隐藏全新电脑；
+    // 刚扫码完成尚未收到 hello 的空 serverId 记录仍在 pairedEndpointsWithoutServerId 中，确保不会在附近列表中重复展示。
     const alreadyPaired = info.isPaired ||
       (info.serverId.length > 0 && pairedServerIds.indexOf(info.serverId) >= 0) ||
-      pairedEndpoints.has(info.address + ':' + String(info.httpsPort));
+      pairedEndpointsWithoutServerId.has(info.address + ':' + String(info.httpsPort));
     if (!alreadyPaired) {
       computers.push(discoveredToNearbyItem(info));
     }

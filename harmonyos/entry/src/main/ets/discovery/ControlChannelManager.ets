@@ -11,10 +11,11 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
-import { systemDateTime } from '@kit.BasicServicesKit';
+import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
 import { connection as netConnection, http, webSocket } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { loadStoredPairingByDevice, setPairingFilesDir, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import { closeAllTrustedSessions, evictTrustedSession } from '../pairing/TrustedDeviceSession';
@@ -235,6 +236,7 @@ export class ControlChannelManager {
   private backoffMs: number = minBackoffMs;
   private reconciling: boolean = false;
   private netWatcherRegistered: boolean = false;
+  private netConn: netConnection.NetConnection | undefined = undefined;
   private activeTransferCount: number = 0;
   private backgroundSuspended: boolean = false;
   private context: common.Context | undefined = undefined;
@@ -242,6 +244,9 @@ export class ControlChannelManager {
   private readonly clockSnapshots: Map<string, ClockSyncSnapshot> = new Map<string, ClockSyncSnapshot>();
   private readonly recentEventIdsByDevice: Map<string, string[]> = new Map<string, string[]>();
   private readonly eventSyncingDevices: Set<string> = new Set<string>();
+  private readonly incompleteEventSyncDevices: Set<string> = new Set<string>();
+  private readonly eventSyncRetryTimers: Map<string, number> = new Map<string, number>();
+  private readonly eventSyncRetryCount: Map<string, number> = new Map<string, number>();
   private readonly inboundChainByDevice: Map<string, Promise<void>> = new Map<string, Promise<void>>();
 
   private enqueueDeviceInboundWork(deviceId: string, work: () => Promise<void>): Promise<void> {
@@ -670,7 +675,12 @@ export class ControlChannelManager {
       const ok: boolean = await verifyWsHelloServerProof(activeConn.expectedPin, deviceId,
         activeConn.clientNonce, activeConn.serverNonce, frame.serverPublicKey, frame.serverProof)
         .catch((): boolean => false);
+      // 异步验签期间连接可能已断开、被替换或已完成重复 hello 认证，必须立即终止避免重复建定时器。
+      if (activeConn.closed || activeConn.authenticated || this.connections.get(deviceId) !== activeConn) {
+        return;
+      }
       if (!ok) {
+        hilog.warn(0x0000, 'HclControl', 'hello_server_proof_failed device=%{public}s', deviceId);
         const failCb = activeConn.onAuthFailed;
         this.teardown(activeConn, true, true);
         activeConn.socket.close({ code: 1008, reason: 'pin proof failed' }).catch(() => {
@@ -789,7 +799,7 @@ export class ControlChannelManager {
         if (eventType === 'message.new' && messageId.length > 0) {
           this.sendMessageAck(deviceId, messageId, eventSeq);
         }
-        await this.advanceEventCursor(context, deviceId, eventSeq);
+        await this.advanceEventCursor(context, deviceId, eventSeq, isRealtime);
         return;
       }
     }
@@ -802,7 +812,7 @@ export class ControlChannelManager {
       await markEventIdSeen(context, deviceId, eventId);
       this.rememberRecentEventId(deviceId, eventId);
     }
-    await this.advanceEventCursor(context, deviceId, eventSeq);
+    await this.advanceEventCursor(context, deviceId, eventSeq, isRealtime);
     if (eventType === 'message.new' && messageId.length > 0) {
       this.sendMessageAck(deviceId, messageId, eventSeq);
     }
@@ -844,10 +854,16 @@ export class ControlChannelManager {
     }
   }
 
-  private async advanceEventCursor(context: common.Context, deviceId: string, seq: number): Promise<void> {
-    if (seq > 0) {
-      await saveLastEventSeq(context, deviceId, seq);
+  private async advanceEventCursor(context: common.Context, deviceId: string, seq: number,
+    isRealtime: boolean = false): Promise<void> {
+    if (seq <= 0) {
+      return;
     }
+    // 离线事件补拉尚未完整收敛时，禁止实时事件将持久化游标前推越过缺口，防止历史离线消息永久丢失。
+    if (isRealtime && this.incompleteEventSyncDevices.has(deviceId)) {
+      return;
+    }
+    await saveLastEventSeq(context, deviceId, seq);
   }
 
   private rememberRecentEventId(deviceId: string, eventId: string): void {
@@ -884,15 +900,51 @@ export class ControlChannelManager {
     });
   }
 
+  private clearEventSyncRetryTimer(deviceId: string): void {
+    const existing = this.eventSyncRetryTimers.get(deviceId);
+    if (existing !== undefined && existing >= 0) {
+      clearTimeout(existing);
+    }
+    this.eventSyncRetryTimers.delete(deviceId);
+  }
+
+  private scheduleEventSyncRetry(context: common.Context, deviceId: string): void {
+    if (this.backgroundSuspended || !this.isComputerOnline(deviceId)) {
+      return;
+    }
+    const retries = this.eventSyncRetryCount.get(deviceId) ?? 0;
+    if (retries >= 3) {
+      return;
+    }
+    this.eventSyncRetryCount.set(deviceId, retries + 1);
+    this.clearEventSyncRetryTimer(deviceId);
+    const timer = setTimeout(() => {
+      this.eventSyncRetryTimers.delete(deviceId);
+      if (this.backgroundSuspended || !this.isComputerOnline(deviceId)) {
+        return;
+      }
+      this.enqueueDeviceInboundWork(deviceId, async () => {
+        // 重试时传入 0 避免用过期的 helloLatestSeq 误判服务重启而把游标归零（纪元轮换仍由 parsed.serverEpoch 精确处理）。
+        await this.syncMissedEventsOnConnect(context, deviceId, 0);
+      });
+    }, 5000);
+    this.eventSyncRetryTimers.set(deviceId, timer);
+  }
+
   private async syncMissedEventsOnConnect(context: common.Context, deviceId: string,
     helloLatestSeq: number): Promise<void> {
     if (this.eventSyncingDevices.has(deviceId)) {
       return;
     }
+    this.clearEventSyncRetryTimer(deviceId);
     this.eventSyncingDevices.add(deviceId);
+    this.incompleteEventSyncDevices.add(deviceId);
+    let completed = false;
+    let unrecoverable = false;
     try {
       const pairing: StoredPairing | undefined = await loadStoredPairingByDevice(deviceId);
       if (pairing === undefined) {
+        unrecoverable = true;
         return;
       }
       let cursor: number = await loadLastEventSeq(context, deviceId);
@@ -907,10 +959,20 @@ export class ControlChannelManager {
         try {
           response = await pairedTransferRequest(pairing, http.RequestMethod.GET,
             '/v1/events?after=' + String(cursor) + '&limit=100', undefined, 6000, 0);
-        } catch (_) {
+        } catch (err) {
+          hilog.warn(0x0000, 'HclControl', 'events_sync_network_failed device=%{public}s cursor=%{public}d err=%{public}s',
+            deviceId, cursor, String(err));
+          return;
+        }
+        if (response.responseCode === 401 || response.responseCode === 403) {
+          hilog.warn(0x0000, 'HclControl', 'events_sync_unauthorized device=%{public}s code=%{public}d',
+            deviceId, response.responseCode);
+          unrecoverable = true;
           return;
         }
         if (response.responseCode !== 200 || typeof response.result !== 'string') {
+          hilog.warn(0x0000, 'HclControl', 'events_sync_http_failed device=%{public}s code=%{public}d',
+            deviceId, response.responseCode);
           return;
         }
         let parsed: EventsQueryResponse | null = null;
@@ -940,12 +1002,13 @@ export class ControlChannelManager {
           await this.processServerEvent(context, deviceId,
             typeof item.type === 'string' ? item.type : '',
             typeof item.id === 'string' ? item.id : '',
-            typeof item.seq === 'number' ? item.seq : 0, itemPayload);
+            typeof item.seq === 'number' ? item.seq : 0, itemPayload, false);
           if (typeof item.seq === 'number' && item.seq > cursor) {
             cursor = item.seq;
           }
         }
         if (events.length === 0) {
+          completed = true;
           return;
         }
         if (parsed.hasMore === true) {
@@ -953,11 +1016,18 @@ export class ControlChannelManager {
         }
         if (parsed.hasMore === false ||
           (parsed.hasMore === undefined && (events.length < 100 || cursor >= latestSeq))) {
+          completed = true;
           return;
         }
       }
     } finally {
       this.eventSyncingDevices.delete(deviceId);
+      if (completed || unrecoverable) {
+        this.incompleteEventSyncDevices.delete(deviceId);
+        this.eventSyncRetryCount.delete(deviceId);
+      } else {
+        this.scheduleEventSyncRetry(context, deviceId);
+      }
     }
   }
 
@@ -985,6 +1055,8 @@ export class ControlChannelManager {
     const current = this.connections.get(connection.deviceId);
     if (current === connection) {
       this.connections.delete(connection.deviceId);
+      this.clearEventSyncRetryTimer(connection.deviceId);
+      this.eventSyncRetryCount.delete(connection.deviceId);
       const wasOnline = this.online.get(connection.deviceId) === true;
       this.notifyOnline(connection.deviceId, false);
       if (wasOnline && !suppressTransition) {
@@ -1105,8 +1177,7 @@ export class ControlChannelManager {
     }
     try {
       const netConn = netConnection.createNetConnection();
-      netConn.register(() => {
-      });
+      // 按 HarmonyOS NetworkKit 规范：必须先订阅 netAvailable 回调，再调用 register()，否则可能漏接初始可用事件。
       netConn.on('netAvailable', () => {
         if (!this.backgroundSuspended && this.context !== undefined) {
           this.backoffMs = minBackoffMs;
@@ -1114,8 +1185,20 @@ export class ControlChannelManager {
           });
         }
       });
+      netConn.register((err: BusinessError) => {
+        if (err !== undefined && err !== null && err.code !== 0) {
+          hilog.warn(0x0000, 'HclControl', 'net_watcher_register_failed code=%{public}d msg=%{public}s',
+            err.code, err.message);
+          if (this.netConn === netConn) {
+            this.netWatcherRegistered = false;
+            this.netConn = undefined;
+          }
+        }
+      });
+      this.netConn = netConn;
       this.netWatcherRegistered = true;
-    } catch (_) {
+    } catch (err) {
+      hilog.warn(0x0000, 'HclControl', 'net_watcher_init_failed err=%{public}s', String(err));
     }
   }
 
@@ -1209,7 +1292,7 @@ export class ControlChannelManager {
   }
 
   async tryUpdateComputerEndpoint(context: common.Context, deviceId: string, candidateAddress: string,
-    candidatePort: string, autoConnectAfter: boolean = true): Promise<boolean> {
+    candidatePort: string, autoConnectAfter: boolean = true, isAutoConnect: boolean = false): Promise<boolean> {
     if (!isWindowsEndpoint(candidateAddress, candidatePort)) {
       return false;
     }
@@ -1262,7 +1345,9 @@ export class ControlChannelManager {
     this.disconnectComputer(deviceId, false);
     this.notifyOnline(deviceId, false);
     if (autoConnectAfter) {
-      await this.connectComputerDetailed(context, deviceId, false);
+      if (!isAutoConnect || (!this.backgroundSuspended && !this.manuallyDisconnected.has(deviceId))) {
+        await this.connectComputerDetailed(context, deviceId, isAutoConnect);
+      }
     }
     return true;
   }
@@ -1283,34 +1368,47 @@ export class ControlChannelManager {
       this.connecting.has(record.deviceId)) {
       return;
     }
+    const mode: AutoConnectMode = await loadAutoConnectMode(this.context);
+    const shouldAutoConnect: boolean = !this.backgroundSuspended &&
+      !this.manuallyDisconnected.has(record.deviceId) &&
+      (mode === 'allPaired' || (mode === 'defaultOnly' && record.isDefault));
     const portText = String(httpsPort);
     if (record.address === remoteAddress && record.port === portText) {
-      if (!this.backgroundSuspended && !this.manuallyDisconnected.has(record.deviceId)) {
+      if (shouldAutoConnect) {
         this.backoffMs = minBackoffMs;
         await this.applyAutoConnectPolicy(this.context);
       }
       return;
     }
     await this.tryUpdateComputerEndpoint(this.context, record.deviceId, remoteAddress, portText,
-      !this.manuallyDisconnected.has(record.deviceId));
+      shouldAutoConnect, true);
   }
 
   async connectByServerWake(serverId: string, remoteAddress: string, httpsPort: number): Promise<void> {
     if (this.context === undefined || this.backgroundSuspended) {
       return;
     }
+    const mode: AutoConnectMode = await loadAutoConnectMode(this.context);
+    if (mode === 'never') {
+      return;
+    }
     const records: PairedComputerRecord[] = await loadPairedComputerRecords(this.context);
     let matched: PairedComputerRecord | undefined = undefined;
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
-      if ((serverId.length > 0 && record.serverId === serverId) ||
-        (record.address === remoteAddress && record.port === String(httpsPort))) {
+      if (serverId.length > 0 && record.serverId.length > 0) {
+        if (record.serverId === serverId) {
+          matched = record;
+          break;
+        }
+      } else if (record.address === remoteAddress && record.port === String(httpsPort)) {
         matched = record;
         break;
       }
     }
     if (matched === undefined || matched.needsRepairing === true ||
-      this.manuallyDisconnected.has(matched.deviceId)) {
+      this.manuallyDisconnected.has(matched.deviceId) ||
+      (mode === 'defaultOnly' && !matched.isDefault)) {
       return;
     }
     const now = Date.now();

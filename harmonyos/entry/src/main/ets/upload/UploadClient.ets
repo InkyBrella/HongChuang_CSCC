@@ -13,6 +13,7 @@ import {
   beginTransferKeepAlive,
   endTransferKeepAlive,
   isAbilityInBackground,
+  registerContinuousTaskCancelHandler,
   updateTransferKeepAliveProgress
 } from '../services/BackgroundTransferService';
 import { loadStoredPairing, loadStoredPairingByDevice, StoredPairing } from '../pairing/PairingAsset';
@@ -25,6 +26,7 @@ const backoffDelays: number[] = [300, 800, 1800];
 
 export interface UploadControl {
   cancelled: boolean;
+  pauseOnly?: boolean;
 }
 
 export class UploadCancelledError extends Error {
@@ -161,6 +163,34 @@ export function cancelAllActiveUploads(): void {
   }
 }
 
+/** 系统终止后台长时任务时安全挂起活动上传，保留本地草稿与电脑端断点，绝不删除已传分块。 */
+export function pauseAllActiveUploadsForSystemCancel(): void {
+  activeUploadsByDevice.forEach((entry: ActiveUploadEntry) => {
+    if (!entry.control.cancelled) {
+      entry.control.pauseOnly = true;
+      entry.control.cancelled = true;
+      entry.status = '系统已终止后台保活，上传已安全暂停，回前台点击「继续上传」即可续传。';
+      emitUploadSnapshot(entry, buildUploadSnapshot(entry, true, 'running', ''));
+    }
+  });
+  directUploadControls.forEach((ctrl: UploadControl) => {
+    if (!ctrl.cancelled) {
+      ctrl.pauseOnly = true;
+      ctrl.cancelled = true;
+    }
+  });
+}
+
+let uploadBgCancelHookRegistered: boolean = false;
+function ensureUploadBgCancelHookRegistered(): void {
+  if (!uploadBgCancelHookRegistered) {
+    uploadBgCancelHookRegistered = true;
+    registerContinuousTaskCancelHandler(() => {
+      pauseAllActiveUploadsForSystemCancel();
+    });
+  }
+}
+
 /**
  * 启动或附着到设备级单写入者后台上传任务：页面退出重进后仍可实时观测进度并取消传输。
  */
@@ -183,6 +213,7 @@ export function startOrAttachUpload(context: common.Context, draft: UploadDraft,
       completedFileName: ''
     };
   }
+  ensureUploadBgCancelHookRegistered();
   lastUploadNoticeByDevice.delete(draft.deviceId);
   const entry: ActiveUploadEntry = {
     deviceId: draft.deviceId,
@@ -226,7 +257,10 @@ async function runActiveUploadEntry(context: common.Context, entry: ActiveUpload
       : `Windows 已校验并保存 ${fileName}。`;
     finalSnapshot = buildUploadSnapshot(entry, false, 'completed', fileName);
   } catch (error) {
-    if (entry.control.cancelled || error instanceof UploadCancelledError) {
+    if ((entry.control.cancelled || error instanceof UploadCancelledError) && entry.control.pauseOnly === true) {
+      entry.status = '系统已终止后台保活，上传已安全暂停，点击「继续上传」可从断点续传。';
+      finalSnapshot = buildUploadSnapshot(entry, false, 'error', '');
+    } else if (entry.control.cancelled || error instanceof UploadCancelledError) {
       let alreadyCompleted = false;
       try {
         await cancelUpload(entry.draft);
@@ -451,7 +485,8 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
     progress(status.committedOffset);
     if (context !== undefined && draft.metadata.size > 0) {
       const pct = Math.min(100, Math.floor((status.committedOffset * 100) / draft.metadata.size));
-      updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%')
+      updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%',
+        false, pct, draft.metadata.fileName)
         .catch(() => {
         });
     }
@@ -541,7 +576,8 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
           progress(status.committedOffset);
           if (context !== undefined && draft.metadata.size > 0) {
             const pct = Math.min(100, Math.floor((status.committedOffset * 100) / draft.metadata.size));
-            updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%')
+            updateTransferKeepAliveProgress('正在上传文件到电脑', draft.metadata.fileName + ' · ' + String(pct) + '%',
+              false, pct, draft.metadata.fileName)
               .catch(() => {
               });
           }
