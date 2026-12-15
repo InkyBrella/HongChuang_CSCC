@@ -552,12 +552,11 @@ export async function pollOutgoingRequest(context: common.Context,
     approved.peerApproved = true;
     approved.approvedDeviceId = resultDeviceId;
     approved.approvedCredential = resultCredential;
-    if (state.userConfirmedCode) {
-      return finalizeOutgoingPair(context, approved, hostInfo);
-    }
     approved.active = true;
     approved.isError = false;
-    approved.statusText = '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
+    approved.statusText = state.userConfirmedCode
+      ? '双端均已确认，正在建立安全控制连接…'
+      : '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
     return approved;
   }
   if (status === 'pending') {
