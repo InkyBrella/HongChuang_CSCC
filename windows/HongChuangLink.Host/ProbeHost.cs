@@ -126,7 +126,7 @@ public static class ProbeHost
     public static WebApplication Build(IPAddress address, int port, X509Certificate2 serverCertificate,
         Action? onControlProbeReceived, string? bearerToken, string? storageRoot)
     {
-        var app = BuildDiagnostics(address, port, serverCertificate, onControlProbeReceived);
+        var app = BuildDiagnostics(address, port, serverCertificate, onControlProbeReceived, enableControlProbe: true);
         if (!string.IsNullOrEmpty(bearerToken) && !string.IsNullOrEmpty(storageRoot))
         {
             var expected = SHA256.HashData(Encoding.UTF8.GetBytes(bearerToken));
@@ -140,7 +140,7 @@ public static class ProbeHost
     public static WebApplication BuildForPairing(IPAddress address, int port, X509Certificate2 serverCertificate,
         PairingSession pairing, string storageRoot, ShareStore? shareStore = null)
     {
-        var app = BuildDiagnostics(address, port, serverCertificate, null);
+        var app = BuildDiagnostics(address, port, serverCertificate, null, enableControlProbe: true);
         app.MapPost("/v1/pair", async (HttpContext context) =>
         {
             var bodyLimit = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
@@ -187,7 +187,7 @@ public static class ProbeHost
         // The persistent host can outlive one certificate, so each connection asks the identity for the
         // current one instead of binding the listener to the certificate issued at startup.
         var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null,
-            context.Identity.GetCurrentServerCertificate, context.ConnectionTracker);
+            context.Identity.GetCurrentServerCertificate, context.ConnectionTracker, enableControlProbe: false);
         var devices = context.Devices;
         var pairs = context.PairRequests;
         var control = context.Control;
@@ -275,7 +275,18 @@ public static class ProbeHost
             return deviceId;
         }
 
-        EnableUploads(app, uploadStore, Authorize, ResolveBearerDeviceId, context.TrafficLimiter);
+        string? ResolveAndMarkSeenDeviceId(string credential)
+        {
+            var deviceId = ResolveBearerDeviceId(credential);
+            if (deviceId is not null)
+            {
+                devices.MarkSeen(deviceId, null);
+            }
+
+            return deviceId;
+        }
+
+        EnableUploads(app, uploadStore, Authorize, ResolveAndMarkSeenDeviceId, context.TrafficLimiter);
         EnableOffers(app, shares, Authorize, context.TrafficLimiter);
 
         app.MapPost("/v1/pair", async (HttpContext http) =>
@@ -1100,10 +1111,7 @@ public static class ProbeHost
 
             limit = Math.Clamp(limit, 1, 200);
 
-            var filtered = messages.GetMessages(direction, 200)
-                .Where(message => string.Equals(message.DeviceId, deviceId, StringComparison.Ordinal))
-                .Take(limit)
-                .ToArray();
+            var filtered = messages.GetMessages(direction, limit, deviceId).ToArray();
             return Results.Json(new { messages = filtered }, UploadJson);
         });
 
@@ -1575,7 +1583,7 @@ public static class ProbeHost
 
     private static WebApplication BuildDiagnostics(IPAddress address, int port, X509Certificate2 serverCertificate,
         Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null,
-        ProbeConnectionTracker? tracker = null)
+        ProbeConnectionTracker? tracker = null, bool enableControlProbe = true)
     {
         if (address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224)
@@ -1632,8 +1640,11 @@ public static class ProbeHost
         }
 
         app.MapGet("/v1/health", () => Results.Json(new { status = "ok", protocolVersion = 1 }));
-        app.MapGet("/m0/control-probe", context =>
-            EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
+        if (enableControlProbe)
+        {
+            app.MapGet("/m0/control-probe", context =>
+                EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
+        }
 
         return app;
     }
@@ -1699,11 +1710,8 @@ public static class ProbeHost
         app.Services.GetRequiredService<HostDisposables>().Register(store);
         app.Lifetime.ApplicationStopped.Register(store.Dispose);
 
-        string? OwnerOf(HttpContext context) =>
-            resolveDeviceId?.Invoke(BearerToken(context.Request.Headers.Authorization) ?? string.Empty);
-
         app.MapPost("/v1/uploads", context =>
-            HandleAsync(context, authorize, async () =>
+            HandleAsync(context, authorize, resolveDeviceId, async ownerDeviceId =>
             {
                 UploadCreateRequest? request;
                 try
@@ -1722,20 +1730,20 @@ public static class ProbeHost
                 }
 
                 var result = await store.CreateAsync(request.RequestId, request.FileName, request.Size,
-                    request.Sha256, context.RequestAborted, OwnerOf(context));
+                    request.Sha256, context.RequestAborted, ownerDeviceId);
                 return (result.Created ? StatusCodes.Status201Created : StatusCodes.Status200OK, result.Status);
             }));
 
         app.MapGet("/v1/uploads/{uploadId}", context =>
-            HandleAsync(context, authorize, async () =>
+            HandleAsync(context, authorize, resolveDeviceId, async ownerDeviceId =>
             {
                 var status = await store.GetAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted, OwnerOf(context));
+                    context.RequestAborted, ownerDeviceId);
                 return (StatusCodes.Status200OK, status);
             }));
 
         app.MapPut("/v1/uploads/{uploadId}/chunks/{offset}", context =>
-            HandleAsync(context, authorize, async () =>
+            HandleAsync(context, authorize, resolveDeviceId, async ownerDeviceId =>
             {
                 var uploadId = context.Request.RouteValues["uploadId"] as string;
                 if (!long.TryParse(context.Request.RouteValues["offset"] as string,
@@ -1756,23 +1764,23 @@ public static class ProbeHost
                 var status = await store.PutChunkAsync(uploadId, offset, context.Request.ContentLength,
                     chunkStream, context.RequestAborted,
                     expectedChunkSha256: context.Request.Headers["X-Chunk-Sha256"].FirstOrDefault(),
-                    ownerDeviceId: OwnerOf(context));
+                    ownerDeviceId: ownerDeviceId);
                 return (StatusCodes.Status200OK, status);
             }));
 
         app.MapPost("/v1/uploads/{uploadId}/complete", context =>
-            HandleAsync(context, authorize, async () =>
+            HandleAsync(context, authorize, resolveDeviceId, async ownerDeviceId =>
             {
                 var status = await store.CompleteAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted, OwnerOf(context));
+                    context.RequestAborted, ownerDeviceId);
                 return (StatusCodes.Status200OK, status);
             }));
 
         app.MapDelete("/v1/uploads/{uploadId}", context =>
-            HandleAsync(context, authorize, async () =>
+            HandleAsync(context, authorize, resolveDeviceId, async ownerDeviceId =>
             {
                 var status = await store.CancelAsync(context.Request.RouteValues["uploadId"] as string,
-                    context.RequestAborted, OwnerOf(context));
+                    context.RequestAborted, ownerDeviceId);
                 return (StatusCodes.Status200OK, status);
             }));
     }
@@ -1926,9 +1934,29 @@ public static class ProbeHost
     }
 
     private static async Task HandleAsync(HttpContext context, Func<string, bool> authorize,
-        Func<Task<(int StatusCode, UploadStatus Status)>> handler)
+        Func<string, string?>? resolveDeviceId,
+        Func<string?, Task<(int StatusCode, UploadStatus Status)>> handler)
     {
-        if (!IsAuthorized(context.Request.Headers.Authorization, authorize))
+        var token = BearerToken(context.Request.Headers.Authorization);
+        string? ownerDeviceId = null;
+        if (resolveDeviceId is not null)
+        {
+            // Resolve and authorize device ownership in a single atomic lookup so mid-request revocation
+            // can never degrade ownerDeviceId to null and create an ownerless upload.
+            if (token is null)
+            {
+                await WriteErrorAsync(context, StatusCodes.Status401Unauthorized, "unauthorized");
+                return;
+            }
+
+            ownerDeviceId = resolveDeviceId(token);
+            if (string.IsNullOrEmpty(ownerDeviceId))
+            {
+                await WriteErrorAsync(context, StatusCodes.Status401Unauthorized, "unauthorized");
+                return;
+            }
+        }
+        else if (token is null || !authorize(token))
         {
             await WriteErrorAsync(context, StatusCodes.Status401Unauthorized, "unauthorized");
             return;
@@ -1936,7 +1964,7 @@ public static class ProbeHost
 
         try
         {
-            var (statusCode, status) = await handler();
+            var (statusCode, status) = await handler(ownerDeviceId);
             context.Response.StatusCode = statusCode;
             await context.Response.WriteAsJsonAsync(status, UploadJson, context.RequestAborted);
         }

@@ -212,6 +212,8 @@ public sealed class DeviceStore : IDisposable
                 return null;
             }
 
+            var previousDevices = _state.Devices.ToList();
+            var previousDefaults = previousDevices.Select(d => d.IsDefault).ToArray();
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
             removed = [];
@@ -248,7 +250,21 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.Devices.Clear();
+                for (var i = 0; i < previousDevices.Count; i++)
+                {
+                    previousDevices[i].IsDefault = previousDefaults[i];
+                    _state.Devices.Add(previousDevices[i]);
+                }
+
+                throw;
+            }
         }
 
         NotifyReplaced(removed);
@@ -296,6 +312,8 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousDevices = _state.Devices.ToList();
+            var previousDefaults = previousDevices.Select(d => d.IsDefault).ToArray();
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
             removed = [];
@@ -330,7 +348,21 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.Devices.Clear();
+                for (var i = 0; i < previousDevices.Count; i++)
+                {
+                    previousDevices[i].IsDefault = previousDefaults[i];
+                    _state.Devices.Add(previousDevices[i]);
+                }
+
+                throw;
+            }
         }
 
         NotifyReplaced(removed);
@@ -366,12 +398,25 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousDefaults = _state.Devices.Select(d => d.IsDefault).ToArray();
             foreach (var device in _state.Devices)
             {
                 device.IsDefault = ReferenceEquals(device, target);
             }
 
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                for (var i = 0; i < _state.Devices.Count; i++)
+                {
+                    _state.Devices[i].IsDefault = previousDefaults[i];
+                }
+
+                throw;
+            }
         }
 
         NotifyChanged();
@@ -390,14 +435,30 @@ public sealed class DeviceStore : IDisposable
             }
 
             revokedDeviceId = target.DeviceId;
+            var targetIndex = _state.Devices.IndexOf(target);
             var wasDefault = target.IsDefault;
-            _state.Devices.Remove(target);
-            if (wasDefault && _state.Devices.Count > 0)
+            _state.Devices.RemoveAt(targetIndex);
+            var promoted = wasDefault && _state.Devices.Count > 0 ? _state.Devices[0] : null;
+            if (promoted is not null)
             {
-                _state.Devices[0].IsDefault = true;
+                promoted.IsDefault = true;
             }
 
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                // Roll back in-memory removal if disk persistence fails so trust state never diverges across restarts.
+                if (promoted is not null)
+                {
+                    promoted.IsDefault = false;
+                }
+
+                _state.Devices.Insert(targetIndex, target);
+                throw;
+            }
         }
 
         NotifyRevoked(revokedDeviceId);
@@ -415,9 +476,20 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousScan = _state.AutoScanEnabled;
+            var previousMode = _state.AutoConnectMode;
             _state.AutoScanEnabled = autoScanEnabled;
             _state.AutoConnectMode = normalized;
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AutoScanEnabled = previousScan;
+                _state.AutoConnectMode = previousMode;
+                throw;
+            }
         }
 
         NotifyChanged();
@@ -448,6 +520,7 @@ public sealed class DeviceStore : IDisposable
             }
 
             device.LastKnownIp = normalized;
+            _activityPending = true;
             PersistActivityLocked();
         }
 
@@ -500,8 +573,17 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousName = device.DeviceName;
             device.DeviceName = cleaned;
-            PersistLocked();
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                device.DeviceName = previousName;
+                throw;
+            }
         }
 
         NotifyChanged();
@@ -634,6 +716,8 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousName = target.DeviceName;
+            var previousClientInstanceId = target.ClientInstanceId;
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
                 var cleaned = CleanName(deviceName, target.Platform);
@@ -654,7 +738,16 @@ public sealed class DeviceStore : IDisposable
 
             if (changed)
             {
-                PersistLocked();
+                try
+                {
+                    PersistLocked();
+                }
+                catch
+                {
+                    target.DeviceName = previousName;
+                    target.ClientInstanceId = previousClientInstanceId;
+                    throw;
+                }
             }
         }
 
