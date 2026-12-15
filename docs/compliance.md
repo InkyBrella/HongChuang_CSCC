@@ -26,7 +26,7 @@
 | 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与测试资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)；设计文档第 13 章专设章节说明 | **✅ 已完成**（待确认应用图标来源） |
 | 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 与设计文档第 12 章完整披露基础版本演进脉络与本赛事全新增量模块 | **✅ 已完成**（待填实成员署名） |
 | 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | **✅ 已完成** |
-| 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端全量源码均已补齐规范中文架构与接口注释；[README.md](../README.md) 提供完整构建与复现命令 | **✅ 已完成** |
+| 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端全量模块均具备规范的架构与接口注释（鸿蒙端与应用层采用中文注释，部分 `.NET` 核心协议/媒体/存储模块采用标准英文 XML 文档注释）；[README.md](../README.md) 提供完整构建与复现命令 | **✅ 已完成** |
 | 三.3 | 设计文档：设计框架和开发流程、实现重点与创新点、功能与性能测试 | [docs/design-document.md](design-document.md)（完整 14 章终稿，含诚实市场对比、STRIDE 分析、源码详解、E1–E11 实测表与图表），并在 `README.md` 顶部提供醒目链接 | **✅ 已完成** |
 | 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.github/workflows/ci.yml`（Linux + Windows 全解决方案双流水线）、`.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、`docs/benchmarks/`、`docs/teaching/` 及线性阶段提交历史 | **✅ 已完成** |
 | 三.3 | 演示视频上传至百度网盘，在设计文档和项目仓库 `README.md` 内双处做链接 | 已在 [README.md](../README.md)（顶部与第 5 节）和 [docs/design-document.md](design-document.md) 首页预留双处百度网盘链接位 | 待录制上传后填入 |
@@ -46,7 +46,7 @@
 
 - [ ] 将本文件第 1 节、`README.md`、`docs/design-document.md`、`docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md` 中仅剩的团队实名报名信息与百度网盘视频链接填实，确认全仓检索 `【待填` 结果为 0。
 - [x] 全套 23 项标准 `xUnit` 测试（`dotnet test`）与 HarmonyOS `hvigorw assembleHap` 零错误通过，全部 JSON 文件无 UTF-8 BOM。
-- [x] 实验 E1–E11 真实多轮测量原始 JSON 与 3 份可单机复现的操作系统教学实验指导书已完整归档。
+- [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档（E6 真机 240fps 秒表读数待视频录制时同步补录）。
 - [ ] 执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab，并在网页端无痕窗口核对 `README.md` 链接与百度网盘视频可正常打开；提交平台仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 
 ---

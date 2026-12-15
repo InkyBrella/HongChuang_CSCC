@@ -18,7 +18,7 @@
 
 ## 1. 设计定位与架构概览
 
-华为多屏协同受限于同品牌 PC 硬件与云账号体系；已上架应用市场的第三方跨端工具（如连接我的电脑 / HCW、鸿联 HonLink、极光妙传、ToDesk 等）多为闭源商业软件，未公开底层密码学与崩溃一致性机制；主流跨平台开源工具（如 LocalSend）尚未覆盖 HarmonyOS NEXT 原生投屏与硬件密钥架构，而基于 `hdc` 的投屏方案强依赖开发者调试权限。
+华为多屏协同受限于同品牌 PC 硬件与云账号体系（2025 年底鸿蒙星河互联虽已支持 iOS/macOS，但面向非华为 Windows 11 的官方全功能生态依然封闭）；已上架应用市场的第三方跨端工具（如连接我的电脑 / HCW、鸿联 `com.honglink.mobile`、极光妙传、ToDesk 等）多为闭源或未公开双端源码的商业应用，未公开底层密码学与崩溃一致性机制；主流跨平台开源工具（如 LocalSend、KDE Connect）不仅尚未官方覆盖 HarmonyOS NEXT 原生投屏与硬件密钥架构，而且 2025–2026 年间仍披露多项高危局域网 MITM、路径遍历与未认证解绑 CVE（详见设计文档第 1.2.1 节），而基于 `hdc` 的投屏方案强依赖开发者调试权限。
 
 **鸿窗互联**在非同源操作系统边界上构建全栈 Apache-2.0 开源、控制/数据/媒体物理分流的对等三平面协议栈，并将研发中实证发现的**系统网络栈跨 CA 连接复用缺陷（E9）**、**受 ALICE 启发的持久化屏障崩溃状态枚举（E3）**与**内核缓冲膨胀（Bufferbloat）接收端 ACK 流控（E8）**沉淀为可单机复现的操作系统教学实验包：
 
@@ -49,9 +49,9 @@
 - **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（连续 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
 - **信任域隔离会话复用**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），彻底阻断系统 `http` 模块跨自定义 CA 连接复用漏洞。
 - **零冗余 I/O 账本与可枚举验证的断电崩溃恢复**：
-  - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录隐藏 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**，实测将下载物理磁盘读写从 `2.0× 写 + 3.0× 读` 降至 **`1.0× 写 + 0.0× 额外读`**。
-  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个掉电状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`3.06 GiB/s`**）。
-- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与横竖屏黑边自动剥离；在 `2 Mbps` 受限链路上，接收端 `screen.ack` 驱动的在途窗口将 P95 排队延迟从无流控的 `2411.27 ms` 压降至 **`103.03 ms`**（**削减 95.7%**），配合跨平面令牌桶 `TransferTrafficLimiter` 防止并发大文件抢占无线空口。
+  - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录隐藏 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**，受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
+  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个崩溃状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`3.06 GiB/s`**）。
+- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 受限链路单机等效模型上，接收端 `screen.ack` 驱动的在途窗口将 P95 排队延迟从无流控的 `2411.27 ms` 压降至 **`103.03 ms`**（**削减 95.7%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
 
 ---
 
@@ -59,7 +59,7 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，兼容 API 24，编译 SDK API 26；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
+| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 为 `6.1.1(24)`，实测真机系统 API 26；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
 | `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（TPM 2.0 PCP / DPAPI）、固定叶私钥动态签发续期、孤儿 CNG 密钥启动清扫账本、原子加密状态文件 |
 | `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、崩溃状态枚举器、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
@@ -93,7 +93,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 
 ### 3.2 HarmonyOS 端（DevEco Studio / Hvigor）
 
-环境要求：DevEco Studio（含 HarmonyOS NEXT SDK API 26，工程 `compatibleSdkVersion` 为 API 24）。
+环境要求：DevEco Studio（工程配置 `targetSdkVersion` 与 `compatibleSdkVersion` 均为 `6.1.1(24)`，在 HarmonyOS NEXT API 26 真机上实测验证）。
 
 1. **命令行无签名完整编译校验**（执行 CMake/Ninja C++17 原生编译、全量 ArkTS 类型检查与 HAP 打包）：
    ```powershell

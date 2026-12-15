@@ -175,9 +175,9 @@ export class ScreenCongestionController {
     }
     if (this.awaitingKeyFrame) {
       const isKeyFrame = (hdr.flags & FLAG_KEY_FRAME) !== 0;
-      const isPurePrivacyMask = hdr.flags === FLAG_PRIVACY_MASK;
+      const isPurePrivacyMask = this.isPurePrivacyMaskFrame(frame, hdr);
       if (!isKeyFrame && !isPurePrivacyMask) {
-        // 等待关键帧期间，非关键帧且非纯隐私遮罩帧一律丢弃，尽快排干积压。
+        // 等待关键帧期间，非关键帧且非纯 32B 隐私遮罩信号帧一律丢弃，尽快排干积压。
         this.droppedFrames++;
         return this.buildCurrentAction(false, false);
       }
@@ -201,12 +201,72 @@ export class ScreenCongestionController {
       this.droppedFrames++;
       return this.buildCurrentAction(false, false);
     }
+    let droppedReferenceFrame: boolean = false;
     while (this.pendingQueue.length >= PENDING_QUEUE_HARD_LIMIT) {
+      let droppableIndex: number = -1;
+      for (let i = 0; i < this.pendingQueue.length; i++) {
+        const queuedHdr = parseMediaHeader(this.pendingQueue[i]);
+        if (queuedHdr.valid && (queuedHdr.flags & FLAG_DROPPABLE) !== 0) {
+          droppableIndex = i;
+          break;
+        }
+      }
+      if (droppableIndex >= 0) {
+        this.pendingQueue.splice(droppableIndex, 1);
+        this.droppedFrames++;
+        continue;
+      }
       const dropped = this.pendingQueue.shift();
       if (dropped === undefined) {
         break;
       }
       this.droppedFrames++;
+      const droppedHdr = parseMediaHeader(dropped);
+      if (droppedHdr.valid && !this.isPurePrivacyMaskFrame(dropped, droppedHdr)) {
+        droppedReferenceFrame = true;
+      }
+    }
+    if (droppedReferenceFrame) {
+      // 队列溢出被迫丢弃了参考帧（IDR 或 L0 P 帧，含带隐私标记的 L0 视频帧）：
+      // 若当前新帧本身为关键帧则清理其前残留的失效预测帧后直接入队；
+      // 否则保留纯 32B 隐私信号帧、清空失效预测帧、进入等待关键帧态并请求编码器立即输出新 IDR，避免解码端花屏。
+      const incomingIsKey: boolean = (hdr.flags & FLAG_KEY_FRAME) !== 0;
+      const incomingIsPurePrivacy: boolean = this.isPurePrivacyMaskFrame(frame, hdr);
+      const retained: ArrayBuffer[] = [];
+      for (let i = 0; i < this.pendingQueue.length; i++) {
+        const queuedFrame: ArrayBuffer = this.pendingQueue[i];
+        const queuedHdr = parseMediaHeader(queuedFrame);
+        if (this.isPurePrivacyMaskFrame(queuedFrame, queuedHdr)) {
+          retained.push(queuedFrame);
+        } else {
+          this.droppedFrames++;
+        }
+      }
+      if (incomingIsKey) {
+        retained.push(frame);
+        this.pendingQueue = retained;
+        this.awaitingKeyFrame = false;
+        return this.evaluate(nowMs);
+      }
+      this.pendingQueue = retained;
+      if (incomingIsPurePrivacy) {
+        this.pendingQueue.push(frame);
+      } else {
+        this.droppedFrames++;
+      }
+      this.awaitingKeyFrame = true;
+      const evalAction: DegradationAction = this.evaluate(nowMs);
+      if (!evalAction.requestKeyFrame) {
+        this.keyFrameRequests++;
+      }
+      return {
+        changed: evalAction.changed,
+        level: evalAction.level,
+        maxFps: evalAction.maxFps,
+        qpMin: evalAction.qpMin,
+        targetBitrate: evalAction.targetBitrate,
+        requestKeyFrame: true
+      };
     }
     this.pendingQueue.push(frame);
     return this.evaluate(nowMs);
@@ -381,6 +441,11 @@ export class ScreenCongestionController {
     this.keyFrameRequests = 0;
     this.lastAckSeq = 0;
     this.lastDecodeUs = 0;
+  }
+
+  /** 判断是否为无视频载荷的纯 32 字节隐私遮罩信号帧（与携带隐私标记的编码视频帧区分）。 */
+  private isPurePrivacyMaskFrame(frame: ArrayBuffer, hdr: ParsedMediaHeader): boolean {
+    return hdr.valid && hdr.flags === FLAG_PRIVACY_MASK && frame.byteLength === MEDIA_HEADER_BYTES;
   }
 
   private buildCurrentAction(changed: boolean, requestKeyFrame: boolean): DegradationAction {

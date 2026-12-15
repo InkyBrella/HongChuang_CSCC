@@ -351,6 +351,12 @@ static Task<int> RunKeyTierAsync(string[] args)
             {
                 stateDirectory,
                 keyStorageTier = identity.KeyStorageTier,
+                osEncryptedStorage = OperatingSystem.IsWindows(),
+                storageProtectionNote = OperatingSystem.IsWindows()
+                    ? (identity.KeyStorageTier == ProbeIdentity.TierTpm2
+                        ? "TPM 2.0 PCP hardware key"
+                        : "Windows DPAPI user-scoped encryption")
+                    : "Non-Windows portable plaintext fallback (for Linux CI/teaching parity; real TPM 2.0/DPAPI sealing runs on Windows)",
                 serverId = identity.ServerId,
                 caSha256
             }, CreateJsonOptions());

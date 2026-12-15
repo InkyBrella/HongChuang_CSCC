@@ -1,6 +1,6 @@
 # 实验 E1–E11 全量实测基准与可复现验证报告
 
-本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集，原始 JSON 归档于 [docs/benchmarks/data/](data/)，**严禁任何手工杜撰或估算数字**。
+本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集：可单机复现实验（E1、E2、E3、E4、E5、E7、E8、E10、E11）及真机采样（`p2-e1`/`p2-huks-probe`/`p2-key-tier`/`p2-trust-tier`）原始 JSON 归档于 [docs/benchmarks/data/](data/)，真机 E9 8 步矩阵完整实录归档于 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，E6 为真机联调 HUD 瞬时采样读数（240fps 物理秒表读数待补拍归档），**严禁任何手工杜撰或估算数字**。
 
 ---
 
@@ -55,7 +55,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 ## 4. 实验 E3：持久化屏障崩溃状态枚举验证
 
 - **原始数据**：[p5-e3-crash-enumerate.json](data/p5-e3-crash-enumerate.json)
-- **方法**：在确定性崩溃模拟文件系统上执行跨分块上传（`2,109,497` 字节），包含未刷盘子集重排、512 字节单扇区撕裂、取消路径与二次恢复掉电枚举；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
+- **方法**：在确定性崩溃模拟文件系统（`SimulatedCrashFileSystem`）上执行跨分块上传（`2,109,497` 字节），面向四类典型未刷盘刷页重排快照、4 KiB 页头撕裂（`CrashHeadBytes = 4096`）、非原子对半截断、取消路径与二次恢复掉电进行代表性状态枚举；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
 
 | 存储实现模式 | `interval = 1`（状态数 / 违例数） | `interval = 2`（状态数 / 违例数） | `interval = 8`（状态数 / 违例数） | 检出典型违例特征 |
 | --- | :---: | :---: | :---: | --- |
@@ -75,7 +75,9 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 | 分块传输单字节比特翻转 | `HTTP 422 chunk_integrity_check_failed`，偏移零前移，重传正确块完成整文件校验 | `35.964 ± 10.333 ms` | `33.735 ms` | `49.927 ms` | **100% (5/5)** |
 | 反向分享期间源文件被外部篡改 | `HTTP 410 offer_gone` 即时退役句柄并拒绝脏读 | `1.305 ± 2.037 ms` | `0.396 ms` | `4.047 ms` | **100% (5/5)** |
 | 同设备遗留孤儿上传冲突 | `HTTP 409` 返回 `activeUploadId`，客户端自动 `DELETE` 并重试建单 | `9.168 ± 3.896 ms` | `7.444 ms` | `14.539 ms` | **100% (5/5)** |
-| 宿主进程重启轮换 `serverEpoch` | `ListUndeliveredOutbound()` 重挂未达消息，客户端检测纪元变化归零游标零丢失补拉 | `0.176 ± 0.385 ms` | `0.004 ms` | `0.693 ms` | **100% (5/5)** |
+| 宿主进程重启轮换 `serverEpoch`（内存纪元补拉查询*） | `ListUndeliveredOutbound()` 重挂未达消息后，核验新 `EventLogStore.QueryAfter` 纪元错配检测与零丢失补拉 | `0.176 ± 0.385 ms` | `0.004 ms` | `0.693 ms` | **100% (5/5)** |
+
+> *测量口径说明*：第 4 行 `0.176 ms`（P50 `0.004 ms`）在 `BenchmarkSuiteRunner.cs` 中仅计时新实例 `EventLogStore.QueryAfter` 两次内存事件队列查询耗时（验证纪元变更检出与全量补拉逻辑本身开销），不包含 Kestrel 进程冷重启与 HTTPS 往返时间；前三行均包含完整本地 TLS 1.3 HTTPS 往返与恢复动作。
 
 ---
 
@@ -88,6 +90,8 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 - **4 路并发无锁分块读取**：聚合均值 **`3057.862 ± 1020.748 MiB/s`**（P50 **`3334.983 MiB/s`**，峰值 `4076.978 MiB/s`，并发吞吐加速比达 **3.08× ~ 3.36×**），证实消除了共享文件偏移锁竞争。
 
 ### 6.2 下载保存路径物理读写字节账本实测（16 MiB 文件 = `16,777,216` 字节）
+
+> *测量口径说明*：本节账本由 `BenchmarkSuiteRunner.cs` 使用 `CountingStorageFileSystem` 在 Windows 宿主机上以受控路径脚本精确计量，用于对比“传统沙箱暂存拷贝”与“同目录 `.part` 直写 + 原子 `rename`”两类存储架构的理论与实际磁盘读写放大倍数（其中常规沙箱拷贝若省略落地后二次校验重读仍至少需 `2.0×写 + 2.0×读`；鸿蒙真机 `DownloadTask.ets` 全新下载路径满足 `1.0×写 + 0.0×读`，断点续传路径会按需回读一次已落盘前缀重建整文件增量哈希）。
 
 | 下载落盘架构 | 累计物理写入字节 | 累计物理读取字节 | 写入放大倍数 | 读取放大倍数 |
 | --- | ---: | ---: | :---: | :---: |
@@ -103,10 +107,10 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 ### 7.1 真机 `MRT-AL10`（HarmonyOS API 26）原生采集与硬编实测（E6）
 - **硬件编码器探测**：`OMX.hisi.video.encoder.avc`，`hardware: true`，**原生支持硬件时域分层 `VIDEO_ENCODER_TEMPORAL_SCALABILITY`（`tsvcSupported: true`）**。
 - **退后台 20s+ 连续录屏保活**：结合 `BackgroundMode.AUDIO_RECORDING` 长时任务（内录缓冲回调内即刻丢弃、麦克风显式禁用），退回桌面连续滑动 20 秒以上零中断，稳定编码输出 `1,525` 帧（`26` 个 IDR 关键帧，总计 `23,725,105` 字节），Windows Media Foundation 解码首帧与后续帧均清晰无黑屏、无跨度撕裂。
-- **真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 实测）**：
+- **真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 联调瞬时采样）**：
   - **`720 × 1280 @ 30 fps` 档位**：采集→编码 Surface 直通零 CPU 像素拷贝，Windows 端 Media Foundation 解码 **`1.28 ms`**，`NV12→BGRA` 转换 **`1.59 ms`**，WinUI 位图呈现 **`6.32 ms`**（桌面端单帧解码+转换+呈现合计仅 **`9.19 ms`**，远低于 `33.33 ms` 帧周期预算）；
   - **`1088 × 1920 @ 30 fps` 高清档位**：稳态接收 **`31.4 fps`** / 呈现 **`31.4 fps`**，手机降级等级 `L0 正常`，在途未确认帧 `0`，Windows 端解码 **`4.03 ms`**，`NV12→BGRA` 转换 **`2.92 ms`**，呈现 **`9.84 ms`**（合计 **`16.79 ms`**，稳态满帧 30 fps）。
-  - *注*：手机画面内置**毫秒级电子秒表**，供任意支持 240fps 慢动作录像的第三部设备同框拍摄手机与电脑屏幕直接读数标定物理“玻璃到玻璃”总延迟。
+  - *测量口径说明*：上述分跳耗时采自联调稳态时 `ScreenShareWindow` HUD 瞬时观测读数（未导出原始逐帧 JSON）；手机画面已内置**毫秒级电子秒表**，供 240fps 慢动作录像同框标定物理“玻璃到玻璃”延迟（待补拍实测数据后增补归档）。
 
 ### 7.2 Windows 11 主机流式解码与 SSE2 SIMD `NV12→BGRA` 5 轮微秒基准（E7）
 
@@ -118,26 +122,19 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 8. 实验 E8：2 Mbps 受限带宽下 Bufferbloat 延迟雪崩 vs 接收端 ACK 在途帧流控
+## 8. 实验 E8：2 Mbps 受限带宽等效排队模型下 Bufferbloat 延迟雪崩 vs 接收端 ACK 在途帧流控
 
 - **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)
-- **方法**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（源码率 `~3.32 Mbps`），将信道瓶颈带宽限制为 **`2000 kbps`（2.0 Mbps）**，连续重复 5 轮对比 `ackWindow = false` 与 `ackWindow = true`。
+- **方法与测量口径说明**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（源码率 `~3.32 Mbps`），在本机 `127.0.0.1` 环回上通过用户态 `Task.Delay(bits / 2000kbps)` 速率整形模拟 **`2000 kbps`（2.0 Mbps）** 瓶颈信道，接收端为无头 `ScreenMediaHub`（收到二进制帧后立即回传 `screen.ack(decodeUs=0)`），连续重复 5 轮对比 `ackWindow = false` 与 `ackWindow = true`。该实验为**无需 root `tc` 的单机确定性等效排队模型**（用于复现超额发包在有界/无界队列下的延迟发散规律，不同于真实打满内核 `SO_SNDBUF` 的无线空口压测）。
 
 | 流控配置 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大排队延迟均值 | 平均主动卸载非关键帧 |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **关闭 ACK 窗口（无应用层流控）** | `1243.474 ± 14.184 ms` | **`2411.268 ± 12.922 ms`** | `2504.782 ms` | `2518.567 ms` | `0` 帧（全数积压入队） |
 | **开启接收端 ACK 窗口（窗口上限 4）** | **`58.801 ± 6.151 ms`** | **`103.033 ± 13.152 ms`** | **`116.670 ms`** | **`124.827 ms`** | `39.2` 帧 / 90 帧 |
 
-```mermaid
-xychart-beta
-    title "实验 E8：2 Mbps 瓶颈信道下逐帧确认延迟轨迹 (第 1..50 个已确认样本)"
-    x-axis "已确认帧样本序号" [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
-    y-axis "端到端确认延迟 (ms)" 0 --> 1500
-    line "关闭 ACK 窗口 (Bufferbloat 线性雪崩)" [30.2, 124.1, 262.3, 416.7, 554.9, 691.8, 828.6, 968.0, 1107.3, 1261.9, 1401.5]
-    line "开启接收端 ACK 窗口 (有界低延迟收敛)" [0.6, 16.4, 61.4, 91.6, 78.7, 16.2, 61.5, 94.7, 62.1, 16.0, 124.1]
-```
+![实验 E8：2 Mbps 受限链路等效模型下逐帧确认延迟轨迹（全量第 1 轮原始样本）](e8-bufferbloat-curve.svg)
 
-- **结论**：当源码率（`3.32 Mbps`）超出无线瓶颈（`2.0 Mbps`）时，关闭在途窗口会导致短短 3 秒内排队延迟呈线性斜坡飙升至 **`2.53 秒`**；开启接收端 `screen.ack` 驱动的在途窗口后，超出链路容量的非参考/非关键帧在进入内核套接字前即被主动卸载，P95 延迟从 `2411.27 ms` 骤降至 **`103.03 ms`**（**削减 95.7% 尾延迟**）。
+- **结论**：当源码率（`3.32 Mbps`）超出瓶颈带宽（`2.0 Mbps`）时，关闭在途窗口会导致短短 3 秒内排队延迟呈线性斜坡飙升至 **`2.53 秒`**（第 90 帧 `2531.6 ms`）；开启接收端 `screen.ack` 驱动的在途窗口后，超出链路容量的非参考/非关键帧在进入发送队列前即被主动卸载（第 1 轮共确认 52 帧、主动卸载 38 帧，含第 51 帧 `155.8 ms` 与第 52 帧 `187.5 ms` 尾峰），5 轮平均 P95 延迟从 `2411.27 ms` 骤降至 **`103.03 ms`**（**削减 95.7% 尾延迟**）。
 
 ---
 
@@ -158,7 +155,7 @@ xychart-beta
 | 关闭跨平面限流（`enabled = false`） | `1735.400 ± 290.756 Mbps` | `1842.461 Mbps` | `16.797 ± 0.091 ms` |
 | **开启跨平面令牌桶（`8 MiB/s` 自动激活）** | **`76.200 ± 0.310 Mbps`** | **`76.393 Mbps`** | **`16.730 ± 0.074 ms`** |
 
-- **结论**：一旦媒体中枢登记活跃投屏会话（`ActiveScreenSessions > 0`），`TransferTrafficLimiter` 自动将数据平面吞吐极其稳定地整形在 **`76.20 ± 0.31 Mbps`**（与 `2 MiB` 初始桶 + `8 MiB/s` 持续补充速率的理论值 `76.7 Mbps` 误差 `< 0.7%`），防止批量文件传输占满物理 Wi-Fi 网卡发送队列，投屏会话结束后自动解除限速恢复全速传输。
+- **结论与测量口径说明**：一旦媒体中枢登记活跃投屏会话（`ActiveScreenSessions > 0`），`TransferTrafficLimiter` 自动将数据平面吞吐极其稳定地整形在 **`76.20 ± 0.31 Mbps`**（与 `2 MiB` 初始桶 + `8 MiB/s` 持续补充速率的理论值 `76.7 Mbps` 误差 `< 0.7%`），投屏会话结束后自动解除限速恢复全速传输。需要说明的是，由于 `127.0.0.1` 环回链路物理带宽远超 `1.7 Gbps`，关闭限流时环回本身并未产生空口拥塞（两组媒体帧 P95 `16.80 ms` vs `16.73 ms` 均反映 `Task.Delay(5)` 在 Windows 时钟滴答下的唤醒粒度），因此本实验聚焦定量验证跨平面令牌桶的**自动联动与精准限速精度**，无线空口拥塞改善需在受限真实 Wi-Fi 环境下另行度量。
 
 ---
 

@@ -32,6 +32,7 @@
 #include <multimedia/player_framework/native_avformat.h>
 #include <multimedia/player_framework/native_avcapability.h>
 #include <multimedia/player_framework/native_averrors.h>
+#include <native_window/external_window.h>
 
 namespace {
 
@@ -67,10 +68,11 @@ constexpr int32_t ERR_CAPTURE_INIT = -12;
 constexpr int32_t ERR_CAPTURE_STRATEGY = -13;
 constexpr int32_t ERR_CAPTURE_START = -14;
 
-// 会话生命周期（编码器/采集器指针仅在此锁内变更与销毁）
+// 会话生命周期（编码器/采集器/原生窗口指针仅在此锁内变更与销毁）
 std::mutex g_sessionMutex;
 OH_AVCodec* g_encoder = nullptr;
 OH_AVScreenCapture* g_capture = nullptr;
+OHNativeWindow* g_surfaceWindow = nullptr;
 
 // 有界帧队列与编码缓存（队列锁内维护）
 std::mutex g_queueMutex;
@@ -101,6 +103,7 @@ std::atomic<int32_t> g_keyFrames(0);
 std::atomic<int32_t> g_droppedNativeFrames(0);
 std::atomic<int64_t> g_totalBytes(0);
 std::atomic<int32_t> g_lastError(0);
+std::atomic<uintptr_t> g_sessionGeneration(0);
 
 struct AnnexBInfo {
     bool hasIdr;
@@ -258,6 +261,7 @@ void PushFrameLocked(uint8_t flags, int64_t captureTsUs, int64_t encodeDoneTsUs,
         for (auto it = g_frameQueue.begin(); it != g_frameQueue.end(); ++it) {
             if (it->size() >= FRAME_HEADER_SIZE && ((*it)[3] & FLAG_DROPPABLE) != 0) {
                 g_frameQueue.erase(it);
+                g_droppedNativeFrames.fetch_add(1);
                 removedDroppable = true;
                 break;
             }
@@ -360,6 +364,8 @@ std::string BuildStatsJson()
 // 调用方必须已持有 g_sessionMutex
 void CleanupSessionLocked()
 {
+    // 先推进会话代际，确保退出期间收到的旧回调与延迟清理线程自动失效，不误伤后续新会话
+    g_sessionGeneration.fetch_add(1);
     if (g_capture != nullptr) {
         OH_AVScreenCapture_StopScreenCapture(g_capture);
         OH_AVScreenCapture_Release(g_capture);
@@ -367,6 +373,12 @@ void CleanupSessionLocked()
     }
     if (g_encoder != nullptr) {
         OH_VideoEncoder_Stop(g_encoder);
+    }
+    if (g_surfaceWindow != nullptr) {
+        OH_NativeWindow_DestroyNativeWindow(g_surfaceWindow);
+        g_surfaceWindow = nullptr;
+    }
+    if (g_encoder != nullptr) {
         OH_VideoEncoder_Destroy(g_encoder);
         g_encoder = nullptr;
     }
@@ -383,18 +395,17 @@ void CleanupSessionLocked()
     }
 }
 
-void CleanupSession()
+// 分离线程延迟清理：采集回调线程严禁同步 Stop/Release，否则死锁；
+// 携带会话代际校验，防止 50ms 内快速重启后的新会话被旧回调误杀
+void AsyncCleanup(uintptr_t expectedGeneration)
 {
-    std::lock_guard<std::mutex> lock(g_sessionMutex);
-    CleanupSessionLocked();
-}
-
-// 分离线程延迟清理：采集回调线程严禁同步 Stop/Release，否则死锁
-void AsyncCleanup()
-{
-    std::thread([]() {
+    std::thread([expectedGeneration]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        CleanupSession();
+        std::lock_guard<std::mutex> lock(g_sessionMutex);
+        if (g_sessionGeneration.load() != expectedGeneration) {
+            return;
+        }
+        CleanupSessionLocked();
     }).detach();
 }
 
@@ -409,6 +420,10 @@ int32_t FailStart(int32_t errorCode, const char* reason)
 
 void OnEncoderError(OH_AVCodec* codec, int32_t errorCode, void* userData)
 {
+    uintptr_t callbackGen = reinterpret_cast<uintptr_t>(userData);
+    if (callbackGen != 0 && callbackGen != g_sessionGeneration.load()) {
+        return;
+    }
     g_lastError.store(errorCode);
     OH_LOG_ERROR(LOG_APP, "encoder error %{public}d", errorCode);
     {
@@ -418,7 +433,7 @@ void OnEncoderError(OH_AVCodec* codec, int32_t errorCode, void* userData)
         }
         g_captureState = "stopped";
     }
-    AsyncCleanup();
+    AsyncCleanup(callbackGen != 0 ? callbackGen : g_sessionGeneration.load());
 }
 
 void OnEncoderStreamChanged(OH_AVCodec* codec, OH_AVFormat* format, void* userData) {}
@@ -442,6 +457,11 @@ void OnNeedInputParameter(OH_AVCodec* codec, uint32_t index, OH_AVFormat* parame
 
 void OnEncoderNewOutputBuffer(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, void* userData)
 {
+    uintptr_t callbackGen = reinterpret_cast<uintptr_t>(userData);
+    if (callbackGen != 0 && callbackGen != g_sessionGeneration.load()) {
+        OH_VideoEncoder_FreeOutputBuffer(codec, index);
+        return;
+    }
     OH_AVCodecBufferAttr attr;
     std::memset(&attr, 0, sizeof(attr));
     OH_AVBuffer_GetBufferAttr(buffer, &attr);
@@ -529,6 +549,10 @@ void OnEncoderNewOutputBuffer(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* bu
 
 void OnCaptureStateChanged(OH_AVScreenCapture* capture, OH_AVScreenCaptureStateCode stateCode, void* userData)
 {
+    uintptr_t callbackGen = reinterpret_cast<uintptr_t>(userData);
+    if (callbackGen != 0 && callbackGen != g_sessionGeneration.load()) {
+        return;
+    }
     std::string name = StateCodeName(stateCode);
     OH_LOG_INFO(LOG_APP, "capture state %{public}s", name.c_str());
     switch (stateCode) {
@@ -562,7 +586,7 @@ void OnCaptureStateChanged(OH_AVScreenCapture* capture, OH_AVScreenCaptureStateC
                 g_stopReason = name;
                 g_captureState = "stopped";
             }
-            AsyncCleanup();
+            AsyncCleanup(callbackGen != 0 ? callbackGen : g_sessionGeneration.load());
             break;
         }
         default:
@@ -572,6 +596,10 @@ void OnCaptureStateChanged(OH_AVScreenCapture* capture, OH_AVScreenCaptureStateC
 
 void OnCaptureError(OH_AVScreenCapture* capture, int32_t errorCode, void* userData)
 {
+    uintptr_t callbackGen = reinterpret_cast<uintptr_t>(userData);
+    if (callbackGen != 0 && callbackGen != g_sessionGeneration.load()) {
+        return;
+    }
     g_lastError.store(errorCode);
     OH_LOG_ERROR(LOG_APP, "capture error %{public}d", errorCode);
     {
@@ -581,7 +609,7 @@ void OnCaptureError(OH_AVScreenCapture* capture, int32_t errorCode, void* userDa
         }
         g_captureState = "stopped";
     }
-    AsyncCleanup();
+    AsyncCleanup(callbackGen != 0 ? callbackGen : g_sessionGeneration.load());
 }
 
 void OnCaptureContentChanged(OH_AVScreenCapture* capture, OH_AVScreenCaptureContentChangedEvent event,
@@ -599,8 +627,13 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
         alreadyRunning = g_running;
     }
     if (alreadyRunning) {
-        return FailStart(ERR_ALREADY_RUNNING, "already_running");
+        // 运行中重入不得调用 FailStart，否则会误销毁正在正常投屏的采集与编码会话
+        g_lastError.store(ERR_ALREADY_RUNNING);
+        OH_LOG_WARN(LOG_APP, "startCapture ignored: already_running (%{public}d)", ERR_ALREADY_RUNNING);
+        return ERR_ALREADY_RUNNING;
     }
+    uintptr_t sessionGen = g_sessionGeneration.fetch_add(1) + 1;
+    void* genUserData = reinterpret_cast<void*>(sessionGen);
     int32_t alignedWidth = (width > 0) ? ((width + 15) / 16) * 16 : DEFAULT_WIDTH;
     int32_t alignedHeight = (height > 0) ? ((height + 15) / 16) * 16 : DEFAULT_HEIGHT;
     double targetFps = (fps > 0.0) ? fps : DEFAULT_FPS;
@@ -650,7 +683,7 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
     callback.onStreamChanged = OnEncoderStreamChanged;
     callback.onNeedInputBuffer = OnEncoderNeedInputBuffer;
     callback.onNewOutputBuffer = OnEncoderNewOutputBuffer;
-    if (OH_VideoEncoder_RegisterCallback(encoder, callback, nullptr) != AV_ERR_OK) {
+    if (OH_VideoEncoder_RegisterCallback(encoder, callback, genUserData) != AV_ERR_OK) {
         return FailStart(ERR_ENCODER_REGISTER_CALLBACK, "encoder_register_callback_failed");
     }
     if (OH_VideoEncoder_RegisterParameterCallback(encoder, OnNeedInputParameter, nullptr) != AV_ERR_OK) {
@@ -688,6 +721,7 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
     if (OH_VideoEncoder_GetSurface(encoder, &window) != AV_ERR_OK || window == nullptr) {
         return FailStart(ERR_ENCODER_GET_SURFACE, "encoder_get_surface_failed");
     }
+    g_surfaceWindow = window;
     if (OH_VideoEncoder_Prepare(encoder) != AV_ERR_OK) {
         return FailStart(ERR_ENCODER_PREPARE, "encoder_prepare_failed");
     }
@@ -699,13 +733,13 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
         return FailStart(ERR_CAPTURE_CREATE, "capture_create_failed");
     }
     g_capture = capture;
-    if (OH_AVScreenCapture_SetStateCallback(capture, OnCaptureStateChanged, nullptr) != AV_SCREEN_CAPTURE_ERR_OK) {
+    if (OH_AVScreenCapture_SetStateCallback(capture, OnCaptureStateChanged, genUserData) != AV_SCREEN_CAPTURE_ERR_OK) {
         return FailStart(ERR_CAPTURE_SET_CALLBACKS, "capture_set_callbacks_failed");
     }
-    if (OH_AVScreenCapture_SetErrorCallback(capture, OnCaptureError, nullptr) != AV_SCREEN_CAPTURE_ERR_OK) {
+    if (OH_AVScreenCapture_SetErrorCallback(capture, OnCaptureError, genUserData) != AV_SCREEN_CAPTURE_ERR_OK) {
         return FailStart(ERR_CAPTURE_SET_CALLBACKS, "capture_set_callbacks_failed");
     }
-    if (OH_AVScreenCapture_SetCaptureContentChangedCallback(capture, OnCaptureContentChanged, nullptr)
+    if (OH_AVScreenCapture_SetCaptureContentChangedCallback(capture, OnCaptureContentChanged, genUserData)
         != AV_SCREEN_CAPTURE_ERR_OK) {
         return FailStart(ERR_CAPTURE_SET_CALLBACKS, "capture_set_callbacks_failed");
     }

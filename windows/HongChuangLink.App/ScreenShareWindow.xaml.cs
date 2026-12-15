@@ -23,25 +23,20 @@ namespace HongChuangLink.App;
 public sealed partial class ScreenShareWindow : Window
 {
     private readonly object _pipelineGate = new();
-    private readonly Channel<ScreenInboundPacket> _packetChannel = Channel.CreateBounded<ScreenInboundPacket>(
-        new BoundedChannelOptions(32)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-        });
 
     private readonly Action<string>? _onStopCommand;
     private readonly DispatcherTimer _hudTimer = new();
 
+    private Channel<ScreenInboundPacket>? _packetChannel;
     private CancellationTokenSource? _decodeCts;
-    private Task? _decodeTask;
+    private Thread? _decodeThread;
+    private long _sessionGeneration;
     private volatile bool _pipelineStopped;
     private bool _stopInvoked;
     private bool _isPrivacyMasked;
     private bool _hudVisible;
 
-    // 以下两个成员仅由解码线程访问：长期复用的 NV12 输出缓冲与解码器实例。
-    private byte[]? _nv12Buffer;
+    // 解码线程与 UI 线程之间交换的单槽最新 BGRA 帧。
     private PendingBgraFrame? _latestBgraFrame;
 
     // 仅由 UI 线程访问的呈现资源。
@@ -142,6 +137,7 @@ public sealed partial class ScreenShareWindow : Window
             _isPrivacyMasked = false;
             lock (_pipelineGate)
             {
+                Interlocked.Increment(ref _sessionGeneration);
                 _pipelineStopped = false;
             }
 
@@ -163,8 +159,8 @@ public sealed partial class ScreenShareWindow : Window
                 return;
             }
 
-            EnsureDecodeLoopStarted();
-            if (!_packetChannel.Writer.TryWrite(packet))
+            var channel = EnsureDecodeLoopStarted();
+            if (!channel.Writer.TryWrite(packet))
             {
                 // 有界通道已满：丢弃本帧并回发 dropped ACK，避免解码线程继续积压。
                 ReturnDroppedPacket(packet);
@@ -266,10 +262,16 @@ public sealed partial class ScreenShareWindow : Window
     private void ClearAndStop(string state, string reason)
     {
         CancellationTokenSource? cts;
+        Channel<ScreenInboundPacket>? channel;
         lock (_pipelineGate)
         {
+            Interlocked.Increment(ref _sessionGeneration);
             _pipelineStopped = true;
             cts = _decodeCts;
+            _decodeCts = null;
+            channel = _packetChannel;
+            _packetChannel = null;
+            _decodeThread = null;
         }
 
         try
@@ -280,8 +282,13 @@ public sealed partial class ScreenShareWindow : Window
         {
         }
 
+        channel?.Writer.TryComplete();
+
         // 排空并归还通道内所有租用缓冲，绝不泄漏。
-        DrainChannelBuffers();
+        if (channel is not null)
+        {
+            DrainChannelBuffers(channel);
+        }
 
         // 取回并归还未被 UI 呈现的 BGRA 缓冲。
         var pending = Interlocked.Exchange(ref _latestBgraFrame, null);
@@ -301,18 +308,32 @@ public sealed partial class ScreenShareWindow : Window
         ApplyState(state, reason);
     }
 
-    private void EnsureDecodeLoopStarted()
+    private Channel<ScreenInboundPacket> EnsureDecodeLoopStarted()
     {
-        if (_decodeTask is { IsCompleted: false })
+        if (_packetChannel is not null && _decodeThread is { IsAlive: true })
         {
-            return;
+            return _packetChannel;
         }
 
         ResetRuntimeStats();
-        _decodeCts?.Dispose();
-        _decodeCts = new CancellationTokenSource();
-        var token = _decodeCts.Token;
-        _decodeTask = Task.Run(() => RunDecodeLoopAsync(token));
+        var channel = Channel.CreateBounded<ScreenInboundPacket>(
+            new BoundedChannelOptions(32)
+            {
+                SingleReader = false,
+                SingleWriter = false,
+            });
+        var cts = new CancellationTokenSource();
+        long generation = Interlocked.Read(ref _sessionGeneration);
+        var thread = new Thread(() => RunDecodeLoop(channel, cts, generation))
+        {
+            IsBackground = true,
+            Name = "HclScreenDecode",
+        };
+        _packetChannel = channel;
+        _decodeCts = cts;
+        _decodeThread = thread;
+        thread.Start();
+        return channel;
     }
 
     private void ResetRuntimeStats()
@@ -333,18 +354,20 @@ public sealed partial class ScreenShareWindow : Window
     }
 
     /// <summary>
-    /// 专用解码线程主体：独占 StreamingH264Decoder 与 _nv12Buffer，
-    /// 退出时释放解码器并把 NV12 缓冲显式清零，最后排空通道归还缓冲。
+    /// 专用后台 OS 解码线程主体：全程绑定同一 OS 线程以保证 Media Foundation / COM 套间
+    /// 初始化与释放严格成对，并按会话隔离独立通道与 NV12 缓冲，消除启停竞态。
     /// </summary>
-    private async Task RunDecodeLoopAsync(CancellationToken ct)
+    private void RunDecodeLoop(Channel<ScreenInboundPacket> channel, CancellationTokenSource cts, long generation)
     {
+        var ct = cts.Token;
         StreamingH264Decoder? decoder = null;
+        byte[]? nv12Buffer = null;
         try
         {
             decoder = new StreamingH264Decoder();
-            while (await _packetChannel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            while (channel.Reader.WaitToReadAsync(ct).AsTask().GetAwaiter().GetResult())
             {
-                while (_packetChannel.Reader.TryRead(out var packet))
+                while (channel.Reader.TryRead(out var packet))
                 {
                     if (ct.IsCancellationRequested)
                     {
@@ -352,7 +375,7 @@ public sealed partial class ScreenShareWindow : Window
                         continue;
                     }
 
-                    await ProcessPacketAsync(decoder, packet).ConfigureAwait(false);
+                    ProcessPacket(decoder, channel, ref nv12Buffer, packet);
                 }
             }
         }
@@ -362,32 +385,58 @@ public sealed partial class ScreenShareWindow : Window
         }
         catch (Exception)
         {
-            // 解码器构造或解码失败：切换到失败清屏状态，由 finally 完成资源释放。
-            DispatcherQueue.TryEnqueue(() =>
+            // 仅当本会话仍为当前活动代际时触发失败清屏，避免旧会话异常误杀重启后的新会话。
+            if (!ct.IsCancellationRequested && Interlocked.Read(ref _sessionGeneration) == generation)
             {
-                ClearAndStop("failed", "H.264 解码异常或媒体连接中断，画面已清空，请在手机端重新发起共享。");
-            });
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (Interlocked.Read(ref _sessionGeneration) == generation)
+                    {
+                        ClearAndStop("failed", "H.264 解码异常或媒体连接中断，画面已清空，请在手机端重新发起共享。");
+                    }
+                });
+            }
         }
         finally
         {
             decoder?.Dispose();
-            if (_nv12Buffer is not null)
+            if (nv12Buffer is not null)
             {
-                Array.Clear(_nv12Buffer);
+                Array.Clear(nv12Buffer);
             }
 
-            DrainChannelBuffers();
+            DrainChannelBuffers(channel);
+            lock (_pipelineGate)
+            {
+                if (ReferenceEquals(_decodeCts, cts))
+                {
+                    _decodeCts = null;
+                }
+
+                if (ReferenceEquals(_packetChannel, channel))
+                {
+                    _packetChannel = null;
+                }
+
+                if (ReferenceEquals(_decodeThread, Thread.CurrentThread))
+                {
+                    _decodeThread = null;
+                }
+            }
+
+            cts.Dispose();
         }
     }
 
-    private async Task ProcessPacketAsync(StreamingH264Decoder decoder, ScreenInboundPacket packet)
+    private void ProcessPacket(StreamingH264Decoder decoder, Channel<ScreenInboundPacket> channel,
+        ref byte[]? nv12Buffer, ScreenInboundPacket packet)
     {
         try
         {
             if (!MediaFrameHeader.TryParse(packet.Buffer.AsSpan(0, packet.Length), out var header, out var annexB))
             {
                 // 无法识别的帧头：按丢弃回 ACK，缓冲在 finally 中归还。
-                await AckDroppedAsync(packet).ConfigureAwait(false);
+                SendDroppedAck(packet);
                 return;
             }
 
@@ -402,36 +451,36 @@ public sealed partial class ScreenShareWindow : Window
             {
                 // 空载荷隐私帧：显示遮罩并立即确认，无需解码。
                 DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(true));
-                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, false).ConfigureAwait(false);
+                FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, false));
                 return;
             }
 
             // 解码不可跳、呈现可跳：容忍局域网微突发排队，仅在通道排队达到 5 帧真实积压时
             // 才连解码一起跳过标了 Droppable 的非参考增强层帧，避免零容忍误杀造成帧率腰斩。
-            bool hasNewerQueued = _packetChannel.Reader.Count >= 5;
+            bool hasNewerQueued = channel.Reader.Count >= 5;
             if (hasNewerQueued && header.IsDroppable)
             {
                 Interlocked.Increment(ref _skippedDecodeCount);
-                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, true).ConfigureAwait(false);
+                FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, true));
                 return;
             }
 
             // 其余帧必须解码，保持参考帧链完整。
-            bool decoded = decoder.TryDecode(annexB, header.CaptureTsUs, ref _nv12Buffer, out var nv12,
+            bool decoded = decoder.TryDecode(annexB, header.CaptureTsUs, ref nv12Buffer, out var nv12,
                 out var decodeUs);
 
             // 解码完成后通道里已有 4 帧及以上更新的帧排队时才跳过本帧的转换与呈现，只回 ACK；
             // 避免若干帧在同一毫秒背靠背到达时误跳过导致帧率骤降。
-            if (_packetChannel.Reader.Count >= 4)
+            if (channel.Reader.Count >= 4)
             {
                 Interlocked.Increment(ref _skippedRenderCount);
-                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true).ConfigureAwait(false);
+                FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true));
                 return;
             }
 
             if (!decoded || nv12.Width <= 0 || nv12.Height <= 0)
             {
-                await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true).ConfigureAwait(false);
+                FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, 0, true));
                 return;
             }
 
@@ -450,7 +499,7 @@ public sealed partial class ScreenShareWindow : Window
                 throw;
             }
 
-            await packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, convertUs, false).ConfigureAwait(false);
+            FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, decodeUs, convertUs, false));
 
             // 记录本帧就绪时刻，供 UI 线程统计“就绪→上屏”的派发耗时。
             long readyUnixUs = (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
@@ -675,9 +724,9 @@ public sealed partial class ScreenShareWindow : Window
         PrivacyOverlayBorder.Visibility = masked ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void DrainChannelBuffers()
+    private static void DrainChannelBuffers(Channel<ScreenInboundPacket> channel)
     {
-        while (_packetChannel.Reader.TryRead(out var packet))
+        while (channel.Reader.TryRead(out var packet))
         {
             ArrayPool<byte>.Shared.Return(packet.Buffer);
         }
@@ -687,13 +736,28 @@ public sealed partial class ScreenShareWindow : Window
     {
         uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
         ArrayPool<byte>.Shared.Return(packet.Buffer);
-        _ = packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true);
+        FireAndForgetAck(packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true));
     }
 
-    private static async Task AckDroppedAsync(ScreenInboundPacket packet)
+    private static void SendDroppedAck(ScreenInboundPacket packet)
     {
         uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
-        await packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true).ConfigureAwait(false);
+        FireAndForgetAck(packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true));
+    }
+
+    private static void FireAndForgetAck(Task ackTask)
+    {
+        if (ackTask.IsFaulted)
+        {
+            _ = ackTask.Exception;
+            return;
+        }
+
+        if (!ackTask.IsCompleted)
+        {
+            _ = ackTask.ContinueWith(static t => _ = t.Exception,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+        }
     }
 
     internal static string DescribeStopReason(string reason)
@@ -811,6 +875,8 @@ public sealed partial class ScreenShareWindow : Window
         ClearAndStop("stopped", "投屏窗口已关闭，画面已立即清除。");
         InvokeStopOnce("window_closed");
         _hudTimer.Stop();
+        _hudTimer.Tick -= OnHudTimerTick;
+        Closed -= OnWindowClosed;
     }
 
     private void InvokeStopOnce(string reason)

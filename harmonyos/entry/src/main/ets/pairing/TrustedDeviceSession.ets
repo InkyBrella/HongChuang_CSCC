@@ -19,49 +19,76 @@ const DEFAULT_MAX_TEXT_BYTES = 262144;
 class PooledSessionEntry {
   readonly key: string;
   readonly session: rcp.Session;
+  inFlight: number = 0;
+  retired: boolean = false;
+  closed: boolean = false;
 
   constructor(key: string, session: rcp.Session) {
     this.key = key;
     this.session = session;
+  }
+
+  retire(): void {
+    this.retired = true;
+    this.closeIfIdle();
+  }
+
+  release(): void {
+    if (this.inFlight > 0) {
+      this.inFlight--;
+    }
+    this.closeIfIdle();
+  }
+
+  private closeIfIdle(): void {
+    if (this.retired && !this.closed && this.inFlight <= 0) {
+      this.closed = true;
+      try {
+        this.session.close();
+      } catch (_) {
+      }
+    }
   }
 }
 
 class TrustedSessionPool {
   private entries: PooledSessionEntry[] = [];
 
-  get(key: string): rcp.Session | undefined {
+  getEntry(key: string): PooledSessionEntry | undefined {
     for (let i = 0; i < this.entries.length; i++) {
       if (this.entries[i].key === key) {
         const entry = this.entries.splice(i, 1)[0];
         this.entries.push(entry);
-        return entry.session;
+        return entry;
       }
     }
     return undefined;
   }
 
-  put(key: string, session: rcp.Session): void {
+  putEntry(key: string, session: rcp.Session): PooledSessionEntry {
     for (let i = 0; i < this.entries.length; i++) {
       if (this.entries[i].key === key) {
         const replaced = this.entries.splice(i, 1)[0];
-        replaced.session.close();
+        replaced.retire();
         break;
       }
     }
-    this.entries.push(new PooledSessionEntry(key, session));
+    const created = new PooledSessionEntry(key, session);
+    this.entries.push(created);
     while (this.entries.length > MAX_POOLED_SESSIONS) {
       const evicted = this.entries.shift();
       if (evicted !== undefined) {
-        evicted.session.close();
+        evicted.retire();
       }
     }
+    return created;
   }
 
   evict(key: string, session: rcp.Session): boolean {
     for (let i = 0; i < this.entries.length; i++) {
       if (this.entries[i].key === key && this.entries[i].session === session) {
         const removed = this.entries.splice(i, 1)[0];
-        removed.session.close();
+        removed.retire();
         return true;
       }
     }
@@ -72,7 +99,7 @@ class TrustedSessionPool {
     for (let i = 0; i < this.entries.length; i++) {
       if (this.entries[i].key === key) {
         const removed = this.entries.splice(i, 1)[0];
-        removed.session.close();
+        removed.retire();
         return true;
       }
     }
@@ -84,7 +111,7 @@ class TrustedSessionPool {
     for (let i = this.entries.length - 1; i >= 0; i--) {
       if (this.entries[i].key.startsWith(prefix)) {
         const removed = this.entries.splice(i, 1)[0];
-        removed.session.close();
+        removed.retire();
         removedCount++;
       }
     }
@@ -95,7 +122,7 @@ class TrustedSessionPool {
     while (this.entries.length > 0) {
       const removed = this.entries.shift();
       if (removed !== undefined) {
-        removed.session.close();
+        removed.retire();
       }
     }
   }
@@ -172,54 +199,68 @@ export async function fetchWithTrustedSession(pairing: PairingPreview, method: r
   const poolKey = buildPoolKey(pairing);
   const reuseEnabled = sessionReuseEnabled;
   let session: rcp.Session;
+  let pooledEntry: PooledSessionEntry | undefined = undefined;
   if (reuseEnabled) {
-    const pooled = sessionPool.get(poolKey);
-    if (pooled !== undefined) {
-      session = pooled;
+    const existing = sessionPool.getEntry(poolKey);
+    if (existing !== undefined) {
+      pooledEntry = existing;
+      session = existing.session;
     } else {
       session = createTrustedSession(pairing, timeoutMs, caPem);
-      sessionPool.put(poolKey, session);
+      pooledEntry = sessionPool.putEntry(poolKey, session);
     }
+    pooledEntry.inFlight++;
   } else {
     session = createTrustedSession(pairing, timeoutMs, caPem);
   }
-  const requestHeaders = reuseEnabled ? headers : copyHeadersWithConnectionClose(headers);
-  const request = new rcp.Request(url, method, requestHeaders, data);
-  request.configuration = buildTrustedConfiguration(pairing, timeoutMs, caPem);
-  const receiveBuffer = new Uint8Array(capacity);
-  let receivedSize = 0;
-  let overflowed = false;
-  const onDataReceive = (incomingData: ArrayBuffer): void => {
-    if (overflowed) {
-      return;
-    }
-    const chunk = new Uint8Array(incomingData);
-    if (receivedSize + chunk.length > receiveBuffer.length) {
-      overflowed = true;
-      session.cancel(request);
-      return;
-    }
-    receiveBuffer.set(chunk, receivedSize);
-    receivedSize += chunk.length;
-  };
-  request.destination = onDataReceive;
   try {
-    const response = await session.fetch(request);
-    if (overflowed) {
-      throw new Error('RESPONSE_LIMIT_EXCEEDED');
+    const requestHeaders = reuseEnabled ? headers : copyHeadersWithConnectionClose(headers);
+    const request = new rcp.Request(url, method, requestHeaders, data);
+    request.configuration = buildTrustedConfiguration(pairing, timeoutMs, caPem);
+    const receiveBuffer = new Uint8Array(capacity);
+    let receivedSize = 0;
+    let overflowed = false;
+    const onDataReceive = (incomingData: ArrayBuffer): void => {
+      if (overflowed) {
+        return;
+      }
+      const chunk = new Uint8Array(incomingData);
+      if (receivedSize + chunk.length > receiveBuffer.length) {
+        overflowed = true;
+        session.cancel(request);
+        return;
+      }
+      receiveBuffer.set(chunk, receivedSize);
+      receivedSize += chunk.length;
+    };
+    request.destination = onDataReceive;
+    try {
+      const response = await session.fetch(request);
+      if (overflowed) {
+        throw new Error('RESPONSE_LIMIT_EXCEEDED');
+      }
+      if (reuseEnabled && (response.statusCode === 401 || response.statusCode === 403)) {
+        // 认证或权限失效时立即将该信任域会话移出池，待在途请求归零后关闭底层 TLS 连接。
+        sessionPool.evict(poolKey, session);
+      }
+      return buildFetchResult(response.statusCode, receiveBuffer, receivedSize, isBinaryResponse);
+    } catch (error) {
+      if (overflowed) {
+        throw new Error('RESPONSE_LIMIT_EXCEEDED');
+      }
+      if (reuseEnabled) {
+        sessionPool.evict(poolKey, session);
+      }
+      throw (error instanceof Error ? error : new Error('HTTPS 请求中断。请检查 Windows 服务、网络和配对信息。'));
     }
-    return buildFetchResult(response.statusCode, receiveBuffer, receivedSize, isBinaryResponse);
-  } catch (error) {
-    if (overflowed) {
-      throw new Error('RESPONSE_LIMIT_EXCEEDED');
-    }
-    if (reuseEnabled) {
-      sessionPool.evict(poolKey, session);
-    }
-    throw (error instanceof Error ? error : new Error('HTTPS 请求中断。请检查 Windows 服务、网络和配对信息。'));
   } finally {
-    if (!reuseEnabled) {
-      session.close();
+    if (pooledEntry !== undefined) {
+      pooledEntry.release();
+    } else {
+      try {
+        session.close();
+      } catch (_) {
+      }
     }
   }
 }
