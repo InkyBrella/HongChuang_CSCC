@@ -81,7 +81,7 @@ public sealed partial class ScreenShareWindow : Window
         ApplyBrandIcons();
         _onStopCommand = onStopCommand;
         DeviceTitleText.Text = deviceName;
-        AppWindow.Resize(new SizeInt32(860, 680));
+        ResizeWindowForDpi(860, 680);
         Closed += OnWindowClosed;
         _hudTimer.Interval = TimeSpan.FromMilliseconds(250);
         _hudTimer.Tick += OnHudTimerTick;
@@ -112,12 +112,16 @@ public sealed partial class ScreenShareWindow : Window
     }
 
     /// <summary>
-    /// 手机侧发起新的共享会话：更新设备名并回到等待首帧状态。可在线程池线程上调用。
+    /// 手机侧发起新的共享会话：先彻底清停旧解码管线与位图残留，再更新设备名并回到等待首帧状态。
+    /// 可在 UI 线程或线程池线程上调用。
     /// </summary>
     public void BeginSession(string deviceName, int displayWidth = 0, int displayHeight = 0)
     {
-        DispatcherQueue.TryEnqueue(() =>
+        void ApplyOnUi()
         {
+            // Always tear down any prior decode thread / bounded channel / cached BGRA frame before
+            // starting a fresh session so generation IDs stay in sync and a dirty H.264 decoder is never reused.
+            ClearAndStop("connecting", "手机已同意投屏，首帧到达后自动按原始比例显示。");
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
                 DeviceTitleText.Text = deviceName.Trim();
@@ -142,7 +146,16 @@ public sealed partial class ScreenShareWindow : Window
             }
 
             ApplyState("connecting", null);
-        });
+        }
+
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            ApplyOnUi();
+        }
+        else
+        {
+            DispatcherQueue.TryEnqueue(ApplyOnUi);
+        }
     }
 
     /// <summary>
@@ -169,20 +182,27 @@ public sealed partial class ScreenShareWindow : Window
     }
 
     /// <summary>
-    /// 手机侧切换隐私遮罩。可在线程池线程上调用。
+    /// 手机侧切换隐私遮罩。可在 UI 线程或线程池线程上调用。
     /// </summary>
     public void SetPrivacyMasked(bool masked)
     {
-        DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(masked));
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            SetPrivacyMaskedOnUi(masked);
+        }
+        else
+        {
+            DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(masked));
+        }
     }
 
     /// <summary>
     /// 远端会话结束（手机停止、断网超时、设备撤销等）：立即清屏并回到已结束状态。
-    /// 可在线程池线程上调用。
+    /// 可在 UI 线程或线程池线程上调用（已在 UI 线程时同步执行，严禁二次入队导致旧 STOP 越过新 START）。
     /// </summary>
     public void HandleRemoteStopped(string reason)
     {
-        DispatcherQueue.TryEnqueue(() =>
+        void ApplyOnUi()
         {
             if (_pipelineStopped && CurrentState == "stopped")
             {
@@ -190,7 +210,16 @@ public sealed partial class ScreenShareWindow : Window
             }
 
             ClearAndStop("stopped", $"投屏已结束：{DescribeStopReason(reason)}，历史画面已立即清除。");
-        });
+        }
+
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            ApplyOnUi();
+        }
+        else
+        {
+            DispatcherQueue.TryEnqueue(ApplyOnUi);
+        }
     }
 
     public void ApplyState(string state, string? customReason)
@@ -762,20 +791,85 @@ public sealed partial class ScreenShareWindow : Window
 
     internal static string DescribeStopReason(string reason)
     {
-        return reason switch
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return "会话已关闭";
+        }
+
+        var trimmed = reason.Trim();
+        if (trimmed.StartsWith("encoder_error_", StringComparison.OrdinalIgnoreCase))
+        {
+            return "手机硬件编码器异常";
+        }
+
+        if (trimmed.StartsWith("capture_error_", StringComparison.OrdinalIgnoreCase))
+        {
+            return "手机屏幕采集异常";
+        }
+
+        return trimmed.ToLowerInvariant() switch
         {
             "peer_closed" or "peer_stopped" => "手机端已停止共享",
+            "phone_user_stop" => "手机端已手动结束共享",
+            "canceled" or "cancelled" => "手机端取消了录屏授权",
+            "stopped_by_user" => "手机端通过系统控制栏停止了共享",
+            "stopped_by_call" => "手机来电中断了屏幕共享",
+            "stopped_by_user_switch" => "手机切换用户导致共享结束",
+            "interrupted_by_other" => "其他应用占用录屏导致共享中断",
+            "system_stop" => "手机系统终止了屏幕共享",
+            "stream_completed" => "媒体流回放已完成",
             "network_timeout" => "网络超时断开",
             "network_error" => "网络连接异常",
             "device_revoked" or "revoked" => "设备授权已被撤销",
             "replaced_by_new_session" => "本会话已被新的投屏请求替换",
             "host_stopped" or "host_stopping" => "电脑端接收服务已停止",
-            "pc_operator_stop" => "电脑端已结束共享",
+            "pc_operator_stop" or "pc_stop" => "电脑端已结束共享",
             "window_closed" => "投屏窗口已关闭",
             "message_too_big" => "媒体帧超出大小限制",
-            _ => string.IsNullOrWhiteSpace(reason) ? "会话已关闭" : reason,
+            _ => $"会话已结束（{reason}）",
         };
     }
+
+    private void ResizeWindowForDpi(int logicalWidth, int logicalHeight)
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        double scale = 1.0;
+        try
+        {
+            var dpi = GetDpiForWindow(hwnd);
+            if (dpi >= 96)
+            {
+                scale = dpi / 96.0;
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        var targetWidth = (int)Math.Round(logicalWidth * scale);
+        var targetHeight = (int)Math.Round(logicalHeight * scale);
+        try
+        {
+            var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+            if (displayArea is not null)
+            {
+                var workArea = displayArea.WorkArea;
+                if (workArea.Width > 0 && workArea.Height > 0)
+                {
+                    targetWidth = Math.Min(targetWidth, (int)(workArea.Width * 0.90));
+                    targetHeight = Math.Min(targetHeight, (int)(workArea.Height * 0.88));
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        AppWindow.Resize(new SizeInt32(Math.Max(640, targetWidth), Math.Max(480, targetHeight)));
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     private void OnToggleFullScreenClick(object sender, RoutedEventArgs e)
     {

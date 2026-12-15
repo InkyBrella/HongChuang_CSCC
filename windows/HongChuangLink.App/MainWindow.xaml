@@ -294,7 +294,7 @@
                                 </Grid>
 
                                 <TextBlock x:Name="NearbyDevicesEmptyText"
-                                           Text="暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿蒙互联并同意局域网发现，或点击「生成配对二维码」手动扫码连接。"
+                                           Text="暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿窗互联并同意局域网发现，或点击「生成配对二维码」手动扫码连接。"
                                            FontSize="13"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
