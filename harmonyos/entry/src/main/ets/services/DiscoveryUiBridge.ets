@@ -257,6 +257,7 @@ export async function syncDiscoveryResponder(context: common.Context): Promise<v
     autoScanEnabled = true;
   }
   const knownIps: string[] = [];
+  const pairedServerIds: string[] = [];
   try {
     const records = await loadPairedComputerRecords(context);
     for (let index = 0; index < records.length; index++) {
@@ -264,12 +265,17 @@ export async function syncDiscoveryResponder(context: common.Context): Promise<v
       if (address.length > 0 && knownIps.indexOf(address) < 0) {
         knownIps.push(address);
       }
+      const serverId = records[index].serverId;
+      if (serverId.length > 0 && pairedServerIds.indexOf(serverId) < 0) {
+        pairedServerIds.push(serverId);
+      }
     }
   } catch (_) {
     knownIps.length = 0;
+    pairedServerIds.length = 0;
   }
   const clientId = await loadOrCreateClientInstanceId(context);
-  await syncPhoneDiscoveryResponder(autoScanEnabled, knownIps, clientId);
+  await syncPhoneDiscoveryResponder(autoScanEnabled, knownIps, clientId, pairedServerIds);
 }
 
 export function stopDiscoveryResponder(): void {
