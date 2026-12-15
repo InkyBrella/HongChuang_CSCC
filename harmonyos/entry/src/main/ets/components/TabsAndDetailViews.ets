@@ -129,6 +129,8 @@ export struct DevicesTabView {
   @State private scanFailed: boolean = false;
   @State private actionStatus: string = '';
   @State private actionFailed: boolean = false;
+  @State private nearbyActionStatus: string = '';
+  @State private nearbyActionFailed: boolean = false;
   @State private autoScanEnabled: boolean = true;
   @State private connectingDeviceId: string = '';
   @State private editingEndpointDeviceId: string = '';
@@ -137,6 +139,7 @@ export struct DevicesTabView {
   private pollTimer: number = -1;
   private pollingInFlight: boolean = false;
   private actionStatusTimer: number = -1;
+  private nearbyActionStatusTimer: number = -1;
   private controlHandler: () => void = () => {};
 
   aboutToAppear(): void {
@@ -150,6 +153,7 @@ export struct DevicesTabView {
   aboutToDisappear(): void {
     this.stopPolling();
     this.clearActionStatusTimer();
+    this.clearNearbyActionStatusTimer();
     unsubscribeControlEvents(this.controlHandler);
   }
 
@@ -220,6 +224,7 @@ export struct DevicesTabView {
     this.scanning = true;
     this.scanFailed = false;
     this.scanStatus = '正在扫描同一局域网内的电脑…';
+    this.showNearbyActionStatus('', false, false);
     const result = await scanNearbyComputers(context);
     this.nearbyComputers = result.computers;
     this.scanStatus = result.statusText;
@@ -252,6 +257,26 @@ export struct DevicesTabView {
         this.actionFailed = false;
         this.actionStatusTimer = -1;
       }, 3500);
+    }
+  }
+
+  private clearNearbyActionStatusTimer(): void {
+    if (this.nearbyActionStatusTimer >= 0) {
+      clearTimeout(this.nearbyActionStatusTimer);
+      this.nearbyActionStatusTimer = -1;
+    }
+  }
+
+  private showNearbyActionStatus(text: string, failed: boolean, autoDismiss: boolean = true): void {
+    this.clearNearbyActionStatusTimer();
+    this.nearbyActionStatus = text;
+    this.nearbyActionFailed = failed;
+    if (autoDismiss && text.length > 0) {
+      this.nearbyActionStatusTimer = setTimeout(() => {
+        this.nearbyActionStatus = '';
+        this.nearbyActionFailed = false;
+        this.nearbyActionStatusTimer = -1;
+      }, 4500);
     }
   }
 
@@ -293,12 +318,12 @@ export struct DevicesTabView {
       if (!next.active) {
         continuePolling = false;
         if (!next.isError) {
-          this.showActionStatus(next.statusText, false, true);
+          this.showNearbyActionStatus(next.statusText, false, true);
           await this.reloadPaired();
           this.onRefreshPairing();
         } else {
           // 电脑端拒绝、超时或请求失效时，明确展示失败原因而非静默消失
-          this.showActionStatus(next.statusText, true, false);
+          this.showNearbyActionStatus(next.statusText, true, false);
         }
       }
     } finally {
@@ -317,7 +342,7 @@ export struct DevicesTabView {
     if (context === undefined) {
       return;
     }
-    this.showActionStatus('', false, false);
+    this.showNearbyActionStatus('', false, false);
     this.outgoing = {
       active: true,
       targetName: target.deviceName,
@@ -343,7 +368,7 @@ export struct DevicesTabView {
       return;
     }
     this.outgoing = emptyOutgoingState();
-    this.showActionStatus(next.statusText.length > 0 ? next.statusText : '未能发起连接请求，请稍后重试。',
+    this.showNearbyActionStatus(next.statusText.length > 0 ? next.statusText : '未能发起连接请求，请稍后重试。',
       next.isError, true);
   }
 
@@ -361,7 +386,7 @@ export struct DevicesTabView {
     this.outgoing = next;
     if (!next.active) {
       this.stopPolling();
-      this.showActionStatus(next.statusText, next.isError, true);
+      this.showNearbyActionStatus(next.statusText, next.isError, true);
       await this.reloadPaired();
       this.onRefreshPairing();
     }
@@ -717,6 +742,13 @@ export struct DevicesTabView {
             .id('devices-nearby-empty')
             .fontSize(13)
             .fontColor(this.scanFailed ? '#D93026' : '#666666')
+            .width('100%')
+        }
+        if (this.nearbyActionStatus.length > 0) {
+          Text(this.nearbyActionStatus)
+            .id('devices-nearby-action-status')
+            .fontSize(12)
+            .fontColor(this.nearbyActionFailed ? '#D93026' : '#15803D')
             .width('100%')
         }
       }
