@@ -567,19 +567,30 @@ public sealed class P45ASecurityAndDeadlockTests
                 }
 
                 using var durationCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                durationCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
                 var stopToken = durationCts.Token;
+                using var workersReady = new CountdownEvent(6);
+                using var startGate = new ManualResetEventSlim(false);
 
                 long authLoops = 0;
                 long mutateLoops = 0;
                 long listLoops = 0;
                 var tasks = new List<Task>(6);
 
+                // 在 2 核/4 核 CI Runner 上，ThreadPool 初始工作线程数仅等于 vCPU 数，同步紧循环会阻塞线程池爬山注入并饿死后续排队任务；
+                // 因此显式使用 LongRunning 独立 OS 线程配合起跑屏障，确保 6 个线程全部就绪后再统一放行计时并发争抢。
+                Task StartDedicatedWorker(Action body) =>
+                    Task.Factory.StartNew(() =>
+                    {
+                        workersReady.Signal();
+                        startGate.Wait(token);
+                        body();
+                    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
                 // 3 tasks hammering IssueChallenge + ExchangeSessionDetailed
                 for (var worker = 0; worker < 3; worker++)
                 {
                     var workerIndex = worker;
-                    tasks.Add(Task.Run(() =>
+                    tasks.Add(StartDedicatedWorker(() =>
                     {
                         var clientNonce = RandomNumberGenerator.GetBytes(32);
                         var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
@@ -606,6 +617,7 @@ public sealed class P45ASecurityAndDeadlockTests
                             }
 
                             Interlocked.Increment(ref authLoops);
+                            Thread.Yield();
                         }
                     }));
                 }
@@ -614,7 +626,7 @@ public sealed class P45ASecurityAndDeadlockTests
                 for (var worker = 0; worker < 2; worker++)
                 {
                     var workerIndex = worker;
-                    tasks.Add(Task.Run(() =>
+                    tasks.Add(StartDedicatedWorker(() =>
                     {
                         var step = 0;
                         while (!stopToken.IsCancellationRequested)
@@ -625,25 +637,33 @@ public sealed class P45ASecurityAndDeadlockTests
                             _ = devices.RecordDevice(devId, null, $"压力手机-{slot}", "harmonyos", "127.0.0.1",
                                 instanceIds[slot], spkis[slot]);
                             Interlocked.Increment(ref mutateLoops);
+                            Thread.Yield();
                         }
                     }));
                 }
 
                 // 1 task hammering GetDevices (ListDevices)
-                tasks.Add(Task.Run(() =>
+                tasks.Add(StartDedicatedWorker(() =>
                 {
                     while (!stopToken.IsCancellationRequested)
                     {
                         var list = devices.GetDevices();
                         _ = list.Count;
                         Interlocked.Increment(ref listLoops);
+                        Thread.Yield();
                     }
                 }));
+
+                Assert(workersReady.Wait(TimeSpan.FromSeconds(10), token),
+                    "All 6 dedicated OS stress threads must start within 10 seconds.");
+                durationCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                startGate.Set();
 
                 await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(15), token);
                 Assert(Interlocked.Read(ref authLoops) > 0 && Interlocked.Read(ref mutateLoops) > 0 &&
                        Interlocked.Read(ref listLoops) > 0,
-                    "All 6 concurrent stress workers must complete iterations without deadlock or unhandled exceptions.");
+                    $"All 6 concurrent stress workers must complete iterations without deadlock or unhandled exceptions " +
+                    $"(auth={Interlocked.Read(ref authLoops)}, mutate={Interlocked.Read(ref mutateLoops)}, list={Interlocked.Read(ref listLoops)}).");
             }
             finally
             {
