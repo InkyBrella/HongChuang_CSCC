@@ -159,14 +159,14 @@ public sealed class ScreenMediaHub
 
                 if (chunk.TransportFailed || chunk.Result is null)
                 {
-                    stopReason = "network_error";
+                    stopReason = connection.StopReason ?? "network_error";
                     break;
                 }
 
                 var result = chunk.Result;
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    stopReason = "peer_closed";
+                    stopReason = connection.StopReason ?? "peer_closed";
                     break;
                 }
 
@@ -230,21 +230,14 @@ public sealed class ScreenMediaHub
                 }
             }
 
+            connection.CancelReceive();
             try
             {
-                if (socket.State == WebSocketState.Open)
-                {
-                    using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    await socket.CloseAsync(closeStatus, stopReason, closeCts.Token);
-                }
-            }
-            catch (Exception error) when (error is WebSocketException or OperationCanceledException or
-                ObjectDisposedException or InvalidOperationException)
-            {
+                await connection.TryCloseOutputOnceAsync(closeStatus, stopReason, TimeSpan.FromSeconds(2));
             }
             finally
             {
-                socket.Dispose();
+                connection.Dispose();
             }
 
             limiter.EndScreenSession();
@@ -283,26 +276,8 @@ public sealed class ScreenMediaHub
 
         connection.StopReason = reason;
         await SendJsonAsync(connection, new { type = "screen.stop", reason }, TimeSpan.FromSeconds(1));
-        try
-        {
-            connection.ReceiveCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        try
-        {
-            if (connection.Socket.State == WebSocketState.Open)
-            {
-                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                await connection.Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, reason, closeCts.Token);
-            }
-        }
-        catch (Exception error) when (error is WebSocketException or OperationCanceledException or
-            ObjectDisposedException or InvalidOperationException)
-        {
-        }
+        await connection.TryCloseOutputOnceAsync(WebSocketCloseStatus.NormalClosure, reason, TimeSpan.FromSeconds(1));
+        connection.CancelReceive();
     }
 
     private static void DescribeAssemblyFailure(AssemblyResult assembly, ActiveConnection connection,
@@ -315,7 +290,7 @@ public sealed class ScreenMediaHub
                 closeStatus = WebSocketCloseStatus.MessageTooBig;
                 return;
             case AssemblyStatus.PeerClosed:
-                stopReason = "peer_closed";
+                stopReason = connection.StopReason ?? "peer_closed";
                 break;
             case AssemblyStatus.IdleTimeout:
                 stopReason = "network_timeout";
@@ -324,7 +299,7 @@ public sealed class ScreenMediaHub
                 stopReason = connection.StopReason ?? "host_stopping";
                 break;
             default:
-                stopReason = "network_error";
+                stopReason = connection.StopReason ?? "network_error";
                 break;
         }
 
@@ -437,27 +412,9 @@ public sealed class ScreenMediaHub
         replaced.StopReason = "replaced_by_new_session";
         await SendJsonAsync(replaced, new { type = "screen.stop", reason = "replaced_by_new_session" },
             TimeSpan.FromSeconds(2));
-        try
-        {
-            replaced.ReceiveCts.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        try
-        {
-            if (replaced.Socket.State == WebSocketState.Open)
-            {
-                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                await replaced.Socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure,
-                    "replaced_by_new_session", closeCts.Token);
-            }
-        }
-        catch (Exception error) when (error is WebSocketException or OperationCanceledException or
-            ObjectDisposedException or InvalidOperationException)
-        {
-        }
+        await replaced.TryCloseOutputOnceAsync(WebSocketCloseStatus.NormalClosure, "replaced_by_new_session",
+            TimeSpan.FromSeconds(2));
+        replaced.CancelReceive();
     }
 
     private Task<bool> SendAckAsync(ActiveConnection connection, uint seq, long recvTsUs, long decodeUs,
@@ -492,7 +449,13 @@ public sealed class ScreenMediaHub
         {
             if (lockTaken)
             {
-                connection.SendLock.Release();
+                try
+                {
+                    connection.SendLock.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }
@@ -717,9 +680,12 @@ public sealed class ScreenMediaHub
 
     private sealed record AssemblyResult(AssemblyStatus Status, byte[]? Buffer, int Length);
 
-    private sealed class ActiveConnection
+    private sealed class ActiveConnection : IDisposable
     {
+        private readonly object _closeGate = new();
         private volatile string? _stopReason;
+        private Task? _closeTask;
+        private int _disposed;
 
         public ActiveConnection(string deviceId, string deviceName, WebSocket socket)
         {
@@ -744,6 +710,84 @@ public sealed class ScreenMediaHub
         {
             get => _stopReason;
             set => _stopReason = value;
+        }
+
+        public void CancelReceive()
+        {
+            try
+            {
+                ReceiveCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public Task TryCloseOutputOnceAsync(WebSocketCloseStatus status, string description, TimeSpan timeout)
+        {
+            TaskCompletionSource? owner = null;
+            Task closeTask;
+            lock (_closeGate)
+            {
+                if (_closeTask is not null)
+                {
+                    return _closeTask;
+                }
+
+                owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                closeTask = owner.Task;
+                _closeTask = closeTask;
+            }
+
+            return ExecuteCloseOutputAsync(owner, status, description, timeout);
+        }
+
+        private async Task ExecuteCloseOutputAsync(TaskCompletionSource owner, WebSocketCloseStatus status,
+            string description, TimeSpan timeout)
+        {
+            var lockTaken = false;
+            try
+            {
+                using var timeoutCts = new CancellationTokenSource(timeout);
+                await SendLock.WaitAsync(timeoutCts.Token);
+                lockTaken = true;
+                if (Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                {
+                    await Socket.CloseOutputAsync(status, description, timeoutCts.Token);
+                }
+            }
+            catch (Exception error) when (error is WebSocketException or OperationCanceledException or
+                ObjectDisposedException or InvalidOperationException)
+            {
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    try
+                    {
+                        SendLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+
+                owner.TrySetResult();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            CancelReceive();
+            Socket.Dispose();
+            ReceiveCts.Dispose();
+            SendLock.Dispose();
         }
     }
 }
