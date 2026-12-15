@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 440" width="880" height="440" font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif">
+  <rect width="880" height="440" fill="#ffffff" rx="8"/>
+  <text x="440" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">实验 E8：2 Mbps 受限链路等效模型下逐帧确认延迟轨迹（全量第 1 轮原始样本）</text>
+  <text x="440" y="46" text-anchor="middle" font-size="11.5" fill="#64748b">数据源：docs/benchmarks/data/p5-e8-ack-congestion-5rounds.json（30 fps，源码率 ~3.32 Mbps，瓶颈 2000 kbps，输入 90 帧）</text>
+  <line x1="78" y1="378" x2="844" y2="378" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="382" text-anchor="end" font-size="12" fill="#475569">0</text>
+  <line x1="78" y1="316.08" x2="844" y2="316.08" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="320.08" text-anchor="end" font-size="12" fill="#475569">500</text>
+  <line x1="78" y1="254.15" x2="844" y2="254.15" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="258.15" text-anchor="end" font-size="12" fill="#475569">1000</text>
+  <line x1="78" y1="192.23" x2="844" y2="192.23" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="196.23" text-anchor="end" font-size="12" fill="#475569">1500</text>
+  <line x1="78" y1="130.31" x2="844" y2="130.31" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="134.31" text-anchor="end" font-size="12" fill="#475569">2000</text>
+  <line x1="78" y1="68.38" x2="844" y2="68.38" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="68" y="72.38" text-anchor="end" font-size="12" fill="#475569">2500</text>
+  <line x1="78" y1="56" x2="78" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="78" y="398" text-anchor="middle" font-size="12" fill="#475569">1</text>
+  <line x1="155.46" y1="56" x2="155.46" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="155.46" y="398" text-anchor="middle" font-size="12" fill="#475569">10</text>
+  <line x1="241.53" y1="56" x2="241.53" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="241.53" y="398" text-anchor="middle" font-size="12" fill="#475569">20</text>
+  <line x1="327.6" y1="56" x2="327.6" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="327.6" y="398" text-anchor="middle" font-size="12" fill="#475569">30</text>
+  <line x1="413.66" y1="56" x2="413.66" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="413.66" y="398" text-anchor="middle" font-size="12" fill="#475569">40</text>
+  <line x1="499.73" y1="56" x2="499.73" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="499.73" y="398" text-anchor="middle" font-size="12" fill="#475569">50</text>
+  <line x1="516.94" y1="56" x2="516.94" y2="378" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 4"/>
+  <line x1="585.8" y1="56" x2="585.8" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="585.8" y="398" text-anchor="middle" font-size="12" fill="#475569">60</text>
+  <line x1="671.87" y1="56" x2="671.87" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="671.87" y="398" text-anchor="middle" font-size="12" fill="#475569">70</text>
+  <line x1="757.93" y1="56" x2="757.93" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="757.93" y="398" text-anchor="middle" font-size="12" fill="#475569">80</text>
+  <line x1="844" y1="56" x2="844" y2="378" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="844" y="398" text-anchor="middle" font-size="12" fill="#475569">90</text>
+  <line x1="78" y1="378" x2="844" y2="378" stroke="#334155" stroke-width="1.5"/>
+  <line x1="78" y1="56" x2="78" y2="378" stroke="#334155" stroke-width="1.5"/>
+  <polyline fill="none" stroke="#dc2626" stroke-width="2.4" stroke-linejoin="round" points="78,374.26 86.61,372 95.21,368.25 103.82,366.55 112.43,362.63 121.03,358.95 129.64,355.02 138.25,351.3 146.85,347.46 155.46,345.51 164.07,341.66 172.67,337.79 181.28,334.08 189.89,330.17 198.49,326.39 207.1,324.53 215.71,320.84 224.31,316.8 232.92,312.97 241.53,309.27 250.13,305.58 258.74,301.84 267.35,299.83 275.96,296.06 284.56,292.32 293.17,288.58 301.78,284.76 310.38,282.92 318.99,279.25 327.6,275.39 336.2,271.64 344.81,267.82 353.42,264.03 362.02,260.07 370.63,258.12 379.24,254.24 387.84,250.32 396.45,246.63 405.06,242.68 413.66,240.87 422.27,237.01 430.88,233.09 439.48,229.27 448.09,225.53 456.7,221.72 465.3,219.81 473.91,215.73 482.52,211.84 491.12,208.15 499.73,204.43 508.34,202.41 516.94,198.37 525.55,194.56 534.16,190.79 542.76,186.95 551.37,183.26 559.98,179.39 568.58,177.5 577.19,173.77 585.8,170.04 594.4,166.21 603.01,162.23 611.62,158.46 620.22,156.57 628.83,152.65 637.44,148.91 646.04,145.24 654.65,141.37 663.26,137.61 671.87,135.61 680.47,131.69 689.08,127.94 697.69,124.23 706.29,120.24 714.9,116.39 723.51,114.46 732.11,110.65 740.72,106.83 749.33,102.85 757.93,99.04 766.54,95.22 775.15,93.28 783.75,89.43 792.36,85.48 800.97,81.64 809.57,77.75 818.18,74.08 826.79,72.06 835.39,68.36 844,64.47"/>
+  <polyline fill="none" stroke="#0284c7" stroke-width="2.4" stroke-linejoin="round" points="78,377.93 86.61,374.14 95.21,370.21 103.82,368.21 112.43,375.97 121.03,372.29 129.64,368.42 138.25,366.36 146.85,374.08 155.46,370.39 164.07,368.2 172.67,375.95 181.28,372.07 189.89,368.46 198.49,366.66 207.1,374.15 215.71,370.34 224.31,368.37 232.92,364.46 241.53,368.25 250.13,364.38 258.74,374.03 267.35,370.36 275.96,366.44 284.56,375.99 293.17,372.3 301.78,368.38 310.38,366.35 318.99,374.02 327.6,370.39 336.2,368.32 344.81,376.06 353.42,372.06 362.02,370.26 370.63,366.27 379.24,374.02 387.84,370.37 396.45,368.36 405.06,376.03 413.66,372.28 422.27,370.31 430.88,377.93 439.48,374.16 448.09,372.2 456.7,368.18 465.3,376.02 473.91,374.06 482.52,370.08 491.12,366.44 499.73,362.63 508.34,358.71 516.94,354.78"/>
+  <circle cx="844" cy="64.47" r="4.5" fill="#dc2626"/>
+  <text x="834" y="82.47" text-anchor="end" font-size="11.5" font-weight="600" fill="#b91c1c">#90: 2531.6 ms（线性积压雪崩）</text>
+  <circle cx="516.94" cy="354.78" r="4.5" fill="#0284c7"/>
+  <text x="524.94" y="346.78" text-anchor="start" font-size="11.5" font-weight="600" fill="#0369a1">#52 末帧: 187.5 ms（其余 38 帧主动卸载）</text>
+  <rect x="96" y="68" width="472" height="58" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <line x1="110" y1="86" x2="140" y2="86" stroke="#dc2626" stroke-width="2.8"/>
+  <text x="148" y="90" font-size="12" fill="#1e293b">关闭 ACK 窗口（90 帧全入队）：5 轮 P95 = 2411.3 ms</text>
+  <line x1="110" y1="110" x2="140" y2="110" stroke="#0284c7" stroke-width="2.8"/>
+  <text x="148" y="114" font-size="12" fill="#1e293b">开启 ACK 窗口（上限 4 帧，52 帧确认）：5 轮 P95 = 103.0 ms (-95.7%)</text>
+  <text x="461" y="426" text-anchor="middle" font-size="13" fill="#334155">已确认帧样本序号（1..90；开启流控因主动卸载 38 个非关键帧共确认 52 帧）</text>
+  <text x="20" y="217" text-anchor="middle" font-size="13" fill="#334155" transform="rotate(-90 20 217)">端到端确认延迟 (ms)</text>
+</svg>
