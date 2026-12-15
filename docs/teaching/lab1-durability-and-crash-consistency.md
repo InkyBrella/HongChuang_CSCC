@@ -10,7 +10,7 @@
 
 1. **辨析两类截然不同的“崩溃”**：理解为什么“应用程序被 `kill -9` 强杀”时写入 `FileStream` 的数据通常不会丢失，而“操作系统内核崩溃或整机断电”时未显式刷盘的数据与元数据会发生乱序落盘与半截撕裂（Torn Write）。
 2. **掌握断点续传存储引擎的持久化不变式**：通过剖析 `UploadStore` 源码，掌握“**预分配数据文件 → 写入分块 → `Flush(flushToDisk: true)` 数据刷盘屏障 → 写透临时元数据 `.tmp` → 同卷写透原子替换 `meta.json`**”的严格顺序协议。
-3. **体验系统级崩溃一致性形式化/枚举验证思想**：借鉴 OSDI'14 经典论文 *ALICE: Application-Level Intelligent Crash Explorer* 的核心思想，运行 `CrashStateEnumerator` 穷举断电瞬间未跨越持久化屏障的磁盘操作合法重排子集，亲手复现并定位三种典型文件系统持久化缺陷。
+3. **体验系统级崩溃一致性枚举验证思想**：借鉴 OSDI'14 经典论文 *ALICE: Application-Level Intelligent Crash Explorer* 的核心思想，运行 `CrashStateEnumerator` 枚举断电瞬间未跨越持久化屏障的四类典型刷页重排与 4 KiB / 半截撕裂快照，亲手复现并定位三种典型文件系统持久化缺陷。
 4. **量化持久化安全性与 I/O 吞吐率的工程权衡**：测量不同检查点刷盘间隔（`commitIntervalChunks = 1, 4, 8, 16`）下的系统调用次数与吞吐率变化。
 
 ---
@@ -40,7 +40,7 @@ flowchart LR
 若开发者违反上述顺序，在真实操作系统存储栈中将引发三类经典灾难：
 1. **省去数据刷盘（`OmitDataFlushBeforeMeta`）**：`data.part` 脏页仍滞留在内核页缓存，而体积很小的 `meta.json` 先被磁盘控制器刷入非易失介质。断电重启后，`meta.json` 声称前 `1 MiB` 已落盘，但 `data.part` 对应区间实为全零或旧垃圾数据，导致最终拼出的文件静默损坏！
 2. **先写元数据后写数据（`PersistMetaBeforeDataWrite`）**：在数据尚未写完前提前持久化偏移，断电窗口内必然出现 `committedOffset > ValidData`。
-3. **原地非原子覆写元数据（`InPlaceNonAtomicMetaWrite`）**：直接 `File.WriteAllText("meta.json")` 会先截断旧文件再分扇区写入新内容；若在截断后或仅写出前 512 字节单扇区时断电，`meta.json` 变成残缺 JSON，导致此前已确认持久化的数 GiB 上传进度全部丢失！
+3. **原地非原子覆写元数据（`InPlaceNonAtomicMetaWrite`）**：直接 `File.WriteAllText("meta.json")` 会先截断旧文件再覆写新内容；若在截断后或仅写出前半截字节（模拟器以 `bytes[..(bytes.Length / 2)]` 建模非原子截断撕裂）时断电，`meta.json` 变成残缺 JSON，导致此前已确认持久化的数 GiB 上传进度全部丢失！
 
 ---
 
@@ -49,7 +49,7 @@ flowchart LR
 实验前请阅读以下三个核心源码文件：
 - [StorageFileSystem.cs](../../windows/HongChuangLink.Host/StorageFileSystem.cs)：定义 `IStorageFileSystem` 与 `IStorageWriteStream`，将常规缓冲写与跨越持久化屏障的物理落盘解耦。
 - [UploadStore.cs](../../windows/HongChuangLink.Host/UploadStore.cs)：重点阅读 `PutChunkAsync` 中的检查点刷盘屏障、`Persist` 中的 `.tmp` + 原子替换、以及 `Recover()` 启动恢复状态机。
-- [CrashStateEnumerator.cs](../../windows/HongChuangLink.Host/CrashStateEnumerator.cs)：重点阅读 `SimulatedStorageFileSystem` 如何按持久化屏障（Barrier）记录未刷盘写操作、枚举子集落盘与 512 字节扇区撕裂，以及 `MutatingStorageFileSystem` 如何从外部注入三种违规反模式。
+- [CrashStateEnumerator.cs](../../windows/HongChuangLink.Host/CrashStateEnumerator.cs)：重点阅读 `SimulatedCrashFileSystem` 如何按持久化屏障（Barrier）记录未刷盘写操作、基于四类典型刷页重排快照（含首 4 KiB 页头撕裂常量 `CrashHeadBytes = 4096` 与非原子对半截断）枚举潜在断电镜像，以及 `MutatingStorageFileSystem` 如何从外部注入三种违规反模式。
 
 ---
 
@@ -95,6 +95,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
    dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --filter "FullyQualifiedName~P2StorageAndCrashTests"
    ```
 3. 观察测试套件如何在毫秒级时间内无需真实拔电源即精准捕获该持久化漏洞！**实验记录完成后请务必使用 `git checkout -- windows/HongChuangLink.Host/UploadStore.cs` 恢复代码。**
+4. **进阶编码选做（Linux / POSIX `dir_fd` 对比）**：查阅 [StorageFileSystem.cs](../../windows/HongChuangLink.Host/StorageFileSystem.cs) 中非 Windows 路径的 `File.Move(source, destination, overwrite: true)`，思考若在 `SimulatedCrashFileSystem` 中增加“未对父目录执行 `fsync(dir_fd)` 导致 `rename` 掉电回滚”的故障模式，应如何校验恢复不变式？
 
 ---
 
@@ -102,7 +103,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 1. 为什么在单台机器上用“任务管理器结束进程”或 `kill -9` 测试文件上传服务端时，即便代码中完全不写 `Flush(flushToDisk: true)`，重启服务端后往往也看不出文件损坏？这种测试方式漏掉了操作系统与硬件之间的哪一层状态？
 2. 在 POSIX `ext4` / Linux 环境下，同目录 `rename("meta.json.tmp", "meta.json")` 保证了目录项指向切换的原子性，但如果重命名之后不对**父目录文件描述符**执行 `fsync(dir_fd)`，断电后可能发生什么？对比 Windows `MoveFileExW` 传入 `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` 标志的系统语义。
-3. 为什么 `UploadStore.Recover()` 对已经处于 `completed` 状态的上传记录只需执行 `O(1)` 存在性与文件大小校验，而不应在每次宿主启动时把收件箱内所有历史大文件全部重读一遍算 SHA-256？
+3. 在 [UploadStore.cs](../../windows/HongChuangLink.Host/UploadStore.cs) 中，`UploadStore.Recover()` 对已经处于 `completed` 状态的记录仅执行 `O(1)` 元数据检查（核验 `FinalName` 非空，零次读取收件箱目标文件），而不重读历史大文件重算 SHA-256。请解释这一设计在启动延迟与一致性语义之间的权衡：若收件箱内已交付的文件事后被用户手动移走或删除，仅校验 `FinalName` 非空会带来什么表现？
 4. 若将 `commitIntervalChunks` 调大到 `64`（每 `64 MiB` 才持久化一次进度），在千兆有线局域网与 `20 Mbps` 弱网热点两种场景下分别会带来怎样的用户体验利弊？请设计一种基于“时间或字节双阈值”的自适应检查点策略。
 
 ---

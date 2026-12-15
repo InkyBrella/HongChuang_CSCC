@@ -13,7 +13,15 @@
 | --- | --- | --- | :---: | :---: |
 | **[实验一：页缓存、持久化屏障与断点续传崩溃状态枚举](lab1-durability-and-crash-consistency.md)** | 文件系统实现、内核页缓存（Page Cache）、崩溃一致性（Crash Consistency）、日志与原子重命名 | 区分“进程强杀”与“断电崩溃”；使用受 ALICE 启发的状态枚举器复现省去 `Flush(true)`、顺序反转与非原子覆写导致的数据损坏反例；量化刷盘间隔与吞吐率权衡 | 3 学时 | **是（100% 单机）** |
 | **[实验二：跨系统信任建立、非对称持有证明与连接池隔离](lab2-trust-and-connection-pool.md)** | 操作系统安全机制、可信执行环境（TEE / TPM）、TLS 信道绑定、用户态网络栈连接池状态隔离 | 验证无公网 CA 下的 Commit-Reveal 6 位 SAS 与双向随机数挑战签名；通过服务端底层 TCP 计数器对比短连接与信任域会话池开销，剖析系统 HTTP 栈跨 CA 复用缺陷 | 3 学时 | **是（含真机选做）** |
-| **[实验三：零冗余 I/O 账本、内核缓冲膨胀与接收端确认流控](lab3-bufferbloat-and-ack-flow-control.md)** | I/O 子系统与零冗余拷贝、无锁随机文件访问（`pread`）、套接字缓冲区膨胀（Bufferbloat）、跨流令牌桶调度 | 对比沙箱中转双写与同目录 `.part` 原子保存的磁盘读写放大倍数；在 2 Mbps 受限链路上复现无流控延迟雪崩，验证接收端 ACK 在途窗口与跨平面令牌桶对尾延迟的抑制 | 4 学时 | **是（含真机选做）** |
+| **[实验三：零冗余 I/O 账本、排队缓冲膨胀与接收端确认流控](lab3-bufferbloat-and-ack-flow-control.md)** | I/O 子系统与零冗余拷贝、无锁随机文件访问（`pread`）、缓冲膨胀等效模型（Bufferbloat）、跨流令牌桶调度 | 对比沙箱中转双写与同目录 `.part` 原子保存的磁盘读写放大倍数；在 2 Mbps 受限链路等效模型上复现无流控延迟雪崩，验证接收端 ACK 在途窗口与跨平面令牌桶对尾延迟与突发吞吐的约束 | 4 学时 | **是（含真机选做）** |
+
+### 1.1 与主流《操作系统》教材章节对照表
+
+| 实验模块 | OSTEP《操作系统导论》 | 汤小丹《计算机操作系统》 | rCore / MIT 6.S081 对应主题 |
+| --- | --- | --- | --- |
+| **实验一（崩溃一致性与持久化屏障）** | Ch.39–42（Files & Directories、FSCK and Journaling） | 第 6–7 章（I/O 系统缓冲与磁盘调度、文件系统一致性） | 文件系统日志、原子 `rename` 与掉电恢复（Crash Safety） |
+| **实验二（跨系统信任与连接池隔离）** | Ch.53（Distributed Systems & Security 扩展） | 第 8 章（系统安全、身份鉴别与访问控制） | 进程隔离、硬件信任根（TEE/TPM）与内核/用户态网络栈安全边界 |
+| **实验三（零冗余 I/O 与 ACK 流控）** | Ch.36–37（I/O Devices、DMA 与位置随机读） | 第 6 章（缓冲管理、零拷贝与设备吞吐调度） | 位置无关随机读（`pread`）、无锁并发句柄租约与网络拥塞排队控制 |
 
 ---
 
@@ -40,11 +48,14 @@ dotnet build windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 ```
 
-### 2.3 一键运行配套实验基准工具
+### 2.3 一键运行配套实验基准工具与自动化验收脚本
 
 ```powershell
-# 运行 5 轮完整实验基准并将原始 JSON 输出到临时实验目录
+# 方式 A：直接运行 5 轮完整实验基准并将原始 JSON 输出到临时实验目录
 dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./lab-results --rounds 5
+
+# 方式 B：一键执行三组实验前置校验（编译、xUnit 测试、崩溃枚举、密钥层级与单轮基准冒烟）
+powershell -ExecutionPolicy Bypass -File docs/teaching/verify-labs.ps1
 ```
 
 ---
