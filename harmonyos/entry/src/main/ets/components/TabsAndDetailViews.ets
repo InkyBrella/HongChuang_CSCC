@@ -374,7 +374,9 @@ export struct DevicesTabView {
 
   private cancelWaiting(): void {
     this.stopPolling();
-    this.outgoing = cancelOutgoingRequest(this.outgoing);
+    const cancelled = cancelOutgoingRequest(this.outgoing);
+    this.outgoing = cancelled;
+    this.showNearbyActionStatus(cancelled.statusText, false, true);
   }
 
   private async confirmCodeMatch(): Promise<void> {

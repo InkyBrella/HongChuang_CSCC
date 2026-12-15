@@ -14,7 +14,7 @@ public sealed record PairedDeviceInfo(string DeviceId, string DeviceName, string
     string KeyTier = "software");
 
 /// <summary>
-/// A pending verification-code pairing request awaiting operator approval.
+/// A pending verification-code pairing request awaiting operator approval or peer confirmation.
 /// </summary>
 public sealed record PendingPairRequestInfo(string RequestId, string ClientName, string Platform, string RemoteIp,
-    string VerificationCode, DateTimeOffset ExpiresAtUtc);
+    string VerificationCode, DateTimeOffset ExpiresAtUtc, bool IsApprovedAwaitingPhone = false);

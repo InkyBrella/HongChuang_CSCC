@@ -954,6 +954,12 @@ public sealed partial class MainWindow : Window
         }
 
         PendingPairRequestBanner.Visibility = Visibility.Visible;
+        PendingRequestTitleText.Text = pending.IsApprovedAwaitingPhone
+            ? "已允许连接，正在等待手机端确认核验码"
+            : "有一台手机请求连接到这台电脑";
+        PendingRequestHintText.Text = pending.IsApprovedAwaitingPhone
+            ? "请手机端核对 6 位核验码一致后点击「号码一致，确认连接」完成配对；双端均确认前不会保存该设备。"
+            : "请核对手机端显示的 6 位核验码是否一致，一致后再点击「允许连接」。";
         PendingRequestCodeText.Text = string.IsNullOrWhiteSpace(pending.VerificationCode)
             ? "------"
             : pending.VerificationCode;
@@ -963,7 +969,11 @@ public sealed partial class MainWindow : Window
         PendingRequestRemoteText.Text = string.IsNullOrWhiteSpace(pending.RemoteIp)
             ? "来源地址未知"
             : $"来源 IP：{pending.RemoteIp}" + FormatExpirySuffix(pending.ExpiresAtUtc);
-        ApprovePairRequestButton.IsEnabled = !_discoveryBusy;
+        ApprovePairRequestButton.Content = pending.IsApprovedAwaitingPhone
+            ? "已允许（等待手机确认）"
+            : "允许连接";
+        ApprovePairRequestButton.IsEnabled = !_discoveryBusy && !pending.IsApprovedAwaitingPhone;
+        RejectPairRequestButton.Content = pending.IsApprovedAwaitingPhone ? "取消" : "拒绝";
         RejectPairRequestButton.IsEnabled = !_discoveryBusy;
     }
 
@@ -1432,7 +1442,7 @@ public sealed partial class MainWindow : Window
     private async void OnApprovePairRequestClick(object sender, RoutedEventArgs e)
     {
         var pending = _pendingPairRequests.FirstOrDefault();
-        if (pending is null || _discoveryBusy)
+        if (pending is null || pending.IsApprovedAwaitingPhone || _discoveryBusy)
         {
             return;
         }

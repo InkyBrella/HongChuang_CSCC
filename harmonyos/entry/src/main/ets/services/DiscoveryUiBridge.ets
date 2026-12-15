@@ -27,7 +27,9 @@ import {
   syncPhoneDiscoveryResponder
 } from '../discovery/LanDiscoveryManager';
 import {
+  cancelPairRequest,
   DiscoverHostInfo,
+  discardPendingPairKey,
   fetchDiscoverInfo,
   finalizeConfirmedPairRequest,
   localPhoneDisplayName,
@@ -418,10 +420,19 @@ async function finalizeOutgoingPair(context: common.Context, state: OutgoingPair
     await finalizeConfirmedPairRequest(context, hostInfo, state.requestId, state.pollToken,
       state.approvedDeviceId, state.approvedCredential);
     await controlChannelManager().applyAutoConnectPolicy(context);
-  } catch (_) {
+  } catch (error) {
+    const message = error instanceof Error && error.message.length > 0 ?
+      error.message : '双端核验码已确认一致，但保存配对失败，请重新扫描后再试。';
+    if (message.indexOf('请检查网络连接后重试') >= 0) {
+      next.active = true;
+      next.isError = false;
+      next.userConfirmedCode = false;
+      next.statusText = message;
+      return next;
+    }
     next.active = false;
     next.isError = true;
-    next.statusText = '双端核验码已确认一致，但保存配对失败，请重新扫描后再试。';
+    next.statusText = message;
     return next;
   }
   next.active = false;
@@ -485,7 +496,7 @@ export async function requestConnection(context: common.Context,
       targetName: target.deviceName,
       targetEndpoint: endpoint,
       verificationCode: '',
-      statusText: '发起连接请求失败，请确认电脑端允许手机配对后重试。',
+      statusText: '发起连接请求失败，请确认电脑端允许附近手机直接配对后重试。',
       isError: true,
       requestId: '',
       targetInstanceId: target.instanceId,
@@ -527,7 +538,7 @@ export async function pollOutgoingRequest(context: common.Context,
     return retry;
   }
 
-  if (status === 'approved' && resultDeviceId.length > 0) {
+  if (status === 'approved') {
     const approved = copyOutgoingState(state);
     approved.peerApproved = true;
     approved.approvedDeviceId = resultDeviceId;
@@ -556,9 +567,12 @@ export async function pollOutgoingRequest(context: common.Context,
     return waiting;
   }
 
+  discardPendingPairKey(state.requestId);
   let message = '电脑端处理了该连接请求，请刷新已配对设备。';
   if (status === 'rejected') {
-    message = '电脑端已拒绝本次连接请求。';
+    message = '电脑端已拒绝或取消本次连接请求。';
+  } else if (status === 'cancelled') {
+    message = '本次配对请求已取消。';
   } else if (status === 'expired') {
     message = '连接请求已超时，请重新发起。';
   } else if (status === 'redeemed') {
@@ -575,7 +589,7 @@ export async function confirmOutgoingPairCode(context: common.Context,
   state: OutgoingPairRequestState): Promise<OutgoingPairRequestState> {
   const confirmed = copyOutgoingState(state);
   confirmed.userConfirmedCode = true;
-  if (!state.peerApproved || state.approvedDeviceId.length === 0) {
+  if (!state.peerApproved) {
     confirmed.statusText = '已确认手机端核验码一致，正在等待电脑端点击「允许连接」…';
     return confirmed;
   }
@@ -591,9 +605,13 @@ export async function confirmOutgoingPairCode(context: common.Context,
 
 export function cancelOutgoingRequest(state: OutgoingPairRequestState): OutgoingPairRequestState {
   const next = copyOutgoingState(state);
+  if (state.requestId.length > 0) {
+    const hostInfo = discoveredHosts.get(state.targetInstanceId);
+    cancelPairRequest(hostInfo, state.requestId, state.pollToken).catch(() => {});
+  }
   next.active = false;
   next.verificationCode = '';
-  next.statusText = '已取消等待电脑端确认。';
+  next.statusText = '已取消本次配对请求。';
   next.isError = false;
   return next;
 }
