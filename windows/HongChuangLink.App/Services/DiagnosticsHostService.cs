@@ -1155,8 +1155,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
         if (hostContext is not null)
         {
-            UnsubscribeScreenMedia(hostContext.ScreenMedia);
-            // Tell the phone the session is over before the server itself goes away.
+            // Stop any active mirroring session BEFORE stopping Kestrel and BEFORE unsubscribing,
+            // so ScreenSessionStopped("host_stopped") is guaranteed to clear the last rendered frame.
             await hostContext.ScreenMedia.StopActiveSessionAsync("host_stopped");
         }
 
@@ -1175,6 +1175,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             {
                 await app.DisposeAsync();
             }
+        }
+
+        if (hostContext is not null)
+        {
+            // Unsubscribe only after Kestrel has fully stopped so no mid-shutdown reconnect can slip through.
+            UnsubscribeScreenMedia(hostContext.ScreenMedia);
         }
 
         identity?.Dispose();
