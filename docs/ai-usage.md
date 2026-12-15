@@ -9,15 +9,15 @@
 | 工具 / 模型 | 辅助使用的开发环节 | 产出物的审查与验证方式 |
 | --- | --- | --- |
 | Codex（OpenAI） | 前期 Windows Kestrel 宿主骨架、M0 界面原型与反向分享后端初稿 | 人工代码走查 + `.NET 10` Release 零警告编译 + 集成测试验证 |
-| Gemini（Google） | 多轮迭代架构协调、前后端契约对齐审查、安全与并发缺陷整改实现、xUnit 测试套件与教学实验文档整理 | 逐批次审查 `git diff`、锁序与异常边界核查、23 项 `xUnit` 自动化测试与真机联调复核 |
+| Gemini（Google） | 多轮迭代架构协调、前后端契约对齐审查、安全与并发缺陷整改实现、xUnit 测试套件与教学实验文档整理 | 逐批次审查 `git diff`、锁序与异常边界核查、26 项 `xUnit` 自动化测试与真机联调复核 |
 | OpenCode + DeepSeek 模型 | 前期阶段按明确协议契约与限定文件范围辅助生成部分 Windows 端模块代码 | 模块负责人逐行审阅差异，经 `.NET 10` Release `-warnaserror` 零警告编译与全套测试通过后合入 |
 | DevEco Code CLI + GLM-5.3 模型 | 按明确协议契约与限定文件范围辅助生成及维护 HarmonyOS 端 ArkTS / C++17 NAPI 代码与中文注释 | 逐行审阅差异，经 `hvigorw assembleHap` 编译与 `HUAWEI nova 14 Ultra` 实体真机安装验收通过后合入 |
-| Claude（Anthropic） | 阶段架构评审、代码仓库静态安全与并发审计清单辅助检查 | 对照 OpenHarmony 官方文档与本仓库真实源码逐条核验并闭环修复 |
+| Claude（Anthropic） | 多视角静态代码与文档对抗评审（覆盖安全边界、并发竞态、基准实验有效性与文档代码一致性核对） | 团队逐条回到源码、官方文档与实测脚本核验真伪，过滤误报并对确认问题实施代码修复、重跑基准与回归测试闭环 |
 
 ## 2. 团队开发与人工把关工作流
 
 1. **契约先行与单向线性合入**：所有跨端功能均先在 `protocol/` 目录明确定义帧格式、状态转换、错误码与跨端共享测试向量（`protocol/test-vectors/auth-and-sas-v1.json`），前后端在隔离工作树中解耦开发，经独立构建验证后严格按单向线性历史变基合入 `main`。
-2. **自动化编译与测试硬门禁**：任何合入代码均须通过 `git diff --cached --check` 空白与编码校验（零 UTF-8 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**全套 23 项标准 `xUnit` 自动化测试（`dotnet test`）**以及 HarmonyOS `hvigorw assembleHap` 构建验证。
+2. **自动化编译与测试校验流**：每次推送与 PR 均触发 GitHub Actions `ubuntu-latest` + `windows-latest` 双平台自动化 CI（单作业设 15 分钟超时保护）；团队在提交前执行本地核查流，确保通过 `git diff --cached --check` 空白与编码校验（零 UTF-8 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**全套 26 项标准 `xUnit` 自动化测试（`dotnet test`）**以及 HarmonyOS `hvigorw assembleHap` 编译验证（注：开发仓库未在 GitHub 远端开启服务端强制分支保护锁定，质量把关由本地预检脚本与 CI 构建报告人工复核落实）。
 3. **真机与物理主机实测铁律**：涉及鸿蒙系统特性（TLS 1.3 握手、跨 CA 连接复用、`HUKS` TEE 硬件密钥、`AssetStoreKit`、`DocumentPickerMode.DOWNLOAD`、`PasteButton`、原生屏幕采集硬编与后台长时任务）以及 E1–E11 全部性能、崩溃枚举与延迟数据，100% 由实体手机（`MRT-AL10`）与 Windows 11 物理主机运行编译产物实测生成（可单机复现项均归档原始 JSON，真机 E9 实录与 E6 瞬时 HUD 读数亦如实标明测量口径）；**严禁使用 AI 工具生成或估算任何实验数据**。
 
 ## 3. 人工核心职责与模块负责人

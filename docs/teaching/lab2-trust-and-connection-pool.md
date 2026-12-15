@@ -23,7 +23,7 @@
 
 当两台设备没有摄像头扫码条件、仅靠人工比对屏幕上的 6 位十进制数字（熵仅约 $\log_2(10^6) \approx 19.93\text{ bits}$）防中间人攻击时：
 - 若无承诺（Commit）阶段，局域网主动中间人可在截获第一方随机数后，利用 GPU 在数毫秒内离线暴力枚举 $10^6$ 次哈希找出碰撞相同 6 位数字的伪造随机数！
-- 引入 **Commit-Reveal**（`SHA-256(Np)` 承诺先于 `Ns` 发出）加 **人工开启 2 分钟安全窗口 + 3 次异常尝试自动熔断**后，攻击者被迫在未知 `Ns` 前锁定 `Np`，单次伪造成功率被严格压制在 $10^{-6}$，连续 3 次被拒即触发配对窗口硬关闭。
+- 引入 **Commit-Reveal**（`SHA-256(Np)` 承诺先于 `Ns` 发出）加 **人工开启 2 分钟安全窗口 + 跨源单窗最多 3 次 $N_s$ 硬上限与全路径（含替换、`/cancel`、承诺不匹配与拒绝）3 次异常自动熔断**后，攻击者被迫在未知 `Ns` 前锁定 `Np` 且单窗最多尝试 3 次，单窗伪造成功率被硬性封顶在 $\le 3 \times 10^{-6}$。
 
 ```mermaid
 sequenceDiagram
@@ -31,13 +31,13 @@ sequenceDiagram
     participant PC as Windows Kestrel TLS 1.3 宿主
     Note over Phone,PC: 1. 免扫码配对 Commit-Reveal SAS 阶段
     Phone->>PC: POST /v1/pair/requests (clientPublicKey, Commit=SHA256(Np))
-    PC-->>Phone: 202 Accepted (requestId, Ns, caDer, spkiPin)
+    PC-->>Phone: 201 Created (requestId, Ns, pollToken; 单窗上限 3 次 Ns)
     Phone->>PC: POST /v1/pair/requests/{id}/reveal (Np)
-    Note over Phone,PC: 双方校验 SHA256(Np)==Commit，独立计算 6 位 SAS 并由用户双端核对确认
+    Note over Phone,PC: 双方校验 SHA256(Np)==Commit，独立计算 6 位 SAS 并由用户双端核对确认 → POST .../ack 最终落盘
     Note over Phone,PC: 2. 日常会话双向非对称挑战认证阶段（零长期凭据过网）
     Phone->>PC: POST /v1/auth/challenge (deviceId, Nc)
-    PC-->>Phone: challengeId, Ns, ServerSig(hcl-srv-auth-v1 || deviceId || Nc || Ns)
-    Phone->>PC: POST /v1/auth/session (ClientSig(hcl-cli-auth-v1 || deviceId || Nc || Ns || ServerPin))
+    PC-->>Phone: challengeId, Ns, ServerSig(hcl-srv-auth-v1 || 0x00 || deviceId || 0x00 || Nc || Ns)
+    Phone->>PC: POST /v1/auth/session (ClientSig(hcl-cli-auth-v1 || 0x00 || deviceId || 0x00 || Nc || Ns || ServerPin))
     PC-->>Phone: 短期内存 sessionToken (30m) + 单次即焚 wsTicket (30s)
 ```
 

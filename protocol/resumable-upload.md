@@ -10,7 +10,7 @@
 
 | 方法与路径 | 请求体 | 成功状态码与语义 |
 | --- | --- | --- |
-| `POST /v1/uploads` | JSON 元数据（≤ 4 KiB） | `201 Created`（新建任务）或 `200 OK`（同一 `requestId` 且元数据一致的幂等重试） |
+| `POST /v1/uploads` | JSON 元数据（`requestId`、`fileName`、`size`、`sha256`） | `201 Created`（新建任务）或 `200 OK`（同一 `requestId` 且元数据一致的幂等重试） |
 | `GET /v1/uploads/{uploadId}` | 无 | `200 OK`，返回当前已提交偏移与任务状态 |
 | `PUT /v1/uploads/{uploadId}/chunks/{offset}` | `application/octet-stream` 单块原始字节；可选请求头 `X-Chunk-Sha256` | `200 OK`，返回更新后的 `committedOffset` |
 | `POST /v1/uploads/{uploadId}/complete` | 无 | `200 OK`，核验整文件 SHA-256 通过后原子移入 `inbox/` 并返回最终落盘文件名 |
@@ -76,12 +76,12 @@
 1. **锁外流式读取与锁外哈希校验**：`PutChunkAsync` 仅在阶段一持短锁校验任务状态与预期偏移，随即**释放互斥锁并在锁外将网络请求体读入 `ArrayPool<byte>` 租用缓冲区并核验 `X-Chunk-Sha256`**；重启后续传重建已提交前缀 `IncrementalHash` 以及 `CompleteAsync` 重启后流式计算整文件 SHA-256 同样通过单任务 `IsBusy` 忙标志互斥、**在全局存储锁外流式读取磁盘**，确保数 GiB 大文件校验期间零阻塞其他设备或状态查询请求。
 2. **预写落盘顺序与可调检查点间隔**：
    - 单测存储默认 `commitIntervalChunks = 1`，持久化宿主（`BuildForPersistent`）默认 `UploadCommitIntervalChunks = 8`（即 `8 MiB` 一次持久化屏障，可配置为 `1..64` 以评测持久性与吞吐权衡）：先对数据流执行 `Flush(true)` 将内核页缓存刷入存储介质，再以 `FileOptions.WriteThrough` + `Flush(true)` 写出 `meta.json.tmp`，最后用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 覆盖 `meta.json`（非 Windows 平台回退 `File.Move`）。
-   - 新建任务时以 `FileStreamOptions.PreallocationSize = size` 为 `data.part` 预留连续空间；预分配只影响物理分配，文件逻辑长度仍从 0 开始，恢复逻辑以逻辑长度为准。
+   - 新建任务时向 `FileStreamOptions.PreallocationSize` 传递目标长度 `size` 作为打开句柄期间的操作系统写提示（Windows 在句柄关闭或截断时会释放未写区域，因此文件逻辑长度始终从 0 开始，崩溃与重启恢复逻辑严格以文件逻辑长度与 `meta.json` 为准，不依赖持久化预分配）。
    - 上述全部磁盘操作经由 `IStorageFileSystem` 抽象（`StorageFileSystem.cs`），生产环境使用 `PhysicalStorageFileSystem`，崩溃状态枚举器使用内存模拟实现，见第 4 节。
    - 若刷盘或元数据重命名期间发生异常（含文件锁冲突 `UnauthorizedAccessException`），内存中的 `CommittedOffset` 立即回滚至本块写入前的值并重置运行时流句柄。
    - **操作系统边界如实说明**：Windows 用户态未暴露类似 POSIX 对父目录描述符单独调用 `fsync(dirfd)` 的接口，同卷目录项重命名的掉电原子性依赖 NTFS 日志保证；若配置了大于 1 的检查点间隔，掉电后重启最多回退一个检查点间隔内的未持久化块，客户端按服务端返回的 `committedOffset` 自动续传。
 3. **启动恢复（`Recover()`）与防泄漏清理**：
-   - 首先清理中断遗留的 `meta.json.tmp`；对目录名非法、`meta.json` 缺失或损坏、字段校验不通过的孤儿上传目录**直接递归清理**，杜绝异常崩溃永久泄漏数 GiB 磁盘空间。
+   - 首先对每个上传子目录执行**单目录异常隔离恢复**：仅对目录名非法、`meta.json` 缺失或 JSON 损坏、字段校验不通过的孤儿上传目录执行清理，若某个目录因文件被杀毒/资源管理器短暂占用等瞬态 I/O 异常无法读取，则隔离跳过该条目而不中断宿主启动，亦不误删仍可恢复的 `.part` 数据。
    - 对存活的 `receiving` 任务，将 `data.part` 尾部超出持久化 `committedOffset` 的未提交字节截断。
    - 对已完成移入 `inbox/` 但状态尚未写回 `completed` 的掉电重命名临界窗口（`state == "receiving"` 且 `committedOffset == size` 且 `data.part` 已不存在），核对目标文件存在、字节长度一致且重新计算 SHA-256 匹配后幂等推进为 `completed`；对于已是 `completed` / `cancelled` / `failed` 的终态记录采用 **`O(1)` 元数据恢复**，启动时不再重读收件箱历史大文件。
 4. **网络来源安全标记（MOTW）**：文件验证通过移入 Windows `inbox/` 后，自动写入 NTFS 备用数据流 `<file>:Zone.Identifier`（`[ZoneTransfer]\r\nZoneId=3`），使 Windows SmartScreen 等系统级安全防护正常生效。
@@ -93,7 +93,8 @@
 - **分块指数退避自动重试**：单块上传遭遇瞬时网络波动时，客户端自动先以 `GET /v1/uploads/{uploadId}` 对账服务端是否已落盘该块，未落盘则按 `300ms → 800ms → 1800ms` 退避重试，避免一次无线抖动即中断大文件传输。
 - **分块摘要重传**：收到 `422 chunk_integrity_check_failed` 时视为可重试错误，进入与网络抖动相同的退避重传路径；其余 `422`（如 `integrity_check_failed`）立即终止并提示用户。
 - **按设备分槽草稿与 409 自愈**：客户端上传草稿按 `active-upload-v2-<deviceId>` 独立分槽存储；在同一设备选择新文件或通过系统分享载入新文件覆盖既有草稿前，自动调用 `DELETE /v1/uploads/{uploadId}` 释放远端任务；若 `POST /v1/uploads` 遇到历史崩溃遗留的 `409 upload_in_progress` 且返回 `activeUploadId`，客户端自动发送一次 `DELETE` 清理孤儿任务并透明重发创建请求。
-- **文件读取权限持久化与边缘采样续传**：选定文件时在支持 `FolderAuthorization` 的设备上调用 `fileShare.persistPermission` 持久化只读授权，续传时自动激活；若进程重启后需用户重新点选原文件，客户端结合文件名、字节长度、`mtime` 与首尾各 64 KiB 的 `sampleSha256` 快速核验原文件一致性，免去对数 GiB 文件重复阻塞计算整文件哈希（采样不匹配时自动回退全量 SHA-256 核验）。
+- **主动取消与后台脱附前缀哈希**：上传进行中用户可随时点击「取消上传」，客户端立即中止在途等待（100ms 可中断退避）并通知服务端清理；服务端跨重启续传时的已落盘前缀哈希重建在后台独立任务（`PrimingHashTask`）中解耦执行，避免单块 HTTP 超时导致慢盘大文件反复归零重算。
+- **尽力持久化授权与边缘采样快速续传**：`ohos.permission.FILE_ACCESS_PERSIST` 为 HarmonyOS `system_basic` 受限 ACL 权限，普通用户态签名应用不在 `module.json5` 中声明该权限，因此客户端对 `fileShare.persistPermission` 按尽力而为（best-effort）方式尝试；进程重启后当持久授权不可用而需用户重新点选原文件时，客户端结合文件名、字节长度、`mtime` 与首尾各 64 KiB 的 `sampleSha256` 快速核验原文件一致性，免去对数 GiB 文件重复阻塞计算整文件哈希（采样不匹配时自动回退全量 SHA-256 核验）。
 
 ---
 

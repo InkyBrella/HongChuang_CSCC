@@ -62,6 +62,7 @@
 
 ```json
 {
+  "redemptionId": "...",
   "status": "pending | approved | rejected | expired",
   "deviceId": "...",
   "credential": null
@@ -91,10 +92,12 @@
 }
 ```
 
-- **人工配对时间窗与三次异常尝试熔断**：
+- **人工配对时间窗、单窗硬发放上限与三次异常熔断**：
   - 持久宿主默认关闭免扫码配对入口（未开启时调用直接返回 `403 {"code":"pairing_window_closed"}`），仅在电脑前操作员主动开启 **2 分钟免扫码配对时间窗**期间接受请求；请求一经创建，桌面端立即显示“正在协商配对”状态提示。
-  - 时间窗内凡已领走 $N_s$ 却未完成揭示（同源重发替换、超时过期）、承诺校验不匹配（`commit_mismatch`）或被操作员拒绝的请求均计为 1 次失败尝试；**累计达到 3 次立即自动熔断关闭配对窗口**并清除未揭示请求、弹出异常配对安全告警，防止中间人在揭示前反复重抽 $N_s$ 离线碰撞 6 位码。
-- **有界表与速率配额限制**：表总容量硬上限为 **64 条**（满额时按序淘汰最旧终态记录），全局最多 8 个挂起请求，单源 IP 最多 2 个，超出返回 `429 {"code":"too_many_requests"}`；同源 IP + 同 `clientInstanceId` 重复发起时直接移除旧挂起条目；缺少或无效 `clientPublicKey` 返回 `400 {"code":"invalid_public_key"}`。
+  - **跨源单窗硬上限（`MaxWindowIssuances = 3`）**：每个人工配对窗口内跨全部源 IP 与 `clientInstanceId` 最多签发 **3 次**宿主随机数 $N_s$；一旦已满 3 次发放仍收到新 `POST /v1/pair/requests`，宿主在不泄露新 $N_s$ 的前提下立即触发异常熔断关闭窗口并返回 `403 {"code":"pairing_window_closed"}`，从数学上将单窗口在线碰撞 6 位 SAS 的概率硬性封顶在 $\le 3 \times 10^{-6}$。
+  - **全路径失败熔断（`MaxWindowFailures = 3`）**：时间窗内凡发生承诺校验不匹配（`commit_mismatch`）、超时未揭示、被操作员拒绝、客户端主动取消（`POST /v1/pair/requests/{id}/cancel`）或同源替换任意未终态请求（无论处于 `awaiting_reveal`、`pending` 还是待确认的 `approved` 态）均计为 1 次异常计数；累计达到 3 次立即自动熔断关闭窗口、拒绝并清除未确认请求、弹出异常配对安全告警，彻底阻断“创建 → 揭示/取消 → 重发”碾压绕过。
+  - **审批即关窗与竞争清理**：一旦操作员批准任一请求（或手动关闭窗口），宿主立即关闭当前免扫码窗口并拒绝其余竞争中的 `awaiting_reveal` / `pending` 请求。
+- **有界表与速率配额限制**：表总容量硬上限为 **64 条**（满额时按序淘汰最旧终态记录），全局最多 8 个挂起请求，单源 IP 最多 2 个，超出返回 `429 {"code":"too_many_requests"}`；同源 IP + 同 `clientInstanceId` 重复发起时直接移除旧未终态条目并记 1 次异常计数；缺少或无效 `clientPublicKey` 返回 `400 {"code":"invalid_public_key"}`。
 - 成功返回 `201 Created`（宿主生成 32 字节随机数 $N_s$，桌面端显示协商中状态，待揭示后展示 6 位核验码）：
   ```json
   {
@@ -109,7 +112,7 @@
 ### 2.2 `POST /v1/pair/requests/{requestId}/reveal`（阶段二：揭示随机数）
 
 请求头 `X-Pair-Token: <pollToken>`，请求体 `{"np":"<64 位小写十六进制 Np>"}`。
-- 宿主验证 $\text{SHA-256}(N_p) == \text{commit}$：不匹配立即将该请求作废为 `rejected` 并返回 `400 {"code":"commit_mismatch"}`；状态不处于 `awaiting_reveal` 返回 `409 {"code":"invalid_state"}`。
+- 宿主以恒定时间验证 $\text{SHA-256}(N_p) == \text{commit}$：不匹配时立即**从挂起表移除该请求**、计入配对窗口异常失败次数并返回 `400 {"code":"commit_mismatch"}`（后续对同一 `requestId` 轮询将返回 `404 {"code":"request_not_found"}`）；状态不处于 `awaiting_reveal` 返回 `409 {"code":"invalid_state"}`。
 - 验证通过后，请求转入 `pending`，电脑端与手机端各自独立按自身视角的连接证书材料计算 6 位 SAS 核验码：
 
 ```text
@@ -125,11 +128,12 @@ sasCode = (UInt32BigEndian(digest[0..4]) % 1_000_000).ToString("D6")
 
 > **安全性说明**：双方 CA、服务端叶公钥钉扎值、客户端实例标识、客户端公钥以及双方独立贡献的随机数 $N_s, N_p$ 均纳入承诺绑定，中间人既无法预测 $N_s$ 构造碰撞，也无法在不改变核验码的前提下替换任一端公钥。
 
-### 2.3 `GET /v1/pair/requests/{requestId}` 与 `POST .../ack`（阶段三/四：双端确认与擦除）
+### 2.3 `GET /v1/pair/requests/{requestId}`、`POST .../ack` 与 `POST .../cancel`（阶段三/四：双端确认、落盘与取消）
 
-1. **双端人工核对**：电脑端弹窗显示 6 位码供操作员点击「允许连接」；**手机端同样展示本地计算的 6 位码，必须由用户点击确认号码一致**后才继续轮询与落盘。
-2. **串行轮询**：手机携带 `X-Pair-Token: <pollToken>` 串行轮询 `GET /v1/pair/requests/{requestId}`。电脑允许后状态变为 `approved`，返回 `deviceId`、`serverId`、`serverName`，且 `credential` 恒为 `null`。
-3. **确认完成**：手机落盘信任锚与私钥后调用 `POST /v1/pair/requests/{requestId}/ack`（携带 `X-Pair-Token`），宿主立即将状态置为 `redeemed`。
+1. **双端人工核对**：电脑端弹窗显示 6 位码供操作员点击「允许连接」（批准后立即关闭配对窗口并拒绝其他竞争请求）；**手机端同样展示本地计算的 6 位码，必须由用户点击确认号码一致**后才提交确认。
+2. **串行轮询**：手机携带 `X-Pair-Token: <pollToken>` 串行轮询 `GET /v1/pair/requests/{requestId}`。电脑允许后状态变为 `approved`（此时宿主尚未写入 `devices.json`），返回 `deviceId`、`serverId`、`serverName`，且 `credential` 恒为 `null`。
+3. **双端确认落盘（`POST .../ack`）**：仅当电脑端已批准且手机端用户确认号码一致后，手机携带 `X-Pair-Token` 调用 `POST /v1/pair/requests/{requestId}/ack`；宿主在 `ack` 处理阶段完成 `DeviceStore.RecordDevice` 持久化并将状态置为 `redeemed`，返回 `200 OK`；手机随后原子写入本机信任锚与 HUKS 密钥引用（对同请求重复点击做单飞与幂等防护，绝不以空私钥覆写刚保存的 HUKS 密钥）。
+4. **手机主动取消（`POST .../cancel`）**：若手机端用户发现号码不符或取消配对，携带 `X-Pair-Token` 调用 `POST /v1/pair/requests/{requestId}/cancel` 通知电脑立即移除待审卡片、丢弃本地临时密钥对，并将该取消计入当前配对窗口异常计数。
 
 ---
 
@@ -157,20 +161,20 @@ sasCode = (UInt32BigEndian(digest[0..4]) % 1_000_000).ToString("D6")
   "algorithm": "ECDSA_P256_SHA256",
   "serverPublicKey": "<Base64 服务端 SPKI DER>",
   "serverSignature": "<Base64 ASN.1 DER 签名>",
-  "expiresInSeconds": 30,
+  "expiresInSeconds": 60,
   "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 
-服务端签名转录格式：
-$$\text{Transcript}_{\text{srv}} = \text{UTF8}(\text{"hcl-srv-auth-v1"}) \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes}$$
+服务端签名转录格式（域前缀后与 `deviceId` 后均以单字节 `0x00` 分隔，与 `DeviceSessionAuth.BuildServerChallengeTranscript` 逐字节一致）：
+$$\text{Transcript}_{\text{srv}} = \text{UTF8}(\text{"hcl-srv-auth-v1"}) \parallel 0x00 \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes}$$
 
 手机首先校验 $\text{SHA-256}(\text{serverPublicKey}) == \text{pinnedSpkiSha256}$ 且 `serverSignature` 验签通过，确认对端持有真实服务端私钥。
 
 ### 3.2 `POST /v1/auth/session`（提交客户端持有证明换取短期令牌）
 
-手机使用设备私钥对包含服务端公钥钉扎值的客户端转录摘要签名（RFC 3279 ASN.1 DER 序列格式）：
-$$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes} \parallel \text{pinnedSpkiSha256Bytes}$$
+手机使用设备私钥对包含服务端公钥钉扎值的客户端转录摘要签名（RFC 3279 ASN.1 DER 序列格式，域前缀后与 `deviceId` 后均以单字节 `0x00` 分隔，与 `DeviceSessionAuth.BuildClientChallengeTranscript` 逐字节一致）：
+$$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parallel 0x00 \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes} \parallel \text{pinnedSpkiSha256Bytes}$$
 
 请求体：
 

@@ -71,8 +71,8 @@
 
 | 方向 | JSON 负载示例 | 语义说明 |
 | --- | --- | --- |
-| 发送端 → 接收端 | `{"type":"screen.start","width":720,"height":1280,"fps":30,"bitrate":4000000,"tsvc":true,"displayWidth":1272,"displayHeight":2860}` | 通知投屏会话参数与可选物理屏幕尺寸；桌面端自动唤起投屏窗口进入等待首帧状态 |
-| 发送端 → 接收端 | `{"type":"screen.keepalive"}` | 画面持续静止超过 10 秒无新编码帧产出时发送的应用层保活帧，刷新服务端 30 秒空闲计时器 |
+| 发送端 → 接收端 | `{"type":"screen.start","width":720,"height":1280,"fps":30,"bitrate":4000000,"tsvc":true,"displayWidth":1272,"displayHeight":2860}` | **仅在用户通过系统录屏隐私授权确认、采集进入 `STARTED` 推流态后发送**（绝不在等待授权阶段提前误报），通知投屏会话参数与可选物理屏幕尺寸；桌面端随即唤起投屏窗口进入等待首帧状态 |
+| 发送端 → 接收端 | `{"type":"screen.keepalive"}` | 在等待系统录屏授权（`awaitingConsent`）或推流期间画面持续静止超过 10 秒无新编码帧产出时发送的应用层保活帧，刷新服务端 30 秒空闲计时器，避免授权弹窗停留超过 30 秒触发空闲断线 |
 | 发送端 → 接收端 | `{"type":"screen.privacy","masked":true}` | 手机进入或退出系统密码/隐私保护场景，通知桌面端立即叠加或解除隐私遮罩 |
 | 发送端 → 接收端 | `{"type":"screen.stop","reason":"phone_user_stop \| STOPPED_BY_USER \| STOPPED_BY_CALL"}` | 手机侧停止投屏，桌面端立即清屏并释放解码缓冲 |
 | 接收端 → 发送端 | `{"type":"screen.ack","seq":42,"recvTsUs":1765624000123456,"decodeUs":1580,"convertUs":1490,"droppedRender":false}` | 接收端每处理完一帧回传的解码确认帧（驱动发送端在途窗口滑动） |
@@ -91,10 +91,10 @@
 | 降级等级 | 进入条件 | 控制动作 |
 | --- | --- | --- |
 | **L0 正常** | 基线状态 | `30 fps`，`qpMin = 22`，全额目标码率 |
-| **L1 轻度** | $(\text{InFlight} \ge 4 \lor \text{OldestAgeMs} > 120\text{ ms})$ 持续满 `200 ms` 防抖 | `qpMin = 24`；若硬件开启 TSVC 且当前 $(\text{InFlight} \ge 3 \lor \text{Pending} \ge 2)$，在入网前无损丢弃带 `Droppable (0x04)` 标志的增强层帧；若不支持 TSVC 则调用 `SetMaxVideoFrameRate(15)` |
-| **L2 中度** | 处于 L1 期间 $(\text{InFlight} \ge 3 \lor \text{OldestAgeMs} > 120\text{ ms})$ 连续保持满 `600 ms`（宽松期自动重置计时） | 通过编码器随帧参数抬高量化下限 `qpMin = 34`，并将目标码率下调至基线的 `60%` |
-| **L3 重度** | $(\text{InFlight} \ge 4 \land \text{Pending} \ge 4)$ 或 $(\text{InFlight} \ge 3 \land \text{OldestAgeMs} > 450\text{ ms})$ | 立即清空 `pendingQueue`，置 `awaitingKeyFrame = true` 跳过后续非关键帧，同时请求编码器立即输出 IDR 关键帧（`REQUEST_I_FRAME = 1`），`maxFps = 15`、`qpMin = 36`，码率下调至 `50%` |
-| **回滞恢复** | $\text{InFlight} \le 2$ 且 $\text{OldestAgeMs} \le 100\text{ ms}$ 连续保持满 `1500 ms` | 每次平稳回退 1 级（`L3 → L2 → L1 → L0`），防止无线信道微突发引发等级棘轮卡死或频繁震荡 |
+| **L1 轻度** | $(\text{InFlight} \ge 4 \lor \text{OldestAgeMs} > \max(120\text{ ms}, \text{CalmBaselineRtt} + 80\text{ ms}))$ 持续满 `200 ms` 防抖 | `qpMin = 24`；若硬件开启 TSVC 且当前 $(\text{InFlight} \ge 3 \lor \text{Pending} \ge 2)$，在入网前无损丢弃带 `Droppable (0x04)` 标志的增强层帧；若不支持 TSVC 则调用 `SetMaxVideoFrameRate(15)` |
+| **L2 中度** | 处于 L1 期间 $(\text{InFlight} \ge 3 \lor \text{OldestAgeMs} > \max(120\text{ ms}, \text{CalmBaselineRtt} + 80\text{ ms}))$ 连续保持满 `600 ms`（宽松期自动重置计时） | 通过编码器随帧参数抬高量化下限 `qpMin = 34`，并将目标码率下调至基线的 `60%` |
+| **L3 重度** | $(\text{InFlight} \ge 4 \land \text{Pending} \ge 4)$ 或 $(\text{InFlight} \ge 3 \land \text{OldestAgeMs} > \max(450\text{ ms}, \text{CalmBaselineRtt} + 350\text{ ms}))$ | 立即清空 `pendingQueue`，置 `awaitingKeyFrame = true` 跳过后续非关键帧，同时请求编码器立即输出 IDR 关键帧（开启硬件 TSVC 时严格仅通过随帧 `OnNeedInputParameter` 通道注入 `REQUEST_I_FRAME = 1`，避免并行调用 `SetParameter` 产生双 IDR 或扰乱 TSVC 参考关系），`maxFps = 15`、`qpMin = 36`，码率下调至 `50%` |
+| **回滞恢复与防震荡退避** | 满足 $(\text{InFlight} \le 2 \land \text{OldestAgeMs} \le \text{recoverLimit})$ 或 $(\text{InFlight} \le 1 \land \text{OldestAgeMs} \le \text{recoverLimit} + 30\text{ ms})$（其中 $\text{recoverLimit} = \max(100\text{ ms}, \text{CalmBaselineRtt} + 45\text{ ms})$），连续保持满恢复等待窗口（基础 `1500 ms`，若回退后 `8 s` 内再次升级则按指数加倍退避 `1.5s → 3s → 6s → 12s`） | 每次平稳回退 1 级（`L3 → L2 → L1 → L0`）；基线 RTT 仅从最近 20 秒非拥塞空闲样本滑动统计（避免持续堵车污染基线），防止中等受限带宽反复震荡与高基线 RTT 链路卡死 |
 
 - **接收端“解码不可跳、呈现可跳”与微突发吸收**：接收端专用解码通道对 `1–3` 帧局域网/调度微突发平滑顺序解码呈现；当排队深度达到 `>= 5` 帧时，标有 `Droppable (0x04)` 的非参考增强层帧可连同解码一并跳过；当解码完成后排队仍 `>= 4` 帧时，保持 DPB 参考帧链完整解码但跳过该旧帧的 `NV12 → BGRA` 转换与位图上屏，仅转换呈现最新一帧。
 

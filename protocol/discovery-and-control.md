@@ -24,7 +24,7 @@
 { "type": "hcl_connect", "version": 1, "serverId": "<电脑 serverId>", "deviceId": "<目标配对 deviceId>" }
 ```
 
-- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 发送的单播唤醒提示：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）时严格忽略该唤醒帧，直至用户手动恢复连接。
+- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 发送的单播唤醒提示：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）、应用处于后台挂起状态或自动连接策略不允许（`autoConnectMode == "never"`，或 `defaultOnly` 模式下目标非默认电脑）时严格忽略该唤醒帧，直至用户手动恢复连接。
 
 ### 1.3 `GET /v1/discover/info`（未认证引导预览）
 
@@ -114,7 +114,9 @@
 }
 ```
 
-手机端核验 `SHA-256(serverPublicKey) === pairing.pin` 且 `serverProof` 验签通过后，才将该连接标记为 `authenticated = true` / `online = true`；校验不通过立即断开并标为需重新核验。
+手机端核验 `SHA-256(serverPublicKey) === pairing.pin` 且 `serverProof` 对以下双向转录（域前缀后与 `deviceId` 后均以单字节 `0x00` 分隔，与 `DeviceSessionAuth.BuildWsHelloTranscript` 逐字节一致）验签通过后，并复查连接未被中途关闭或替换，才将该连接标记为 `authenticated = true` / `online = true`；校验不通过立即断开并标为需重新核验：
+
+$$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \parallel 0x00 \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes}$$
 
 ### 3.2 控制帧规格
 
@@ -135,7 +137,7 @@
 | 服务端 → 客户端 | `{"type":"revoked","deviceId":"..."}` | 配对已被撤销，关闭连接并在客户端置 `needsRepairing = true` |
 
 **四时间戳微秒级时钟偏移估计（供跨端事件对齐与阶段 P4 媒体分跳延迟标定）**：
-- 客户端在控制通道认证后立即发起一次并每 **5 秒**周期发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（单位：微秒）。
+- 客户端在控制通道认证后立即发起一次并以 **5 秒**间隔采样发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（使用单调运行时间计算 RTT，攒满 **8 个有效样本**收敛后自动降频至 **60 秒**低功耗巡检）。
 - 单次往返时延 $\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$，服务端相对客户端的时钟偏移 $\theta = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$。
 - 客户端采用滑动窗口保留最近 **8 个样本**，选取其中 **$\text{RTT}$ 最小**的样本作为当前最优时钟偏移估计（消除 Wi-Fi 突发排队抖动带来的不对称偏差）。
 
@@ -144,7 +146,7 @@
 - **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
 - **顺应后台冻结策略与传输长时任务**：
   - 当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
-  - 当存在活跃的大文件上传、下载或无声屏幕投屏会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `["dataTransfer"]`、`["audioRecording"]` 或两者并存），采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流刷新传输进度并监听 `continuousTaskCancel` 系统取消事件；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
+  - 当存在活跃的大文件上传、下载或无声屏幕投屏会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `["dataTransfer"]`、`["audioRecording"]` 或两者并存），采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流推送 `NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW`（`typeCode: 8`、`SlotType.LIVE_VIEW`、`downloadTemplate`）实况窗进度通知（系统环境不支持时平滑回退 `BASIC_TEXT`），并监听 `continuousTaskCancel` 系统取消事件（触发时主动停止投屏采集并安全暂停在途上传/下载且保留已落盘 `.part` 与续传草稿）；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
 
 ### 3.4 每设备单调序号事件队列、服务端纪元与字节预算分页补拉（`GET /v1/events`）
 
@@ -177,7 +179,7 @@
 
 - **截断检测与服务端重启纪元自愈**：
   - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并按字节预算分页返回留存窗口事件。
-  - 当服务端进程重启时，新实例生成全新的 `serverEpoch`，并在启动阶段自动扫描持久化 `MessageStore` 中所有 `deliveredToPeer == false` 的离线 `pc_to_phone` 消息重新挂入对应设备的事件队列；客户端在收到 `hello.serverEpoch` 或 `/v1/events` 的 `serverEpoch` 变化时，**无论新序列号高低均立即将本地游标归零并清空旧纪元事件 ID 表**，循环跟随 `hasMore == true`（最多 32 页）从 `after=0` 完整补拉未送达事件。
+  - 当服务端进程重启时，新实例生成全新的 `serverEpoch`，并在启动阶段自动扫描持久化 `MessageStore` 中所有 `deliveredToPeer == false` 的离线 `pc_to_phone` 消息重新挂入对应设备的事件队列；客户端在收到 `hello.serverEpoch` 或 `/v1/events` 的 `serverEpoch` 变化时，**无论新序列号高低均立即将本地游标归零并清空旧纪元事件 ID 表**，循环跟随 `hasMore == true`（最多 32 页）从 `after=0` 完整补拉未送达事件。若某次补拉因网络闪断中途失败，客户端将把该设备标记为缺口未补齐状态，禁止后续实时控制帧将 `last-seq` 越过未补齐缺口推进，并在下次可达时重试补拉，避免中间消息被静默跳过。
 
 ---
 
