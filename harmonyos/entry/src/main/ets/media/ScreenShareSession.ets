@@ -7,7 +7,7 @@
  * 媒体通道：携带单次票据连接 /v1/media/screen，根 CA 按指纹单独落盘校验；
  * 采集与编码：全部在 libhcl_screen.so 原生层完成，绝不读取或发送任何音频数据；
  * 发送窗口：ScreenCongestionController 维护 0-3 级带回滞降级与在途确认窗口，
- *   12ms 帧泵轮询编码帧，ACK 到达即刻驱动窗口滑动，不等下一个泵周期；
+ *   6ms 帧泵轮询编码帧，ACK 到达即刻驱动窗口滑动，不等下一个泵周期；
  * 系统事件：授权弹窗通过、系统胶囊停止、取消授权、来电打断、隐私遮罩均由原生统计轮询感知并同步给电脑端。
  */
 
@@ -158,6 +158,7 @@ export class ScreenShareSessionManager {
   private activeTransferBegun: boolean = false;
   private screenKeepAliveBegun: boolean = false;
   private stopInFlight: boolean = false;
+  private sessionGeneration: number = 0;
   private tsvcActive: boolean = false;
   private encodedFrames: number = 0;
   private sentFrames: number = 0;
@@ -227,14 +228,21 @@ export class ScreenShareSessionManager {
   }
 
   async startSession(context: common.UIAbilityContext): Promise<void> {
-    if (this.isSessionActive()) {
+    if (this.stopInFlight || this.isSessionActive()) {
       return;
     }
+    // 在首个 await 前立即推进会话代际并切入 connecting，防止双击启动或与 stopInternal 交错导致 activeTransferCount 泄漏。
+    this.sessionGeneration++;
+    const currentGeneration: number = this.sessionGeneration;
+    this.setPhase('connecting', '正在连接电脑媒体通道…');
     let pairing: StoredPairing | undefined = undefined;
     try {
       pairing = await loadStoredPairing();
     } catch (_) {
       pairing = undefined;
+    }
+    if (this.sessionGeneration !== currentGeneration || this.stopInFlight) {
+      return;
     }
     if (pairing === undefined) {
       this.setPhase('failed', '尚未配对电脑，请先完成配对后再投屏。');
@@ -254,12 +262,17 @@ export class ScreenShareSessionManager {
     // 标记进行中传输：退回桌面或后台时控制连接不得被挂起断开。
     ControlChannelManager.shared().beginActiveTransfer();
     this.activeTransferBegun = true;
-    this.setPhase('connecting', '正在连接电脑媒体通道…');
     try {
       const ticket = await issueSingleUseWsTicket(pairing);
+      if (this.sessionGeneration !== currentGeneration) {
+        return;
+      }
       const caPath: string = this.writeMediaCa(context, pairing);
-      await this.openMediaChannel(context, pairing, ticket.wsTicket, caPath);
+      await this.openMediaChannel(context, pairing, ticket.wsTicket, caPath, currentGeneration);
     } catch (error) {
+      if (this.sessionGeneration !== currentGeneration) {
+        return;
+      }
       const text: string = errorText(error as BusinessError);
       await this.stopInternal('启动屏幕共享失败：' + text, 'failed', false);
     }
@@ -272,7 +285,10 @@ export class ScreenShareSessionManager {
   }
 
   private async openMediaChannel(context: common.UIAbilityContext, pairing: StoredPairing,
-    wsTicket: string, caPath: string): Promise<void> {
+    wsTicket: string, caPath: string, currentGeneration: number): Promise<void> {
+    if (this.sessionGeneration !== currentGeneration) {
+      return;
+    }
     const profile: ResolutionProfile = this.profileForPreset();
     const ws: webSocket.WebSocket = webSocket.createWebSocket();
     this.ws = ws;
@@ -295,14 +311,23 @@ export class ScreenShareSessionManager {
         settle(true);
       });
       ws.on('message', (error: BusinessError, data: string | ArrayBuffer): void => {
+        if (this.sessionGeneration !== currentGeneration) {
+          return;
+        }
         this.handleMediaMessage(error, data);
       });
       ws.on('close', () => {
         settle(false);
+        if (this.sessionGeneration !== currentGeneration) {
+          return;
+        }
         this.handleMediaClosed();
       });
       ws.on('error', () => {
         settle(false);
+        if (this.sessionGeneration !== currentGeneration) {
+          return;
+        }
         this.handleMediaClosed();
       });
     });
@@ -314,19 +339,42 @@ export class ScreenShareSessionManager {
     } catch (_) {
       created = false;
     }
+    if (this.sessionGeneration !== currentGeneration) {
+      ws.close({ code: 1000, reason: 'screen session cancelled' }).catch(() => {
+      });
+      return;
+    }
     if (!created) {
       throw new Error('媒体通道连接请求创建失败。');
     }
     const isOpen: boolean = await opened;
+    if (this.sessionGeneration !== currentGeneration) {
+      ws.close({ code: 1000, reason: 'screen session cancelled' }).catch(() => {
+      });
+      return;
+    }
     if (!isOpen) {
       throw new Error('媒体通道连接失败或已超时。');
     }
     // 尽力启动 audioRecording 长时任务：重复启动或异常均不阻断投屏。
+    let startedKeepAlive = false;
     try {
       await beginScreenKeepAlive(context);
-      this.screenKeepAliveBegun = true;
+      startedKeepAlive = true;
     } catch (_) {
     }
+    if (this.sessionGeneration !== currentGeneration) {
+      if (startedKeepAlive) {
+        try {
+          await endScreenKeepAlive(context);
+        } catch (_) {
+        }
+      }
+      ws.close({ code: 1000, reason: 'screen session cancelled' }).catch(() => {
+      });
+      return;
+    }
+    this.screenKeepAliveBegun = startedKeepAlive;
     // 探测 AVC 硬件编码器是否支持时间可分层编码（TSVC）。
     let tsvcSupported = false;
     try {
@@ -397,6 +445,7 @@ export class ScreenShareSessionManager {
       return;
     }
     this.stopInFlight = true;
+    this.sessionGeneration++;
     this.phase = 'stopping';
     try {
       if (this.pumpTimer >= 0) {
@@ -449,7 +498,7 @@ export class ScreenShareSessionManager {
     }
   }
 
-  /** 12ms 帧泵：批量轮询编码帧入队，随后按在途窗口弹出待发帧发送，并周期轮询原生统计。 */
+  /** 6ms 帧泵：批量轮询编码帧入队，随后按在途窗口弹出待发帧发送，并周期轮询原生统计。 */
   private pumpOnce(): void {
     const congestion: ScreenCongestionController | undefined = this.congestion;
     if (congestion === undefined) {
