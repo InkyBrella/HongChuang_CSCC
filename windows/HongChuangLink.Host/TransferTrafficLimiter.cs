@@ -141,6 +141,28 @@ public sealed class TransferTrafficLimiter
             delay = TimeSpan.FromMilliseconds(Math.Min(deficit / _rateBytesPerSecond * 1000.0, int.MaxValue));
         }
 
-        return new ValueTask(Task.Delay(delay, cancellationToken));
+        if (!cancellationToken.CanBeCanceled)
+        {
+            return new ValueTask(Task.Delay(delay, cancellationToken));
+        }
+
+        return new ValueTask(WaitAndRefundOnCancelAsync(delay, bytes, cancellationToken));
+    }
+
+    private async Task WaitAndRefundOnCancelAsync(TimeSpan delay, int bytes, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(delay, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            lock (_gate)
+            {
+                _tokens = Math.Min(_bucketCapacityBytes, _tokens + bytes);
+            }
+
+            throw;
+        }
     }
 }
