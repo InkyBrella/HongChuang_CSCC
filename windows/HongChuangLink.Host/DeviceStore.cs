@@ -527,6 +527,74 @@ public sealed class DeviceStore : IDisposable
     }
 
     /// <summary>
+    /// 判断局域网 UDP 发现到的候选设备是否已在本机配对信任表中。
+    /// 除匹配持久 DeviceId / ClientInstanceId 外，针对手机端隐私模式使用会话随机临时发现 ID（hm-xxxx）的场景：
+    /// 若某台已配对设备当前正处于在线连接且 IP 一致，或离线但最近连接 IP、平台与基础设备名均一致，则判定为同一已配对设备。
+    /// </summary>
+    public bool MatchesDiscoveredDevice(string? instanceId, string? ipAddress, string? deviceName, string? platform)
+    {
+        lock (_gate)
+        {
+            foreach (var device in _state.Devices)
+            {
+                if (!string.IsNullOrWhiteSpace(instanceId) &&
+                    (string.Equals(device.DeviceId, instanceId, StringComparison.Ordinal) ||
+                     (!string.IsNullOrWhiteSpace(device.ClientInstanceId) &&
+                      string.Equals(device.ClientInstanceId, instanceId, StringComparison.Ordinal))))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(ipAddress) &&
+                    !string.IsNullOrWhiteSpace(device.LastKnownIp) &&
+                    string.Equals(device.LastKnownIp, ipAddress.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (device.IsOnline)
+                    {
+                        return true;
+                    }
+
+                    var platformMatches = string.IsNullOrWhiteSpace(platform) ||
+                                          string.Equals(device.Platform, platform.Trim(), StringComparison.OrdinalIgnoreCase);
+                    if (platformMatches && BaseDeviceNameMatches(device.DeviceName, deviceName))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static bool BaseDeviceNameMatches(string? storedName, string? discoveredName)
+    {
+        if (string.IsNullOrWhiteSpace(storedName) || string.IsNullOrWhiteSpace(discoveredName))
+        {
+            return false;
+        }
+
+        var storedTrimmed = storedName.Trim();
+        var discoveredTrimmed = discoveredName.Trim();
+        if (string.Equals(storedTrimmed, discoveredTrimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var suffixIndex = storedTrimmed.IndexOf(" · #", StringComparison.Ordinal);
+        if (suffixIndex > 0)
+        {
+            var baseStored = storedTrimmed[..suffixIndex].Trim();
+            if (string.Equals(baseStored, discoveredTrimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Removes entries that represent the same physical phone, matched solely by the client instance id, and
     /// reports whether any of them was the default device. The IP address is deliberately never used as device
     /// identity, because DHCP can reassign an address to a different phone.

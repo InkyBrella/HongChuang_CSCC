@@ -259,10 +259,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     var newApp = ProbeHost.BuildForPersistent(address, port, hostContext);
                     discovery = new LanDiscoveryService(identity.ServerId, _deviceName, port,
                         () => deviceStore?.AutoScanEnabled ?? false,
-                        () => deviceStore?.GetDevices().Where(d => !string.IsNullOrEmpty(d.LastKnownIp))
+                        () => deviceStore?.GetDevices().Where(d => !d.IsOnline && !string.IsNullOrEmpty(d.LastKnownIp))
                             .Select(d => d.LastKnownIp!).Distinct().ToArray() ?? [],
                         () => deviceStore?.GetPairedIdentifiers() ?? [],
-                        boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork);
+                        boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork,
+                        isPairedDevice: (instId, ip, name, platform) =>
+                            deviceStore?.MatchesDiscoveredDevice(instId, ip, name, platform) ?? false);
                     control.StateChanged += RaiseDevicesStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;

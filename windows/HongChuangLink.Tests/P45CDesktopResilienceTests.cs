@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HongChuangLink.Core;
+using HongChuangLink.Host;
 using Xunit;
 
 namespace HongChuangLink.Tests;
@@ -34,6 +35,7 @@ public sealed class P45CDesktopResilienceTests
         VerifyNetworkInterfaceClassificationAndSorting();
         VerifyStartFailureClassification();
         VerifyOrphanLeafContainerSweep();
+        VerifyEphemeralDiscoveryPairedDeduplication();
 
         Console.WriteLine(
             "PASS: P4.5-C network interface classification/demotion, start-failure diagnostics, and orphan CNG leaf container sweep verified.");
@@ -362,6 +364,48 @@ public sealed class P45CDesktopResilienceTests
         }
         catch (Exception error) when (error is CryptographicException or UnauthorizedAccessException)
         {
+        }
+    }
+
+    private static void VerifyEphemeralDiscoveryPairedDeduplication()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "hcl-p45c-dedup-" + Guid.NewGuid().ToString("N")[..10]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var spki = Convert.ToBase64String(key.ExportSubjectPublicKeyInfo());
+            using var store = new DeviceStore(tempDir);
+            var added = store.AddDevice("HUAWEI Mate 60 Pro · #C0CA", "harmonyos", "100.68.8.61",
+                clientInstanceId: "persistent-inst-001", publicKeySpki: spki, keyTier: DeviceStore.KeyTierHuksTee);
+            Assert(added is not null, "测试配对设备注册应成功。");
+            var deviceId = added!.Value.DeviceId;
+
+            // 1. 持久 clientInstanceId 直接命中
+            Assert(store.MatchesDiscoveredDevice("persistent-inst-001", "100.68.9.99", "Any Name", "harmonyos"),
+                "持久 ClientInstanceId 相同的发现记录应识别为已配对。");
+
+            // 2. 手机离线态发出临时发现 ID（hm-xxxx），同 IP 且基础型号名匹配（忽略 · #C0CA 指纹后缀）应识别为已配对
+            Assert(store.MatchesDiscoveredDevice("hm-8a7b6c5d4e3f2a1b", "100.68.8.61", "HUAWEI Mate 60 Pro", "harmonyos"),
+                "同 IP 且基础设备名一致的临时发现信标应识别为已配对设备。");
+
+            // 3. 手机离线态，若 DHCP 将旧 IP 分给了另一台不同型号的新手机，则不应误过滤
+            Assert(!store.MatchesDiscoveredDevice("hm-newphone9999", "100.68.8.61", "HUAWEI Pura 70", "harmonyos"),
+                "离线态下同 IP 但不同型号名称的新手机不应被误判为已配对。");
+
+            // 4. 一旦该已配对手机处于在线控制连接（IsOnline = true），同 IP 的任何临时发现信标均必须识别为已配对
+            store.SetOnline(deviceId, true);
+            Assert(store.MatchesDiscoveredDevice("hm-ephemeral-online", "100.68.8.61", "HarmonyOS 手机", "harmonyos"),
+                "已在线手机所在 IP 发出的临时发现信标必须识别为已配对。");
+
+            // 5. 撤销配对后，同一临时信标应恢复为未配对可发现状态
+            Assert(store.Revoke(deviceId), "撤销配对设备应成功。");
+            Assert(!store.MatchesDiscoveredDevice("hm-8a7b6c5d4e3f2a1b", "100.68.8.61", "HUAWEI Mate 60 Pro", "harmonyos"),
+                "撤销配对后该设备应重新作为未配对设备显示。");
+        }
+        finally
+        {
+            TryDeleteDirectory(tempDir);
         }
     }
 

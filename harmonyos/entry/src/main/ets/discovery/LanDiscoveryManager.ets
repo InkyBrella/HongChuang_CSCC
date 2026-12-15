@@ -108,6 +108,8 @@ let broadcastTimer: number = -1;
 let broadcastTargets: string[] = [];
 const cachedBeacons: Map<string, CachedBeaconEntry> = new Map<string, CachedBeaconEntry>();
 const lastReplyMs: Map<string, number> = new Map<string, number>();
+const pairedResponderServerIds: Set<string> = new Set<string>();
+const pairedResponderIps: Set<string> = new Set<string>();
 
 function parseFrame(text: string): DiscoveryFrame | undefined {
   if (text.length === 0 || text.length > 2048) {
@@ -351,7 +353,16 @@ function handleMessage(info: socket.SocketMessageInfo): void {
     return;
   }
   if (frame.type === 'hcl_probe') {
-    if (responderEnabled) {
+    const alreadyPaired =
+      (frame.instanceId.length > 0 && pairedResponderServerIds.has(frame.instanceId)) ||
+      (frame.instanceId.length === 0 && pairedResponderIps.has(info.remoteInfo.address));
+    if (alreadyPaired) {
+      if (frame.platform === 'windows' && frame.httpsPort >= 1 && frame.httpsPort <= 65535 &&
+        frame.instanceId.length > 0) {
+        notifyEndpointHint(frame.instanceId, info.remoteInfo.address, frame.httpsPort);
+        return;
+      }
+    } else if (responderEnabled) {
       maybeReplyToProbe(info);
     }
   }
@@ -399,8 +410,16 @@ function stopBroadcastTimer(): void {
 }
 
 export async function syncPhoneDiscoveryResponder(autoScanEnabled: boolean,
-  knownIps: string[], clientInstanceId: string = ''): Promise<void> {
+  knownIps: string[], clientInstanceId: string = '', pairedServerIds: string[] = []): Promise<void> {
   ensureActiveInstanceId(clientInstanceId);
+  pairedResponderServerIds.clear();
+  for (let index = 0; index < pairedServerIds.length; index++) {
+    pairedResponderServerIds.add(pairedServerIds[index]);
+  }
+  pairedResponderIps.clear();
+  for (let index = 0; index < knownIps.length; index++) {
+    pairedResponderIps.add(knownIps[index]);
+  }
   if (!autoScanEnabled) {
     responderEnabled = false;
     stopBroadcastTimer();
@@ -436,6 +455,10 @@ function toDiscoveredInfo(entry: CachedBeaconEntry, pairedSet: Set<string>): Dis
 export async function discoverNearbyComputers(knownIps: string[],
   pairedServerIds: string[], clientInstanceId: string = ''): Promise<DiscoveredComputerInfo[]> {
   ensureActiveInstanceId(clientInstanceId);
+  pairedResponderServerIds.clear();
+  for (let index = 0; index < pairedServerIds.length; index++) {
+    pairedResponderServerIds.add(pairedServerIds[index]);
+  }
   await ensureSocket();
   const instance = udp;
   if (instance === undefined) {
