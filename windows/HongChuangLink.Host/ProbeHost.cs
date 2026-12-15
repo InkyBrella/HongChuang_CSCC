@@ -431,6 +431,10 @@ public static class ProbeHost
                     return Results.Json(new { code = "invalid_public_key" }, statusCode: 400);
                 case PairCreateOutcome.TooManyRequests:
                     return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
+                case PairCreateOutcome.Created:
+                    break;
+                default:
+                    return Results.Json(new { code = "pairing_unavailable" }, UploadJson, statusCode: 503);
             }
 
             control.NotifyDevicesChanged();
@@ -482,6 +486,10 @@ public static class ProbeHost
                     return Results.Json(new { code = "invalid_state" }, statusCode: 409);
                 case PairRevealOutcome.CommitMismatch:
                     return Results.Json(new { code = "commit_mismatch" }, statusCode: 400);
+                case PairRevealOutcome.Revealed:
+                    break;
+                default:
+                    return Results.Json(new { code = "invalid_state" }, statusCode: 409);
             }
 
             control.NotifyDevicesChanged();
@@ -501,6 +509,10 @@ public static class ProbeHost
                     return Results.Json(new { code = "request_not_found" }, statusCode: 404);
                 case PairPollOutcome.Forbidden:
                     return Results.Json(new { code = "forbidden" }, statusCode: 403);
+                case PairPollOutcome.Ok:
+                    break;
+                default:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
             }
 
             return Results.Json(new
@@ -538,6 +550,10 @@ public static class ProbeHost
                     return Results.Json(new { code = "not_approved" }, statusCode: 409);
                 case PairAcknowledgeOutcome.StorageFailed:
                     return Results.Json(new { code = "device_store_unavailable" }, statusCode: 503);
+                case PairAcknowledgeOutcome.Redeemed:
+                    break;
+                default:
+                    return Results.Json(new { code = "not_approved" }, statusCode: 409);
             }
 
             control.NotifyDevicesChanged();
@@ -563,6 +579,10 @@ public static class ProbeHost
                     return Results.Json(new { code = "request_not_found" }, statusCode: 404);
                 case PairPollOutcome.Forbidden:
                     return Results.Json(new { code = "forbidden" }, statusCode: 403);
+                case PairPollOutcome.Ok:
+                    break;
+                default:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
             }
 
             control.NotifyDevicesChanged();
