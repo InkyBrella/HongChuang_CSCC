@@ -39,6 +39,17 @@ const TSVC_MAX_FPS: number = 30;
 const NON_TSVC_MAX_FPS: number = 15;
 const LEVEL2_BITRATE_FACTOR: number = 0.6;
 const LEVEL3_BITRATE_FACTOR: number = 0.5;
+/** 恢复观察窗基线与指数退避上限（抑制中档带宽下 L1<->L2 高频震荡）。 */
+const BASE_RECOVERY_HOLD_MS: number = 1500;
+const MAX_RECOVERY_HOLD_MS: number = 12000;
+const OSCILLATION_WINDOW_MS: number = 8000;
+const STABLE_RESET_MS: number = 10000;
+const RTT_CALM_WINDOW_MS: number = 20000;
+
+interface RttSample {
+  tsMs: number;
+  rttMs: number;
+}
 
 export interface ParsedMediaHeader {
   valid: boolean;
@@ -153,6 +164,14 @@ export class ScreenCongestionController {
   lowInFlightSinceMs: number = 0;
   /** 等级 0 拥塞防抖计时起点（毫秒），0 表示当前无持续拥塞计时。 */
   congestionSinceMs: number = 0;
+  /** 动态恢复观察时长（指数退避，防止中等带宽下高频 L1<->L2 震荡）。 */
+  recoveryHoldMs: number = BASE_RECOVERY_HOLD_MS;
+  lastStepDownAtMs: number = 0;
+  lastEscalationAtMs: number = 0;
+  level0SinceMs: number = 0;
+  /** 非拥塞期的带时间戳 ACK RTT 滑动窗口，杜绝拥塞排队延迟反向毒化基线 RTT。 */
+  recentCalmRttSamples: RttSample[] = [];
+  minObservedRttMs: number = 0;
   awaitingKeyFrame: boolean = false;
   droppedFrames: number = 0;
   keyFrameRequests: number = 0;
@@ -308,17 +327,62 @@ export class ScreenCongestionController {
     return sendable;
   }
 
+  /** 发送失败时立刻回收该帧占用的在途槽位；若丢失的是参考帧（IDR / L0 P 帧），立即清空失效预测帧并请求新 IDR 防止花屏。 */
+  onSendFailed(seq: number, wasReferenceFrame: boolean, nowMs: number): DegradationAction {
+    if (seq > 0) {
+      this.inFlightSentMs.delete(seq);
+    }
+    this.droppedFrames++;
+    if (wasReferenceFrame) {
+      const retained: ArrayBuffer[] = [];
+      for (let i = 0; i < this.pendingQueue.length; i++) {
+        const queuedFrame: ArrayBuffer = this.pendingQueue[i];
+        const queuedHdr = parseMediaHeader(queuedFrame);
+        if (this.isPurePrivacyMaskFrame(queuedFrame, queuedHdr)) {
+          retained.push(queuedFrame);
+        } else {
+          this.droppedFrames++;
+        }
+      }
+      this.pendingQueue = retained;
+      this.awaitingKeyFrame = true;
+      const evalAction: DegradationAction = this.evaluate(nowMs);
+      if (!evalAction.requestKeyFrame) {
+        this.keyFrameRequests++;
+      }
+      return {
+        changed: evalAction.changed,
+        level: evalAction.level,
+        maxFps: evalAction.maxFps,
+        qpMin: evalAction.qpMin,
+        targetBitrate: evalAction.targetBitrate,
+        requestKeyFrame: true
+      };
+    }
+    return this.evaluate(nowMs);
+  }
+
   onAckReceived(ack: ScreenAckPayload, nowMs: number): DegradationAction {
+    const inFlightBeforeAck: number = this.inFlightSentMs.size;
     if (typeof ack.seq === 'number') {
       const ackSeq = ack.seq;
       const ackedSeqs: number[] = [];
+      let matchedSentAtMs: number = 0;
       this.inFlightSentMs.forEach((sentAtMs: number, seq: number) => {
         if (seq <= ackSeq) {
           ackedSeqs.push(seq);
+          if (seq === ackSeq) {
+            matchedSentAtMs = sentAtMs;
+          }
         }
       });
-      for (const seq of ackedSeqs) {
-        this.inFlightSentMs.delete(seq);
+      for (let i = 0; i < ackedSeqs.length; i++) {
+        this.inFlightSentMs.delete(ackedSeqs[i]);
+      }
+      if (matchedSentAtMs > 0 && nowMs >= matchedSentAtMs) {
+        const rttMs: number = nowMs - matchedSentAtMs;
+        const isCalmSample: boolean = this.currentLevel === 0 && inFlightBeforeAck <= 1;
+        this.recordRttSample(rttMs, nowMs, isCalmSample);
       }
       this.lastAckSeq = ackSeq;
     }
@@ -328,6 +392,40 @@ export class ScreenCongestionController {
     return this.evaluate(nowMs);
   }
 
+  private recordRttSample(rttMs: number, nowMs: number, isCalmSample: boolean): void {
+    const clamped: number = Math.min(180, Math.max(5, rttMs));
+    // 严格更低的新 RTT 随时可立即压低基线；仅在非拥塞期才允许样本进入上行淘汰窗口，防止拥塞排队延迟毒化基线。
+    if (!isCalmSample) {
+      if (this.minObservedRttMs === 0 || clamped < this.minObservedRttMs) {
+        this.minObservedRttMs = clamped;
+        this.recentCalmRttSamples.push({ tsMs: nowMs, rttMs: clamped });
+      }
+      return;
+    }
+    this.recentCalmRttSamples.push({ tsMs: nowMs, rttMs: clamped });
+    while (this.recentCalmRttSamples.length > 1 &&
+      nowMs - this.recentCalmRttSamples[0].tsMs > RTT_CALM_WINDOW_MS) {
+      this.recentCalmRttSamples.shift();
+    }
+    let minVal = this.recentCalmRttSamples[0].rttMs;
+    for (let i = 1; i < this.recentCalmRttSamples.length; i++) {
+      if (this.recentCalmRttSamples[i].rttMs < minVal) {
+        minVal = this.recentCalmRttSamples[i].rttMs;
+      }
+    }
+    this.minObservedRttMs = Math.min(180, minVal);
+  }
+
+  private noteEscalation(nowMs: number): void {
+    this.level0SinceMs = 0;
+    this.lastEscalationAtMs = nowMs;
+    if (this.lastStepDownAtMs > 0 && nowMs - this.lastStepDownAtMs <= OSCILLATION_WINDOW_MS) {
+      this.recoveryHoldMs = Math.min(MAX_RECOVERY_HOLD_MS, this.recoveryHoldMs * 2);
+      // 每次刚恢复即反弹仅倍增一次，防止单次连续升级 L0->L1->L2->L3 连倍 3 次导致 36s 恢复迟钝。
+      this.lastStepDownAtMs = 0;
+    }
+  }
+
   evaluate(nowMs: number): DegradationAction {
     if (!this.ackWindowEnabled) {
       return this.buildCurrentAction(false, false);
@@ -335,16 +433,23 @@ export class ScreenCongestionController {
     const entryLevel = this.currentLevel;
     const inFlight = this.inFlightSentMs.size;
     const oldestAgeMs = this.oldestUnackedAgeMs(nowMs);
+    const baselineRttMs = this.minObservedRttMs > 0 ? this.minObservedRttMs : 30;
+    const escalateAgeLimitMs = Math.max(120, baselineRttMs + 80);
+    const recoverAgeLimitMs = Math.max(100, baselineRttMs + 45);
+    const severeAgeLimitMs = Math.max(450, baselineRttMs + 350);
 
     // 重度（等级 3）：在途打满且队列严重积压，或仅在在途窗口确有积压且最老未确认帧超时。
     // 后者要求 inFlight >= 3，防止应用横竖屏切换主线程短暂繁忙未消费 ACK 时，
     // 在 inFlight = 1 下从 L0 一步误跳至 L3 压低帧率。
     if ((inFlight >= this.maxInFlight && this.pendingQueue.length >= 4)
-      || (inFlight >= 3 && oldestAgeMs > 450)) {
+      || (inFlight >= 3 && oldestAgeMs > severeAgeLimitMs)) {
       this.droppedFrames += this.pendingQueue.length;
       this.pendingQueue = [];
       this.awaitingKeyFrame = true;
       this.keyFrameRequests++;
+      if (entryLevel < 3) {
+        this.noteEscalation(nowMs);
+      }
       this.currentLevel = 3;
       this.congestionSinceMs = 0;
       this.lowInFlightSinceMs = 0;
@@ -359,12 +464,18 @@ export class ScreenCongestionController {
     }
 
     if (this.currentLevel === 0) {
+      if (this.level0SinceMs === 0) {
+        this.level0SinceMs = nowMs;
+      } else if (this.recoveryHoldMs > BASE_RECOVERY_HOLD_MS && nowMs - this.level0SinceMs >= STABLE_RESET_MS) {
+        this.recoveryHoldMs = BASE_RECOVERY_HOLD_MS;
+      }
       // 轻度（等级 1）进入判定：持续拥塞满 200ms 防抖，避免瞬时抖动误升级。
-      if (inFlight >= this.maxInFlight || oldestAgeMs > 120) {
+      if (inFlight >= this.maxInFlight || oldestAgeMs > escalateAgeLimitMs) {
         if (this.congestionSinceMs === 0) {
           this.congestionSinceMs = nowMs;
         }
         if (nowMs - this.congestionSinceMs >= 200) {
+          this.noteEscalation(nowMs);
           this.currentLevel = 1;
           this.level1EnteredAtMs = nowMs;
           this.congestionSinceMs = 0;
@@ -375,28 +486,38 @@ export class ScreenCongestionController {
       }
     } else if (this.currentLevel === 1) {
       // 中度（等级 2）升级判定：连续保持拥塞满 600ms 才升级。
-      if (inFlight >= 3 || oldestAgeMs > 120) {
+      if (inFlight >= 3 || oldestAgeMs > escalateAgeLimitMs) {
         if (this.level1EnteredAtMs === 0) {
           this.level1EnteredAtMs = nowMs;
         }
         if (nowMs - this.level1EnteredAtMs >= 600) {
+          this.noteEscalation(nowMs);
           this.currentLevel = 2;
           this.lowInFlightSinceMs = 0;
         }
-      } else if (inFlight <= 2 && oldestAgeMs <= 100) {
+      } else if (inFlight <= 2 && oldestAgeMs <= recoverAgeLimitMs) {
         // 链路已恢复宽松，重置升级计时，避免历史偶发抖动累加误升 L2。
         this.level1EnteredAtMs = 0;
       }
     }
 
-    // 回滞恢复判定：链路持续空闲满 1500ms 才回退一级，避免等级抖动。
+    // 带指数退避的自适应回滞恢复判定：
+    // 1. 当在途 <= 1 且延迟未超自适应门限时即使在 90-110ms 高基线 RTT 无线环境下也可安全恢复，避免永久锁死 L2；
+    // 2. 若降级恢复后 8 秒内再次触发拥塞，recoveryHoldMs 指数退避（1.5s -> 3s -> 6s -> 12s），抑制 L1<->L2 震荡。
     if (this.currentLevel > 0) {
-      if (inFlight <= 2 && oldestAgeMs <= 100) {
+      const linkCalm = (inFlight <= 1 && oldestAgeMs <= recoverAgeLimitMs + 30) ||
+        (inFlight <= 2 && oldestAgeMs <= recoverAgeLimitMs);
+      if (linkCalm) {
         if (this.lowInFlightSinceMs === 0) {
           this.lowInFlightSinceMs = nowMs;
         }
-        if (nowMs - this.lowInFlightSinceMs >= 1500) {
+        if (nowMs - this.lowInFlightSinceMs >= this.recoveryHoldMs) {
           this.currentLevel = this.currentLevel - 1;
+          this.lastStepDownAtMs = nowMs;
+          if (this.lastEscalationAtMs > 0 && nowMs - this.lastEscalationAtMs >= STABLE_RESET_MS &&
+            this.recoveryHoldMs > BASE_RECOVERY_HOLD_MS) {
+            this.recoveryHoldMs = Math.max(BASE_RECOVERY_HOLD_MS, Math.floor(this.recoveryHoldMs / 2));
+          }
           if (this.currentLevel > 0) {
             this.lowInFlightSinceMs = nowMs;
             if (this.currentLevel === 1) {
@@ -405,6 +526,7 @@ export class ScreenCongestionController {
           } else {
             this.lowInFlightSinceMs = 0;
             this.congestionSinceMs = 0;
+            this.level0SinceMs = nowMs;
           }
         }
       } else {
@@ -436,6 +558,12 @@ export class ScreenCongestionController {
     this.level1EnteredAtMs = 0;
     this.lowInFlightSinceMs = 0;
     this.congestionSinceMs = 0;
+    this.recoveryHoldMs = BASE_RECOVERY_HOLD_MS;
+    this.lastStepDownAtMs = 0;
+    this.lastEscalationAtMs = 0;
+    this.level0SinceMs = 0;
+    this.recentCalmRttSamples = [];
+    this.minObservedRttMs = 0;
     this.awaitingKeyFrame = false;
     this.droppedFrames = 0;
     this.keyFrameRequests = 0;
