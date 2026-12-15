@@ -47,7 +47,10 @@ public sealed class P4MediaAndVirtualPhoneTests
         await VerifyTransferTrafficLimiterAsync(token);
         await RunVirtualPhoneEndToEndAsync(token);
 
-        Console.WriteLine("PASS: P4 32-byte media header, streaming MF H.264 + SIMD NV12->BGRA, cross-plane token bucket, virtual-phone G7 client, and ACK window.");
+        var mfNote = OperatingSystem.IsWindows()
+            ? "streaming MF H.264 + SIMD NV12->BGRA"
+            : "Windows-only MF H.264 skipped on non-Windows";
+        Console.WriteLine($"PASS: P4 32-byte media header, {mfNote}, cross-plane token bucket, virtual-phone G7 client, and ACK window.");
     }
 
     /// <summary>
@@ -244,6 +247,147 @@ public sealed class P4MediaAndVirtualPhoneTests
         Assert((await client.PostAsync(throughputSink, new ByteArrayContent(new byte[64 * 1024]), token)).StatusCode == HttpStatusCode.OK, "throughput-sink with a session token must return 200.");
         using var sourced = await client.GetAsync(throughputSource, token);
         Assert(sourced.StatusCode == HttpStatusCode.OK && (await sourced.Content.ReadAsByteArrayAsync(token)).Length == 65536, "throughput-source with a session token must return 200 with the requested 64 KiB.");
+    }
+
+    /// <summary>
+    /// 验证媒体帧标志分类严格遵循 H.264 nal_ref_idc 语义（绝不按奇偶帧序盲丢参考 P 帧），
+    /// 并通过独立回环 TCP 瓶颈代理进行三组消融因果回归：验证仅本地队列丢帧无法阻止下游缓冲膨胀，
+    /// 而开启接收端 ACK 窗口时峰值在途帧被钳位在 4 帧以内且 P95 延迟大幅下降，帧序号从 1 起。
+    /// </summary>
+    [Fact]
+    public async Task DecoupledBottleneckAckWindowCausalityAndFrameClassificationAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = cts.Token;
+
+        // 1. 验证 ClassifyFrameFlags 严格按 nal_ref_idc 分类，不盲目把参考 P 帧判为 Droppable。
+        var idrFlags = VirtualPhoneClient.ClassifyFrameFlags(H264DecoderTests.RedAccessUnit());
+        Assert(idrFlags.HasFlag(MediaFrameFlags.KeyFrame) && !idrFlags.HasFlag(MediaFrameFlags.Droppable),
+            "IDR access unit must be classified as KeyFrame and never Droppable.");
+
+        var refNonIdr = Convert.FromHexString("000000010910000001419A0218F1C00040F63800087949C9C9D75D75E0");
+        var refFlags = VirtualPhoneClient.ClassifyFrameFlags(refNonIdr);
+        Assert(!refFlags.HasFlag(MediaFrameFlags.KeyFrame) && !refFlags.HasFlag(MediaFrameFlags.Droppable),
+            "Reference non-IDR slice (nal_ref_idc=2) must NOT be marked Droppable.");
+
+        var nonRefNonIdr = Convert.FromHexString("000000010910000001019A0218F1C00040F63800087949C9C9D75D75E0");
+        var nonRefFlags = VirtualPhoneClient.ClassifyFrameFlags(nonRefNonIdr);
+        Assert(!nonRefFlags.HasFlag(MediaFrameFlags.KeyFrame) && nonRefFlags.HasFlag(MediaFrameFlags.Droppable),
+            "Non-reference non-IDR slice (nal_ref_idc=0) must be marked Droppable.");
+
+        // 2. 启动宿主，通过独立 TCP 2 Mbps 瓶颈代理做三组消融回归（45 帧高码率流，快速且确定性）。
+        var root = CreateTempDir();
+        try
+        {
+            var stateDir = Path.Combine(root, "state");
+            using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, preferHardwareRoot: false);
+            using var devices = new DeviceStore(stateDir);
+            using var shares = new ShareStore();
+            var pairing = new PairingSession { RequireOperatorApproval = false };
+            var context = new HostContext
+            {
+                Identity = identity, DeviceName = "E8 因果回归宿主", Devices = devices,
+                PairRequests = new PairRequestStore(), Control = new ControlChannelHub(),
+                Shares = shares, StorageRoot = root, Messages = new MessageStore(Path.Combine(root, "messages")),
+                Pairing = pairing
+            };
+
+            uint firstObservedSeq = 0;
+            context.ScreenMedia.BinaryFrameReceived += packet =>
+            {
+                try
+                {
+                    if (packet.Length >= 8)
+                    {
+                        var seq = BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4));
+                        if (firstObservedSeq == 0)
+                        {
+                            firstObservedSeq = seq;
+                        }
+
+                        _ = packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, false);
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(packet.Buffer);
+                }
+            };
+
+            var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, context);
+            try
+            {
+                await app.StartAsync(token);
+                var origin = new Uri(app.Urls.Single());
+                using var vphone = VirtualPhoneClient.CreateNew("127.0.0.1", origin.Port, identity.CaDerBase64, identity.ServerPublicKeyPin);
+
+                var invitation = pairing.Issue(origin.ToString(), identity.CaDerBase64, identity.ServerPublicKeyPin)!;
+                string qrToken;
+                using (var doc = JsonDocument.Parse(invitation))
+                {
+                    qrToken = doc.RootElement.GetProperty("token").GetString()!;
+                }
+
+                await vphone.PairWithQrTokenAsync(qrToken, ct: token);
+                await vphone.AuthenticateSessionAsync(token);
+
+                using var ms = new MemoryStream();
+                var filler = new byte[14500];
+                Array.Fill(filler, (byte)0xFF);
+                filler[0] = 0; filler[1] = 0; filler[2] = 0; filler[3] = 1; filler[4] = 0x0C; filler[^1] = 0x80;
+                var aud = Convert.FromHexString("000000010910");
+                var idrHeader = Convert.FromHexString("000000010910000000016742C00ADC426C0440000003004000000F03C489E00000000168CE0FC8");
+                var idrSlice = Convert.FromHexString("0000016588843A118A000218F1C00040F63800087949C9C9D75D75D75D75D75D75E0");
+                var refSlice = Convert.FromHexString("000001419A0218F1C00040F63800087949C9C9D75D75E0");
+                var nonRefSlice = Convert.FromHexString("000001019A0218F1C00040F63800087949C9C9D75D75E0");
+                for (var i = 0; i < 45; i++)
+                {
+                    if (i % 30 == 0)
+                    {
+                        ms.Write(idrHeader);
+                        ms.Write(filler);
+                        ms.Write(idrSlice);
+                    }
+                    else
+                    {
+                        ms.Write(aud);
+                        ms.Write(filler);
+                        ms.Write(i % 2 == 0 ? refSlice : nonRefSlice);
+                    }
+                }
+
+                var stream = ms.ToArray();
+                var queueDropOnly = await vphone.StreamH264Async(
+                    stream, fps: 30, bandwidthLimitKbps: 2000, ackWindowEnabled: false, maxFrames: 45, ct: token,
+                    queueDropEnabled: true, maxInFlight: 4, oneWayPropagationMs: 15);
+                var settle1 = Stopwatch.StartNew();
+                while (context.TrafficLimiter.ActiveScreenSessions != 0 && settle1.ElapsedMilliseconds < 3000)
+                    await Task.Delay(15, token);
+
+                var withAck = await vphone.StreamH264Async(
+                    stream, fps: 30, bandwidthLimitKbps: 2000, ackWindowEnabled: true, maxFrames: 45, ct: token,
+                    queueDropEnabled: true, maxInFlight: 4, oneWayPropagationMs: 15);
+                var settle2 = Stopwatch.StartNew();
+                while (context.TrafficLimiter.ActiveScreenSessions != 0 && settle2.ElapsedMilliseconds < 3000)
+                    await Task.Delay(15, token);
+
+                Assert(firstObservedSeq == 1, $"Media frame sequence must start from 1 per protocol/media.md, got {firstObservedSeq}.");
+                Assert(queueDropOnly.MaxInFlightObserved > 4,
+                    $"queueDropOnly without ACK window must build downstream backlog (>4 in-flight), got {queueDropOnly.MaxInFlightObserved}.");
+                Assert(withAck.MaxInFlightObserved is >= 3 and <= 4,
+                    $"withAckWindow must actively engage and bound in-flight frames to [3,4], got {withAck.MaxInFlightObserved}.");
+                Assert(withAck.LatencyMsP95 < queueDropOnly.LatencyMsP95 * 0.65,
+                    $"withAckWindow P95 ({withAck.LatencyMsP95:F1} ms) must be substantially lower than queueDropOnly P95 ({queueDropOnly.LatencyMsP95:F1} ms).");
+            }
+            finally
+            {
+                await app.DisposeAsync();
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
     }
 
     private static SocketsHttpHandler CreateHandler(X509Certificate2 authority)

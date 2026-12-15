@@ -36,9 +36,23 @@ public sealed class H264DecoderTests
     internal static byte[] BlueAccessUnit() => (byte[])Blue.Clone();
 
     /// <summary>
-    /// 在 Windows 环境中执行 Media Foundation H.264 解码、NV12 像素校验与异常恢复断言；非 Windows 平台自动跳过。
+    /// 仅在 Windows 环境执行的 xUnit 特性：在非 Windows 平台上如实标记为 Skipped 而非虚假 Passed。
     /// </summary>
-    [Fact]
+    private sealed class WindowsOnlyFactAttribute : FactAttribute
+    {
+        public WindowsOnlyFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Skip = "Media Foundation H.264 decode requires Windows.";
+            }
+        }
+    }
+
+    /// <summary>
+    /// 在 Windows 环境中执行 Media Foundation H.264 解码、NV12 像素校验与异常恢复断言；非 Windows 平台标记为 Skipped。
+    /// </summary>
+    [WindowsOnlyFact]
     public void MediaFoundationH264DecodeAndRecoveryOnWindows()
     {
         if (!OperatingSystem.IsWindows())
