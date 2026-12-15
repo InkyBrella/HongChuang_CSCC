@@ -190,6 +190,10 @@ public static class PairingQrDialogBuilder
             {
                 approved = await host.ApproveQrPairingAsync(currentPendingId);
             }
+            catch (Exception)
+            {
+                approved = false;
+            }
             finally
             {
                 approving = false;

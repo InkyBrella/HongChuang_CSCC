@@ -404,7 +404,7 @@ public sealed partial class ScreenShareWindow : Window
                         continue;
                     }
 
-                    ProcessPacket(decoder, channel, ref nv12Buffer, packet);
+                    ProcessPacket(decoder, channel, ref nv12Buffer, packet, generation, ct);
                 }
             }
         }
@@ -458,10 +458,15 @@ public sealed partial class ScreenShareWindow : Window
     }
 
     private void ProcessPacket(StreamingH264Decoder decoder, Channel<ScreenInboundPacket> channel,
-        ref byte[]? nv12Buffer, ScreenInboundPacket packet)
+        ref byte[]? nv12Buffer, ScreenInboundPacket packet, long generation, CancellationToken ct)
     {
         try
         {
+            if (ct.IsCancellationRequested || Interlocked.Read(ref _sessionGeneration) != generation)
+            {
+                return;
+            }
+
             if (!MediaFrameHeader.TryParse(packet.Buffer.AsSpan(0, packet.Length), out var header, out var annexB))
             {
                 // 无法识别的帧头：按丢弃回 ACK，缓冲在 finally 中归还。
@@ -478,8 +483,17 @@ public sealed partial class ScreenShareWindow : Window
 
             if (header.IsPrivacyMask && annexB.Length == 0)
             {
-                // 空载荷隐私帧：显示遮罩并立即确认，无需解码。
-                DispatcherQueue.TryEnqueue(() => SetPrivacyMaskedOnUi(true));
+                // 空载荷隐私帧：仅当当前代际仍活跃时显示遮罩并确认，避免停播后残留回调将窗口拉回共享中。
+                if (!ct.IsCancellationRequested && Interlocked.Read(ref _sessionGeneration) == generation)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (Interlocked.Read(ref _sessionGeneration) == generation)
+                        {
+                            SetPrivacyMaskedOnUi(true);
+                        }
+                    });
+                }
                 FireAndForgetAck(packet.SendAckAsync(header.Seq, packet.RecvUnixUs, 0, 0, false));
                 return;
             }
@@ -533,17 +547,24 @@ public sealed partial class ScreenShareWindow : Window
             // 记录本帧就绪时刻，供 UI 线程统计“就绪→上屏”的派发耗时。
             long readyUnixUs = (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
 
+            // 解码/转换耗时期间若会话已停止或被新会话替换，直接归还租用缓冲并放弃上屏，防止旧帧污染新会话。
+            if (ct.IsCancellationRequested || Interlocked.Read(ref _sessionGeneration) != generation)
+            {
+                ArrayPool<byte>.Shared.Return(bgraBuffer);
+                return;
+            }
+
             // 单槽原子交换：UI 线程取走并拷入 WriteableBitmap 后归还 BGRA 缓冲。
             var frame = new PendingBgraFrame(bgraBuffer, bgraLength, nv12.Width, nv12.Height, header.Rotation,
                 header.DegradationLevel, header.CaptureTsUs, header.EncodeDoneTsUs, packet.RecvUnixUs, decodeUs,
-                convertUs, readyUnixUs);
+                convertUs, readyUnixUs, generation);
             var stale = Interlocked.Exchange(ref _latestBgraFrame, frame);
             if (stale is not null)
             {
                 ArrayPool<byte>.Shared.Return(stale.Buffer);
             }
 
-            if (!DispatcherQueue.TryEnqueue(PresentLatestFrame))
+            if (Interlocked.Read(ref _sessionGeneration) != generation || !DispatcherQueue.TryEnqueue(PresentLatestFrame))
             {
                 var orphan = Interlocked.Exchange(ref _latestBgraFrame, null);
                 if (orphan is not null)
@@ -573,7 +594,7 @@ public sealed partial class ScreenShareWindow : Window
 
         try
         {
-            if (_pipelineStopped)
+            if (_pipelineStopped || frame.Generation != Interlocked.Read(ref _sessionGeneration))
             {
                 return;
             }
@@ -743,6 +764,11 @@ public sealed partial class ScreenShareWindow : Window
 
     private void SetPrivacyMaskedOnUi(bool masked)
     {
+        if (_pipelineStopped || CurrentState is "stopped" or "failed")
+        {
+            return;
+        }
+
         _isPrivacyMasked = masked;
         if (masked && CurrentState != "streaming")
         {
@@ -989,5 +1015,5 @@ public sealed partial class ScreenShareWindow : Window
     /// </summary>
     private sealed record PendingBgraFrame(byte[] Buffer, int Length, int Width, int Height, int Rotation,
         int DegradationLevel, long CaptureTsUs, long EncodeDoneTsUs, long RecvUnixUs, long DecodeUs, long ConvertUs,
-        long ReadyForUiUnixUs);
+        long ReadyForUiUnixUs, long Generation);
 }

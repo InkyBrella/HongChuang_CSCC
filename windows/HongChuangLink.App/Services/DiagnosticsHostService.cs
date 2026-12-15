@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
@@ -737,14 +738,43 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 return false;
             }
 
-            var approved = Pairing.ApprovePending(redemptionId);
-            if (approved is not { } info)
+            var pending = Pairing.BeginApprovePending(redemptionId);
+            if (pending is not { } info)
             {
                 return false;
             }
 
-            _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos", info.RemoteIp,
-                info.ClientInstanceId, info.ClientPublicKey, Pairing.GetRedemptionKeyTier(redemptionId));
+            var committed = false;
+            try
+            {
+                var recorded = false;
+                try
+                {
+                    recorded = _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos",
+                        info.RemoteIp, info.ClientInstanceId, info.ClientPublicKey, Pairing.GetRedemptionKeyTier(redemptionId));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+                {
+                    StatusMessage = $"保存设备信任记录失败（{ex.Message}），请检查磁盘空间或文件占用后重试。";
+                    RaiseDevicesStateChanged();
+                    return false;
+                }
+
+                if (!recorded || !Pairing.CompleteApprovePending(redemptionId))
+                {
+                    return false;
+                }
+
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    Pairing.CancelApprovePending(redemptionId);
+                }
+            }
+
             Pairing.ResetPairedForMultiDevice();
             LastApprovedQrDeviceNotice = $"已确认新增扫码设备：{info.ClientName}（{info.RemoteIp}）";
             StatusMessage = $"文件接收会话：{EndpointText}（{LastApprovedQrDeviceNotice}）";

@@ -263,15 +263,15 @@ export async function runCrossPlatformVectorSelfTest(): Promise<VectorSelfTestRe
     const blockedSendable = controller.popSendableFrames(nowMs);
     const blockOk = blockedSendable.length === 0 && controller.pendingQueue.length === 1;
 
-    // 队列积压至 5 帧且在途打满：必须进入等级 3、清空队列并请求关键帧
+    // 队列积压至 4 帧且在途打满：必须进入等级 3、清空队列并请求关键帧
     controller.enqueueEncodedFrame(buildCongestionTestFrame(6, 0), nowMs);
     controller.enqueueEncodedFrame(buildCongestionTestFrame(7, 0), nowMs);
-    controller.enqueueEncodedFrame(buildCongestionTestFrame(8, 0), nowMs);
-    const level3Action = controller.enqueueEncodedFrame(buildCongestionTestFrame(9, 0), nowMs);
+    const level3Action = controller.enqueueEncodedFrame(buildCongestionTestFrame(8, 0), nowMs);
     const degradeOk = level3Action.changed && level3Action.level === 3 && level3Action.requestKeyFrame
       && controller.keyFrameRequests === 1;
 
     // 等待关键帧期间：非关键帧必须被丢弃并计数，关键帧恢复正常入队
+    controller.enqueueEncodedFrame(buildCongestionTestFrame(9, 0), nowMs);
     controller.enqueueEncodedFrame(buildCongestionTestFrame(10, 0), nowMs);
     controller.enqueueEncodedFrame(buildCongestionTestFrame(11, FLAG_KEY_FRAME), nowMs);
     const dropOk = controller.droppedFrames === 6 && !controller.awaitingKeyFrame

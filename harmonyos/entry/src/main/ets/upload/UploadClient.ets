@@ -132,7 +132,8 @@ export function subscribeActiveUpload(deviceId: string, listener: ActiveUploadLi
 export function requestCancelActiveUpload(deviceId: string): boolean {
   const entry = activeUploadsByDevice.get(deviceId);
   if (entry !== undefined) {
-    if (!entry.control.cancelled) {
+    if (!entry.control.cancelled || entry.control.pauseOnly === true) {
+      entry.control.pauseOnly = false;
       entry.control.cancelled = true;
       entry.cancelling = true;
       entry.status = '正在取消上传并清理电脑端任务…';
@@ -142,6 +143,7 @@ export function requestCancelActiveUpload(deviceId: string): boolean {
   }
   const direct = directUploadControls.get(deviceId);
   if (direct !== undefined) {
+    direct.pauseOnly = false;
     direct.cancelled = true;
     return true;
   }
@@ -467,6 +469,7 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
   const ownedDirectControl = !isManagedCaller;
   controlChannelManager().beginActiveTransfer();
   if (context !== undefined) {
+    ensureUploadBgCancelHookRegistered();
     await beginTransferKeepAlive(context, '正在上传文件到电脑', draft.metadata.fileName);
   }
   try {

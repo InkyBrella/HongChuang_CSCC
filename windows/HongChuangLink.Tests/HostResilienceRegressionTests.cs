@@ -24,9 +24,11 @@ public sealed class HostResilienceRegressionTests
         await VerifyH8RecoverIsolatesLockedStagingEntriesWithoutDeletionAsync(cts.Token);
         await VerifyCompleteAsyncRollsBackOnPersistFailureAndEmitsNotificationOnRetryAsync(cts.Token);
         VerifyDeviceStoreRevokeRollsBackOnPersistFailure();
+        await VerifyUploadStoreDisposeReleasesDetachedPrimingHandleAsync(cts.Token);
+        await VerifySasAckReturns503AndQrApprovalStaysPendingOnPersistFailureAsync(cts.Token);
         await VerifyPersistentHostDoesNotExposeControlProbeAsync(cts.Token);
 
-        Console.WriteLine("PASS: Host resilience regressions (H6 detached priming, H7 MessageStore atomic persist/filter/SetAside, H8 Recover isolation, CompleteAsync/Revoke rollback, /m0/control-probe disabled).");
+        Console.WriteLine("PASS: Host resilience regressions (H6 detached priming & dispose wait, H7 MessageStore atomic persist/filter/SetAside, H8 Recover isolation, CompleteAsync/Revoke/SAS-503/QR rollback, /m0/control-probe disabled).");
     }
 
     private static async Task VerifyH6DetachedPrefixHashPrimingSurvivesRequestTimeoutAsync(CancellationToken ct)
@@ -100,11 +102,11 @@ public sealed class HostResilienceRegressionTests
             var seed = store.ReceiveFromDevice("dev-a", "手机A", "req-seed-0001", "text", "t", "seed");
             Assert.False(seed.Duplicate);
 
-            using (var exclusiveLock = new FileStream(msgPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            WithWriteBlockedFile(msgPath, () =>
             {
                 Assert.ThrowsAny<Exception>(() =>
                     store.ReceiveFromDevice("dev-a", "手机A", "req-fail-0001", "text", "t", "must not phantom dedupe"));
-            }
+            });
 
             // Retry after lock release: MUST NOT return phantom Duplicate==true and MUST persist cleanly.
             var retried = store.ReceiveFromDevice("dev-a", "手机A", "req-fail-0001", "text", "t", "must not phantom dedupe");
@@ -257,10 +259,10 @@ public sealed class HostResilienceRegressionTests
             Assert.True(store.RecordDevice("dev-rb-1", null, "手机1", "harmonyos", "127.0.0.1", "inst-1", spki, "huks_tee"));
             var devicesPath = Path.Combine(root, "devices.json");
 
-            using (var exclusiveLock = new FileStream(devicesPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            WithWriteBlockedFile(devicesPath, () =>
             {
                 Assert.ThrowsAny<Exception>(() => store.Revoke("dev-rb-1"));
-            }
+            });
 
             var surviving = store.GetDevice("dev-rb-1");
             Assert.NotNull(surviving);
@@ -310,6 +312,190 @@ public sealed class HostResilienceRegressionTests
 
     private static string NewRequestId() =>
         Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static async Task VerifyUploadStoreDisposeReleasesDetachedPrimingHandleAsync(CancellationToken ct)
+    {
+        var root = CreateTempDir("hcl-dispose-prime-");
+        try
+        {
+            var totalBytes = 2 * UploadStore.ChunkUnit;
+            var payload = new byte[totalBytes];
+            RandomNumberGenerator.Fill(payload);
+            var expectedSha = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+            string uploadId;
+
+            using (var beforeRestart = new UploadStore(root, commitIntervalChunks: 1))
+            {
+                var (created, _) = await beforeRestart.CreateAsync(NewRequestId(), "dispose-prime.bin",
+                    totalBytes, expectedSha, ct, "dev-dp");
+                uploadId = created.UploadId;
+                using var chunk0 = new MemoryStream(payload, 0, UploadStore.ChunkUnit, writable: false);
+                await beforeRestart.PutChunkAsync(uploadId, 0, UploadStore.ChunkUnit, chunk0, ct, ownerDeviceId: "dev-dp");
+            }
+
+            var slowFs = new SlowReadStorageFileSystem(PhysicalStorageFileSystem.Instance, delayPerReadMs: 300);
+            var restarted = new UploadStore(root, commitIntervalChunks: 1, fileSystem: slowFs);
+            using (var quickCancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(40)))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                {
+                    using var chunk1Attempt = new MemoryStream(payload, UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false);
+                    await restarted.PutChunkAsync(uploadId, UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+                        chunk1Attempt, quickCancel.Token, ownerDeviceId: "dev-dp");
+                });
+            }
+
+            // Dispose must cancel and wait for the detached priming reader to close data.part before returning.
+            restarted.Dispose();
+
+            // Immediate reopen and resume MUST succeed without any Windows FileShare.None sharing violation.
+            using var reopened = new UploadStore(root, commitIntervalChunks: 1);
+            using var chunk1Final = new MemoryStream(payload, UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false);
+            await reopened.PutChunkAsync(uploadId, UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+                chunk1Final, ct, ownerDeviceId: "dev-dp");
+            var completed = await reopened.CompleteAsync(uploadId, ct, "dev-dp");
+            Assert.Equal("completed", completed.State);
+        }
+        finally
+        {
+            TryDeleteDir(root);
+        }
+    }
+
+    private static async Task VerifySasAckReturns503AndQrApprovalStaysPendingOnPersistFailureAsync(CancellationToken ct)
+    {
+        var root = CreateTempDir("hcl-pair-503-");
+        var stateDir = Path.Combine(root, "state");
+        try
+        {
+            using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir);
+            using var devices = new DeviceStore(stateDir);
+            using var shares = new ShareStore();
+            using var seedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var seedSpki = Convert.ToBase64String(seedKey.ExportSubjectPublicKeyInfo());
+            Assert.True(devices.RecordDevice("seed-dev", null, "种子手机", "harmonyos", "127.0.0.1", "seed-inst", seedSpki, "huks_tee"));
+
+            var pairs = new PairRequestStore();
+            var pairing = new PairingSession { RequireOperatorApproval = true };
+            await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+            {
+                Identity = identity,
+                DeviceName = "配对503回滚宿主",
+                Devices = devices,
+                Pairing = pairing,
+                PairRequests = pairs,
+                Control = new ControlChannelHub(),
+                Shares = shares,
+                StorageRoot = root
+            });
+            await app.StartAsync(ct);
+            var origin = new Uri(app.Urls.Single());
+            using var handler = new HttpClientHandler
+            {
+                ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+            };
+            using var http = new HttpClient(handler);
+
+            // 1) SAS /ack when devices.json write is blocked MUST return 503 device_store_unavailable (not 500).
+            pairs.OpenPairingWindow();
+            using var cliKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var cliSpki = Convert.ToBase64String(cliKey.ExportSubjectPublicKeyInfo());
+            var np = RandomNumberGenerator.GetBytes(32);
+            var commitHex = Convert.ToHexString(SHA256.HashData(np)).ToLowerInvariant();
+            var npHex = Convert.ToHexString(np).ToLowerInvariant();
+
+            var createResp = await http.PostAsync(new Uri(origin, "/v1/pair/requests"),
+                new StringContent(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    clientName = "测试手机",
+                    platform = "harmonyos",
+                    clientInstanceId = "sas-503-inst",
+                    commit = commitHex,
+                    clientPublicKey = cliSpki,
+                    clientKeyTier = "huks_tee"
+                }), Encoding.UTF8, "application/json"), ct);
+            Assert.Equal(HttpStatusCode.Created, createResp.StatusCode);
+            using var createDoc = System.Text.Json.JsonDocument.Parse(await createResp.Content.ReadAsStringAsync(ct));
+            var requestId = createDoc.RootElement.GetProperty("requestId").GetString()!;
+            var pollToken = createDoc.RootElement.GetProperty("pollToken").GetString()!;
+
+            using var revealReq = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{requestId}/reveal"));
+            revealReq.Headers.Add("X-Pair-Token", pollToken);
+            revealReq.Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new { np = npHex }),
+                Encoding.UTF8, "application/json");
+            var revealResp = await http.SendAsync(revealReq, ct);
+            Assert.Equal(HttpStatusCode.OK, revealResp.StatusCode);
+            Assert.True(pairs.Approve(requestId));
+
+            var devicesPath = Path.Combine(stateDir, "devices.json");
+            WithWriteBlockedFile(devicesPath, () =>
+            {
+                using var ackReq = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{requestId}/ack"));
+                ackReq.Headers.Add("X-Pair-Token", pollToken);
+                var ackResp = http.SendAsync(ackReq, ct).GetAwaiter().GetResult();
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, ackResp.StatusCode);
+                var body = ackResp.Content.ReadAsStringAsync(ct).GetAwaiter().GetResult();
+                Assert.Contains("device_store_unavailable", body, StringComparison.Ordinal);
+            });
+
+            // 2) PairingSession two-phase approval rollback keeps redemption in "pending" (no phantom "approved").
+            var qrJson = pairing.Issue(origin.ToString().TrimEnd('/'), identity.CaDerBase64, identity.ServerPublicKeyPin);
+            Assert.NotNull(qrJson);
+            using var qrDoc = System.Text.Json.JsonDocument.Parse(qrJson!);
+            var inviteToken = qrDoc.RootElement.GetProperty("token").GetString()!;
+            var qrRedeem = pairing.BeginRedeem(inviteToken, "扫码手机", "qr-rb-inst", cliSpki, "127.0.0.1", "huks_tee");
+            Assert.NotNull(qrRedeem);
+            Assert.True(qrRedeem!.IsPendingApproval);
+            var begun = pairing.BeginApprovePending(qrRedeem.RedemptionId);
+            Assert.NotNull(begun);
+            WithWriteBlockedFile(devicesPath, () =>
+            {
+                Assert.ThrowsAny<Exception>(() => devices.RecordDevice(begun!.Value.DeviceId, begun.Value.Credential,
+                    begun.Value.ClientName, "harmonyos", begun.Value.RemoteIp, begun.Value.ClientInstanceId,
+                    begun.Value.ClientPublicKey, "huks_tee"));
+            });
+            pairing.CancelApprovePending(qrRedeem.RedemptionId);
+            var polled = pairing.PollRedemption(qrRedeem.RedemptionId, qrRedeem.PollToken);
+            Assert.Equal(200, polled.HttpStatus);
+            Assert.Equal("pending", polled.Status);
+            Assert.Null(devices.GetDevice(begun!.Value.DeviceId));
+            await app.StopAsync(ct);
+        }
+        finally
+        {
+            TryDeleteDir(root);
+        }
+    }
+
+    private static void WithWriteBlockedFile(string filePath, Action action)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var exclusiveLock = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            action();
+            return;
+        }
+
+        // On Linux/POSIX, FileShare.None advisory flock does not block rename(2). Replacing the target
+        // path with a directory causes File.Move(tmp, filePath, overwrite: true) to fail deterministically
+        // with EISDIR even when running as root inside CI containers.
+        var backupPath = filePath + ".bak-" + Guid.NewGuid().ToString("N");
+        File.Move(filePath, backupPath, overwrite: true);
+        Directory.CreateDirectory(filePath);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            if (Directory.Exists(filePath))
+            {
+                Directory.Delete(filePath, recursive: true);
+            }
+
+            File.Move(backupPath, filePath, overwrite: true);
+        }
+    }
 
     private static string CreateTempDir(string prefix)
     {

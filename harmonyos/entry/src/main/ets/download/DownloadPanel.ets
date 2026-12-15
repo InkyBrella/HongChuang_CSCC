@@ -282,6 +282,7 @@ export struct DownloadPanel {
         }
         if (directDir !== undefined) {
           existing.targetDirPath = directDir;
+          existing.partFilePath = undefined;
           await saveDownloadDraft(context, existing);
         }
       }

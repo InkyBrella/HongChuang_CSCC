@@ -151,7 +151,8 @@ export function requestCancelActiveDownload(deviceId: string): boolean {
   if (entry === undefined) {
     return false;
   }
-  if (!entry.control.cancelled) {
+  if (!entry.control.cancelled || entry.control.pauseOnly === true) {
+    entry.control.pauseOnly = false;
     entry.control.cancelled = true;
     entry.cancelling = true;
     entry.status = '正在取消下载…';
