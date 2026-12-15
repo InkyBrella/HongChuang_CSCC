@@ -548,8 +548,17 @@ public static class ProbeHost
             var clientKeyTier = pairs.GetClientKeyTier(requestId);
             var remoteIp = http.Connection.RemoteIpAddress?.ToString();
             var (ackOutcome, confirmedDeviceId) = pairs.Acknowledge(requestId, pollToken, candidateDeviceId =>
-                devices.RecordDevice(candidateDeviceId, null, name ?? "HarmonyOS 手机", "harmonyos",
-                    remoteIp, clientInstanceId, clientPublicKey, clientKeyTier));
+            {
+                try
+                {
+                    return devices.RecordDevice(candidateDeviceId, null, name ?? "HarmonyOS 手机", "harmonyos",
+                        remoteIp, clientInstanceId, clientPublicKey, clientKeyTier);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+                {
+                    return false;
+                }
+            });
 
             switch (ackOutcome)
             {

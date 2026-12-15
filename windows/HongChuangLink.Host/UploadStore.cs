@@ -1137,6 +1137,8 @@ public sealed class UploadStore : IDisposable
 
     /// <summary>
     /// 释放存储引擎持有的全部活动写入流、增量哈希实例与异步互斥锁（线程安全且幂等）。
+    /// 对已脱附的前缀哈希后台读取任务先发取消信号并在锁外有限等待其释放 data.part 只读句柄，
+    /// 避免重启或切换网卡立即重建 UploadStore 时触发 Windows 文件共享冲突。
     /// </summary>
     public void Dispose()
     {
@@ -1145,12 +1147,18 @@ public sealed class UploadStore : IDisposable
             return;
         }
 
+        var detachedPriming = new List<(Task<IncrementalHash>? Task, CancellationTokenSource? Cts)>();
         _gate.Wait();
         try
         {
             _disposed = true;
             foreach (var record in _byId.Values)
             {
+                if (record.PrimingHashTask is not null)
+                {
+                    detachedPriming.Add(DetachPrimingForAwaitLocked(record));
+                }
+
                 CloseRuntimeResources(record);
             }
         }
@@ -1158,6 +1166,62 @@ public sealed class UploadStore : IDisposable
         {
             _gate.Release();
             _gate.Dispose();
+        }
+
+        foreach (var (primingTask, primingCts) in detachedPriming)
+        {
+            var finished = false;
+            try
+            {
+                if (primingTask is not null)
+                {
+                    finished = primingTask.Wait(TimeSpan.FromSeconds(2));
+                    if (finished && primingTask.IsCompletedSuccessfully)
+                    {
+                        primingTask.Result.Dispose();
+                    }
+                    else if (!finished)
+                    {
+                        var danglingCts = primingCts;
+                        _ = primingTask.ContinueWith(completed =>
+                        {
+                            if (completed.IsCompletedSuccessfully)
+                            {
+                                completed.Result.Dispose();
+                            }
+                            else
+                            {
+                                _ = completed.Exception;
+                            }
+
+                            try
+                            {
+                                danglingCts?.Dispose();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }, TaskScheduler.Default);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                finished = true;
+            }
+            finally
+            {
+                if (finished || primingTask is null)
+                {
+                    try
+                    {
+                        primingCts?.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
         }
     }
 

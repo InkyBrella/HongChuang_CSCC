@@ -230,7 +230,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
                 return null;
             }
 
-            if (_clock.GetUtcNow() >= entry.ExpiresAtUtc)
+            if (!entry.Approving && _clock.GetUtcNow() >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
                 return null;
@@ -238,6 +238,78 @@ public sealed class PairingSession(TimeProvider? clock = null)
 
             return new PendingQrApprovalInfo(entry.RedemptionId, entry.DeviceId, entry.ClientName, entry.RemoteIp,
                 entry.ExpiresAtUtc);
+        }
+    }
+
+    /// <summary>
+    /// 两阶段提交入口（阶段一）：校验待确认配对请求有效且未过期，置位 Approving 防止并发重复批准或中途被拒绝，
+    /// 但暂保持状态为 pending，待调用方先完成 DeviceStore 持久化落盘后再调用 CompleteApprovePending 对外放行 approved。
+    /// </summary>
+    public (string DeviceId, string? Credential, string ClientName, string? ClientInstanceId, string? ClientPublicKey,
+        string RemoteIp)? BeginApprovePending(string? redemptionId)
+    {
+        lock (_gate)
+        {
+            var entry = _pendingApproval;
+            if (entry is null || entry.Approving ||
+                !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
+                !string.Equals(entry.Status, StatusPending, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            if (!entry.Approving && _clock.GetUtcNow() >= entry.ExpiresAtUtc)
+            {
+                entry.Status = StatusExpired;
+                return null;
+            }
+
+            entry.Approving = true;
+            return (entry.DeviceId, entry.Credential, entry.ClientName, entry.ClientInstanceId, entry.ClientPublicKey,
+                entry.RemoteIp);
+        }
+    }
+
+    /// <summary>
+    /// 两阶段提交入口（阶段二·成功）：DeviceStore 落盘成功后将状态正式跃迁为 approved 并向轮询手机放行。
+    /// </summary>
+    public bool CompleteApprovePending(string? redemptionId)
+    {
+        lock (_gate)
+        {
+            var entry = _pendingApproval;
+            if (entry is null || !entry.Approving ||
+                !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
+                !string.Equals(entry.Status, StatusPending, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            entry.Approving = false;
+            entry.Status = StatusApproved;
+            _hasPairedDevice = true;
+            if (entry.Credential is not null)
+            {
+                _credentialHash = Hash(entry.Credential);
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 两阶段提交入口（阶段二·回滚）：当 DeviceStore 落盘失败时清除 Approving 标志，保持 pending 状态避免手机收到假批准。
+    /// </summary>
+    public void CancelApprovePending(string? redemptionId)
+    {
+        lock (_gate)
+        {
+            var entry = _pendingApproval;
+            if (entry is not null && entry.Approving &&
+                string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal))
+            {
+                entry.Approving = false;
+            }
         }
     }
 
@@ -250,13 +322,14 @@ public sealed class PairingSession(TimeProvider? clock = null)
         lock (_gate)
         {
             var entry = _pendingApproval;
-            if (entry is null || !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
+            if (entry is null || entry.Approving ||
+                !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
                 !string.Equals(entry.Status, StatusPending, StringComparison.Ordinal))
             {
                 return null;
             }
 
-            if (_clock.GetUtcNow() >= entry.ExpiresAtUtc)
+            if (!entry.Approving && _clock.GetUtcNow() >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
                 return null;
@@ -282,7 +355,8 @@ public sealed class PairingSession(TimeProvider? clock = null)
         lock (_gate)
         {
             var entry = _pendingApproval;
-            if (entry is null || !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
+            if (entry is null || entry.Approving ||
+                !string.Equals(entry.RedemptionId, redemptionId, StringComparison.Ordinal) ||
                 !string.Equals(entry.Status, StatusPending, StringComparison.Ordinal))
             {
                 return false;
@@ -329,7 +403,8 @@ public sealed class PairingSession(TimeProvider? clock = null)
                 return (403, "forbidden", null, null);
             }
 
-            if (string.Equals(entry.Status, StatusPending, StringComparison.Ordinal) &&
+            if (!entry.Approving &&
+                string.Equals(entry.Status, StatusPending, StringComparison.Ordinal) &&
                 _clock.GetUtcNow() >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
@@ -361,6 +436,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
         public required string RemoteIp { get; init; }
         public required DateTimeOffset ExpiresAtUtc { get; init; }
         public required string Status { get; set; }
+        public bool Approving { get; set; }
     }
 
     private static string NewSecret(int size) => Convert.ToBase64String(RandomNumberGenerator.GetBytes(size))
