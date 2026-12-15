@@ -212,9 +212,16 @@ export async function captureIncomingShareWant(want: Want): Promise<void> {
   }
 
   if (extracted !== undefined) {
-    pendingShare = extracted;
-    for (let index = 0; index < shareListeners.length; index++) {
-      shareListeners[index](extracted);
+    if (shareListeners.length > 0) {
+      // 热启动场景：页面监听器已就绪，直接单次投递并清空 pendingShare，防止紧随的 onForeground 重复消费。
+      pendingShare = undefined;
+      const snapshot: IncomingShareListener[] = shareListeners.slice();
+      for (let index = 0; index < snapshot.length; index++) {
+        snapshot[index](extracted);
+      }
+    } else {
+      // 冷启动场景：页面尚未挂载监听器，暂存至 pendingShare 等待首页 aboutToAppear 主动消费一次。
+      pendingShare = extracted;
     }
   }
 }
