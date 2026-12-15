@@ -17,6 +17,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { loadStoredPairingByDevice, setPairingFilesDir, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
+import { closeAllTrustedSessions, evictTrustedSession } from '../pairing/TrustedDeviceSession';
 import {
   acquireWsTicket,
   AuthUnauthorizedError,
@@ -191,6 +192,7 @@ class ControlConnection {
   closed: boolean = false;
   lastInboundMs: number = Date.now();
   expectedPin: string = '';
+  pairingSnapshot: StoredPairing | undefined = undefined;
   clientNonce: Uint8Array = new Uint8Array(0);
   serverNonce: Uint8Array = new Uint8Array(0);
   authenticated: boolean = false;
@@ -400,6 +402,7 @@ export class ControlChannelManager {
       const connection = new ControlConnection(deviceId, ws);
       connection.deviceName = 'Windows 电脑';
       connection.expectedPin = pairing.pin;
+      connection.pairingSnapshot = pairing;
       connection.clientNonce = ticketGrant.clientNonce;
       connection.serverNonce = ticketGrant.serverNonce;
       connection.isAutoConnect = isAuto;
@@ -620,8 +623,12 @@ export class ControlChannelManager {
       }
       this.manuallyDisconnected.delete(deviceId);
       this.recentEventIdsByDevice.delete(deviceId);
+      invalidateSessionToken(deviceId);
       const targetConn = this.connections.get(deviceId);
       if (targetConn !== undefined) {
+        if (targetConn.pairingSnapshot !== undefined) {
+          evictTrustedSession(targetConn.pairingSnapshot);
+        }
         this.teardown(targetConn, true, true);
         targetConn.socket.close({ code: 1000, reason: 'revoked' }).catch(() => {
         });
@@ -642,6 +649,9 @@ export class ControlChannelManager {
       this.manuallyDisconnected.add(deviceId);
       const targetConn = this.connections.get(deviceId);
       if (targetConn !== undefined) {
+        if (targetConn.pairingSnapshot !== undefined) {
+          evictTrustedSession(targetConn.pairingSnapshot);
+        }
         this.teardown(targetConn);
         targetConn.socket.close({ code: 1000, reason: 'peer disconnect' }).catch(() => {
         });
@@ -993,8 +1003,19 @@ export class ControlChannelManager {
     }
     const connection = this.connections.get(deviceId);
     if (connection === undefined) {
+      if (markManual && deviceId.length > 0) {
+        loadStoredPairingByDevice(deviceId).then((pairing: StoredPairing | undefined) => {
+          if (pairing !== undefined && this.manuallyDisconnected.has(deviceId)) {
+            evictTrustedSession(pairing);
+          }
+        }).catch(() => {
+        });
+      }
       this.notifyOnline(deviceId, false);
       return;
+    }
+    if (connection.pairingSnapshot !== undefined) {
+      evictTrustedSession(connection.pairingSnapshot);
     }
     this.teardown(connection, suppressTransition, true);
     connection.socket.close({ code: 1000, reason: 'client disconnect' }).catch(() => {
@@ -1009,6 +1030,7 @@ export class ControlChannelManager {
     for (let index = 0; index < ids.length; index++) {
       this.disconnectComputer(ids[index], false);
     }
+    closeAllTrustedSessions();
     this.manualConnections.clear();
   }
 
