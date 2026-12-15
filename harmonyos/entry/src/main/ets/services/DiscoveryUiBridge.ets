@@ -6,15 +6,20 @@
  * 安全边界：仅暴露经过校验的操作结果，端点变更与删除均走底层认证流程。
  */
 import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import {
+  isAutoCopyForegroundTextLoaded,
   loadAutoConnectMode,
+  loadAutoCopyForegroundText,
   loadAutoScanEnabled,
   loadOrCreateClientInstanceId,
   loadPairedComputerRecords,
   PairedComputerRecord,
+  peekAutoCopyForegroundText,
   removePairedComputerRecord,
   saveAutoConnectMode,
+  saveAutoCopyForegroundText,
   saveAutoScanEnabled,
   setDefaultPairedComputer
 } from '../discovery/DeviceSettingsStore';
@@ -40,6 +45,7 @@ import { ClockSyncSnapshot, ConnectOutcome, ControlOfferNotice, controlChannelMa
 import { InboundComputerMessage, resetDeviceEventSync, subscribeInboundMessages } from '../messages/MessageClient';
 import { loadPairingSummary, loadStoredPairingByDevice, removeStoredPairingByDevice } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
+import { isAbilityInBackground } from './BackgroundTransferService';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
 
@@ -110,6 +116,7 @@ let controlEventsBound: boolean = false;
 const connectionNoticeListeners: ConnectionNoticeCallback[] = [];
 let connectionTransitionsBound: boolean = false;
 let connectionRevokedBound: boolean = false;
+let cachedAppContext: common.Context | undefined = undefined;
 
 function ensureWakeHandlerBound(): void {
   setConnectWakeHandler((serverId: string, address: string, httpsPort: number) => {
@@ -228,6 +235,7 @@ async function resolveHostInfo(target: NearbyComputerItem): Promise<DiscoverHost
 }
 
 export async function loadDiscoveryPreferences(context: common.Context): Promise<DiscoveryPreferences> {
+  cachedAppContext = context;
   try {
     const autoScanEnabled = await loadAutoScanEnabled(context);
     const mode = await loadAutoConnectMode(context);
@@ -251,6 +259,7 @@ export async function saveDiscoveryPreferences(context: common.Context,
 }
 
 export async function syncDiscoveryResponder(context: common.Context): Promise<void> {
+  cachedAppContext = context;
   ensureWakeHandlerBound();
   let autoScanEnabled = true;
   try {
@@ -729,7 +738,54 @@ export function suspendControlForBackground(): void {
 }
 
 export async function resumeControlOnForeground(context: common.Context): Promise<void> {
+  cachedAppContext = context;
+  loadAutoCopyForegroundText(context).catch(() => {
+  });
   await controlChannelManager().resumeOnForeground(context);
+}
+
+export async function loadForegroundAutoCopySetting(context: common.Context): Promise<boolean> {
+  cachedAppContext = context;
+  try {
+    return await loadAutoCopyForegroundText(context);
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function saveForegroundAutoCopySetting(context: common.Context, enabled: boolean): Promise<void> {
+  cachedAppContext = context;
+  await saveAutoCopyForegroundText(context, enabled);
+}
+
+async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealtime: boolean): Promise<void> {
+  const kindLabel: string = msg.kind === 'link' ? '链接' : '文本';
+  const preview: string = msg.content.replace(/\s+/g, ' ').trim().substring(0, 36);
+  let copied: boolean = false;
+  if (isRealtime && !isAbilityInBackground() && msg.content.length > 0) {
+    let autoCopy: boolean = peekAutoCopyForegroundText();
+    if (!isAutoCopyForegroundTextLoaded() && cachedAppContext !== undefined) {
+      try {
+        autoCopy = await loadAutoCopyForegroundText(cachedAppContext);
+      } catch (_) {
+        autoCopy = false;
+      }
+    }
+    if (autoCopy && !isAbilityInBackground()) {
+      try {
+        const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, msg.content);
+        await pasteboard.getSystemPasteboard().setData(pasteData);
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+    }
+  }
+  if (copied) {
+    dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '（已复制到剪贴板）：' + preview);
+  } else {
+    dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '：' + preview);
+  }
 }
 
 export function subscribeControlEvents(onStateChanged: () => void): void {
@@ -741,11 +797,10 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
     return;
   }
   controlEventsBound = true;
-  subscribeInboundMessages((msg: InboundComputerMessage) => {
-    const preview = msg.content.replace(/\s+/g, ' ').trim().substring(0, 36);
-    dispatchConnectionNotice('online_manual',
-      '电脑发来' + (msg.kind === 'link' ? '链接' : '文本') + '：' + preview);
+  subscribeInboundMessages((msg: InboundComputerMessage, isRealtime: boolean) => {
     notifyControlEvents();
+    handleInboundMessageArrival(msg, isRealtime).catch(() => {
+    });
   });
   const manager = controlChannelManager();
   manager.onOnlineChanged((_deviceId: string, _online: boolean) => {

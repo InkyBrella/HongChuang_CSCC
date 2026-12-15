@@ -88,7 +88,7 @@ export interface SendMessageOutcome {
 }
 
 /** 已收消息监听器。 */
-export type InboundMessageListener = (msg: InboundComputerMessage) => void;
+export type InboundMessageListener = (msg: InboundComputerMessage, isRealtime: boolean) => void;
 
 /** 待发队列变化监听器。 */
 export type MessageQueueListener = () => void;
@@ -241,10 +241,10 @@ async function getMessageStore(context: common.Context): Promise<preferences.Pre
  *
  * @param msg 新收到的电脑消息
  */
-function notifyInboundListeners(msg: InboundComputerMessage): void {
+function notifyInboundListeners(msg: InboundComputerMessage, isRealtime: boolean): void {
   for (let i = 0; i < inboundListeners.length; i++) {
     try {
-      inboundListeners[i](msg);
+      inboundListeners[i](msg, isRealtime);
     } catch (_) {
     }
   }
@@ -764,7 +764,7 @@ export async function clearPendingMessages(context: common.Context, deviceId: st
  * @returns 是否为新消息（重复消息返回 false）
  */
 export async function recordInboundComputerMessage(context: common.Context,
-  msg: InboundComputerMessage): Promise<boolean> {
+  msg: InboundComputerMessage, isRealtime: boolean = false): Promise<boolean> {
   const isNew: boolean = await runMessageStoreExclusive<boolean>(async (): Promise<boolean> => {
     const messages = await readInboundMessages(context);
     for (let i = 0; i < messages.length; i++) {
@@ -782,7 +782,7 @@ export async function recordInboundComputerMessage(context: common.Context,
     return true;
   });
   if (isNew) {
-    notifyInboundListeners(msg);
+    notifyInboundListeners(msg, isRealtime);
     notifyQueueChanged();
   }
   return isNew;

@@ -773,12 +773,13 @@ export class ControlChannelManager {
     const eventSeq: number = typeof frame.seq === 'number' ? frame.seq : 0;
     await this.enqueueDeviceInboundWork(deviceId, async () => {
       await this.processServerEvent(context, deviceId, frame.type, eventId, eventSeq,
-        this.mergeFramePayload(frame));
+        this.mergeFramePayload(frame), true);
     });
   }
 
   private async processServerEvent(context: common.Context, deviceId: string, eventType: string,
-    eventId: string, eventSeq: number, payload: ControlEventPayload): Promise<void> {
+    eventId: string, eventSeq: number, payload: ControlEventPayload,
+    isRealtime: boolean = false): Promise<void> {
     const messageId: string = typeof payload.messageId === 'string' ? payload.messageId : '';
     if (eventId.length > 0) {
       const memory: string[] | undefined = this.recentEventIdsByDevice.get(deviceId);
@@ -795,7 +796,7 @@ export class ControlChannelManager {
     if (eventType === 'offer_changed') {
       this.handleOfferChangedFrame(deviceId, payload);
     } else if (eventType === 'message.new') {
-      await this.handleMessageNewEvent(context, deviceId, payload, eventSeq);
+      await this.handleMessageNewEvent(context, deviceId, payload, eventSeq, isRealtime);
     }
     if (eventId.length > 0) {
       await markEventIdSeen(context, deviceId, eventId);
@@ -808,7 +809,7 @@ export class ControlChannelManager {
   }
 
   private async handleMessageNewEvent(context: common.Context, deviceId: string,
-    payload: ControlEventPayload, eventSeq: number): Promise<void> {
+    payload: ControlEventPayload, eventSeq: number, isRealtime: boolean = false): Promise<void> {
     const messageId: string = typeof payload.messageId === 'string' ? payload.messageId : '';
     const content: string = typeof payload.content === 'string' ? payload.content : '';
     if (messageId.length === 0 || content.length === 0) {
@@ -831,7 +832,7 @@ export class ControlChannelManager {
       createdAtMs: createdAtMs,
       seq: eventSeq
     };
-    await recordInboundComputerMessage(context, msg);
+    await recordInboundComputerMessage(context, msg, isRealtime);
   }
 
   private sendMessageAck(deviceId: string, messageId: string, eventSeq: number): void {
