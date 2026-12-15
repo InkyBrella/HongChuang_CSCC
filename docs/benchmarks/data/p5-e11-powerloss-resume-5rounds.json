@@ -1,34 +1,57 @@
 {
-  "experiment": "E11-PowerLossCheckpointRollbackAndResume",
+  "experiment": "E11-ProcessKillCheckpointRollbackAndResume",
+  "crashInjectionMethod": "os_process_kill_terminate_process_without_dispose",
   "environment": {
-    "osDescription": "Microsoft Windows 10.0.22631",
+    "osDescription": "Microsoft Windows 10.0.26300",
     "frameworkDescription": ".NET 10.0.16",
     "processArchitecture": "X64",
-    "processorCount": 16,
-    "measuredAtUtc": "2026-12-14T19:18:32.0756989+00:00"
+    "processorCount": 32,
+    "measuredAtUtc": "2026-12-15T17:08:43.5680148+00:00"
   },
   "rounds": 5,
   "payloadBytes": 12582912,
   "commitIntervalChunks": 4,
   "chunksWrittenBeforeCrash": 7,
   "durableCheckpointBytes": 4194304,
+  "preRecoverPartBytesPerRound": [
+    7340032,
+    7340032,
+    7340032,
+    7340032,
+    7340032
+  ],
+  "postRecoverPartBytesPerRound": [
+    4194304,
+    4194304,
+    4194304,
+    4194304,
+    4194304
+  ],
+  "killedChildProcessIds": [
+    76332,
+    74484,
+    46096,
+    67360,
+    3488
+  ],
+  "verifiedRounds": 5,
   "sha256VerifiedAllRounds": true,
   "storeRecoverElapsedMs": {
     "rounds": 5,
-    "mean": 2.057,
-    "stdDev": 0.354,
-    "p50": 1.967,
-    "p95": 2.525,
-    "min": 1.744,
-    "max": 2.612
+    "mean": 5.171,
+    "stdDev": 2.111,
+    "p50": 4.177,
+    "p95": 8.085,
+    "min": 3.814,
+    "max": 8.868
   },
   "resumeRemaining8MiBAndVerifyElapsedMs": {
     "rounds": 5,
-    "mean": 60.887,
-    "stdDev": 5.91,
-    "p50": 62.844,
-    "p95": 65.102,
-    "min": 50.588,
-    "max": 65.436
+    "mean": 59.702,
+    "stdDev": 6.607,
+    "p50": 55.885,
+    "p95": 68.741,
+    "min": 55.18,
+    "max": 70.548
   }
 }

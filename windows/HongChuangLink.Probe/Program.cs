@@ -66,6 +66,11 @@ if (args.Length > 0 && args[0] == "--run-benchmarks")
     return await RunBenchmarkSuiteCliAsync(args);
 }
 
+if (args.Length > 0 && args[0] == "--e11-crash-worker")
+{
+    return await RunE11CrashWorkerCliAsync(args);
+}
+
 // 默认 M0 探针宿主模式：校验单播 IPv4 监听地址与可选的证书 SAN IP（用于验证客户端 IP SAN 不匹配拒绝行为），
 // 现场生成临时自签名 CA 与服务端证书并启动 HTTPS/WSS 端点。
 if (args.Length is not (4 or 6) ||
@@ -830,13 +835,14 @@ static void PrintUsage() => Console.WriteLine(
     "  HongChuangLink.Probe --virtual-phone upload --state <state.json> --file <path>\n" +
     "  HongChuangLink.Probe --virtual-phone download-offer --state <state.json> --out <path>\n" +
     "  HongChuangLink.Probe --virtual-phone stream-replay --state <state.json> --h264 <file.h264> [--fps <n>] [--bandwidth-kbps <n>] [--ack-window true|false] [--max-frames <n>] [--json <out.json>]\n" +
-    "  HongChuangLink.Probe --run-benchmarks --out <dir> [--rounds <n>]");
+    "  HongChuangLink.Probe --run-benchmarks --out <dir> [--rounds <n>] [--only <e1,e2,...>]");
 
 // 运行全套可单机复现的多轮性能、崩溃一致性与弱网拥塞流控基准采集套件。
 static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
 {
     string? outDir = null;
     var rounds = 5;
+    HashSet<string>? only = null;
     for (var i = 1; i < args.Length; i++)
     {
         switch (args[i])
@@ -847,6 +853,12 @@ static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
             case "--rounds" when i + 1 < args.Length && int.TryParse(args[i + 1], out var r) && r > 0:
                 rounds = r;
                 i++;
+                break;
+            case "--only" when i + 1 < args.Length:
+                only = args[++i]
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(s => s.ToLowerInvariant())
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 break;
             default:
                 Console.Error.WriteLine($"Unrecognized option: {args[i]}");
@@ -861,7 +873,48 @@ static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
         return 2;
     }
 
-    return await BenchmarkSuiteRunner.RunAllAsync(outDir, rounds);
+    return await BenchmarkSuiteRunner.RunAllAsync(outDir, rounds, only: only);
+}
+
+// E11 崩溃注入子进程内部入口：写入指定分块后保持句柄打开并阻塞等待父进程强制终止。
+static async Task<int> RunE11CrashWorkerCliAsync(string[] args)
+{
+    string? root = null;
+    var totalChunks = 12;
+    var commitInterval = 4;
+    var chunksBeforeCrash = 7;
+    for (var i = 1; i < args.Length; i++)
+    {
+        switch (args[i])
+        {
+            case "--root" when i + 1 < args.Length:
+                root = args[++i];
+                break;
+            case "--total-chunks" when i + 1 < args.Length && int.TryParse(args[i + 1], out var tc) && tc > 0:
+                totalChunks = tc;
+                i++;
+                break;
+            case "--commit-interval" when i + 1 < args.Length && int.TryParse(args[i + 1], out var ci) && ci > 0:
+                commitInterval = ci;
+                i++;
+                break;
+            case "--chunks-before-crash" when i + 1 < args.Length && int.TryParse(args[i + 1], out var cb) && cb > 0:
+                chunksBeforeCrash = cb;
+                i++;
+                break;
+            default:
+                Console.Error.WriteLine($"Unrecognized --e11-crash-worker option: {args[i]}");
+                return 2;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(root) || chunksBeforeCrash > totalChunks)
+    {
+        Console.Error.WriteLine("Invalid --e11-crash-worker arguments.");
+        return 2;
+    }
+
+    return await BenchmarkSuiteRunner.RunE11CrashWorkerAsync(root, totalChunks, commitInterval, chunksBeforeCrash, CancellationToken.None);
 }
 
 static JsonSerializerOptions CreateJsonOptions() => new(JsonSerializerDefaults.Web);
