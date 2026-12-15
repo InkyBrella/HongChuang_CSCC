@@ -43,7 +43,10 @@ const autoConnectKey = 'auto-connect-mode-v1';
 const pairedComputersKey = 'paired-computers-json-v1';
 const maxRecordsJsonLength = 60000;
 const clientInstanceIdKey = 'local-client-instance-id-v1';
+const autoCopyForegroundTextKey = 'auto-copy-foreground-text-v1';
 let cachedClientInstanceId: string = '';
+let cachedAutoCopyForegroundText: boolean = false;
+let cachedAutoCopyLoaded: boolean = false;
 let storeMutex: Promise<void> = Promise.resolve();
 
 function runExclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -147,6 +150,31 @@ export async function saveAutoConnectMode(context: common.Context, mode: AutoCon
   const store = await openStore(context);
   await store.put(autoConnectKey, normalizeMode(mode));
   await store.flush();
+}
+
+export async function loadAutoCopyForegroundText(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(autoCopyForegroundTextKey, false);
+  const enabled: boolean = value === true;
+  cachedAutoCopyForegroundText = enabled;
+  cachedAutoCopyLoaded = true;
+  return enabled;
+}
+
+export async function saveAutoCopyForegroundText(context: common.Context, enabled: boolean): Promise<void> {
+  const store = await openStore(context);
+  await store.put(autoCopyForegroundTextKey, enabled);
+  await store.flush();
+  cachedAutoCopyForegroundText = enabled;
+  cachedAutoCopyLoaded = true;
+}
+
+export function peekAutoCopyForegroundText(): boolean {
+  return cachedAutoCopyForegroundText;
+}
+
+export function isAutoCopyForegroundTextLoaded(): boolean {
+  return cachedAutoCopyLoaded;
 }
 
 function randomHex32(): string {

@@ -7,7 +7,9 @@ import { InboundComputerMessage } from '../messages/MessageClient';
 import {
   AutoConnectMode,
   loadDiscoveryPreferences,
-  saveDiscoveryPreferences
+  loadForegroundAutoCopySetting,
+  saveDiscoveryPreferences,
+  saveForegroundAutoCopySetting
 } from '../services/DiscoveryUiBridge';
 
 function formatInboundTime(ms: number): string {
@@ -217,7 +219,11 @@ export struct SettingsPrivacyView {
   @State private discoveryFailed: boolean = false;
   @State private savingPreferences: boolean = false;
   @State private devSectionExpanded: boolean = false;
+  @State private autoCopyForegroundText: boolean = false;
+  @State private autoCopyStatus: string = '';
+  @State private autoCopyFailed: boolean = false;
   private discoveryStatusTimer: number = -1;
+  private autoCopyStatusTimer: number = -1;
 
   aboutToAppear(): void {
     this.autoConnectOptions = createAutoConnectOptions();
@@ -226,12 +232,20 @@ export struct SettingsPrivacyView {
 
   aboutToDisappear(): void {
     this.clearDiscoveryStatusTimer();
+    this.clearAutoCopyStatusTimer();
   }
 
   private clearDiscoveryStatusTimer(): void {
     if (this.discoveryStatusTimer >= 0) {
       clearTimeout(this.discoveryStatusTimer);
       this.discoveryStatusTimer = -1;
+    }
+  }
+
+  private clearAutoCopyStatusTimer(): void {
+    if (this.autoCopyStatusTimer >= 0) {
+      clearTimeout(this.autoCopyStatusTimer);
+      this.autoCopyStatusTimer = -1;
     }
   }
 
@@ -247,6 +261,27 @@ export struct SettingsPrivacyView {
     const prefs = await loadDiscoveryPreferences(context);
     this.autoScanEnabled = prefs.autoScanEnabled;
     this.autoConnectMode = prefs.autoConnectMode;
+    this.autoCopyForegroundText = await loadForegroundAutoCopySetting(context);
+  }
+
+  private async persistAutoCopy(enabled: boolean): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await saveForegroundAutoCopySetting(context, enabled);
+      this.autoCopyStatus = enabled ? '已开启前台收到电脑文本自动复制到剪贴板。' : '已关闭前台收到电脑文本自动复制到剪贴板。';
+      this.autoCopyFailed = false;
+    } catch (_) {
+      this.autoCopyStatus = '保存剪贴板设置失败，请稍后重试。';
+      this.autoCopyFailed = true;
+    }
+    this.clearAutoCopyStatusTimer();
+    this.autoCopyStatusTimer = setTimeout(() => {
+      this.autoCopyStatus = '';
+      this.autoCopyStatusTimer = -1;
+    }, 3500);
   }
 
   private async persist(autoScanEnabled: boolean, mode: string): Promise<void> {
@@ -368,8 +403,45 @@ export struct SettingsPrivacyView {
       .backgroundColor('#F7F8FA')
       .alignItems(HorizontalAlign.Start)
 
+      Column({ space: 10 }) {
+        Text('消息与剪贴板').fontSize(14).fontColor('#666666').width('100%')
+        Row() {
+          Column({ space: 2 }) {
+            Text('前台收到电脑文本自动复制到剪贴板').fontSize(14).fontColor('#333333').width('100%')
+            Text('开启后，应用处于前台时收到电脑发来的文本或链接将自动写入系统剪贴板。')
+              .fontSize(11)
+              .fontColor('#999999')
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoCopyForegroundText })
+            .id('auto-copy-foreground-toggle')
+            .onChange((isOn: boolean) => {
+              if (this.autoCopyForegroundText === isOn) {
+                return;
+              }
+              this.autoCopyForegroundText = isOn;
+              this.persistAutoCopy(isOn);
+            })
+        }
+        .width('100%')
+        if (this.autoCopyStatus.length > 0) {
+          Text(this.autoCopyStatus)
+            .id('auto-copy-settings-status')
+            .fontSize(11)
+            .fontColor(this.autoCopyFailed ? '#D93026' : '#999999')
+            .width('100%')
+        }
+      }
+      .width('100%')
+      .padding(12)
+      .borderRadius(8)
+      .backgroundColor('#F7F8FA')
+      .alignItems(HorizontalAlign.Start)
+
       Text('隐私说明').fontSize(14).fontColor('#666666').width('100%')
-      Text('本应用仅在局域网内传输数据，剪贴板读取需你主动点击粘贴按钮触发；不收集、不上传任何内容。')
+      Text('本应用仅在局域网内传输数据；剪贴板读取需你主动点击粘贴按钮触发，自动写入剪贴板默认关闭且仅在你开启开关并处于前台时生效；不收集、不上传任何内容。')
         .fontSize(12)
         .fontColor('#999999')
         .width('100%')
