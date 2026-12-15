@@ -64,4 +64,4 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 ---
 
-本文档采用 [CC BY-SA 4.0](../LICENSE-docs) 许可协议授权。
+本文档采用 [CC BY-SA 4.0](LICENSE-docs) 许可协议授权。
