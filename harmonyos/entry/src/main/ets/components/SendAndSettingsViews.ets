@@ -356,7 +356,7 @@ export struct SettingsPrivacyView {
 
         Text(this.discoveryStatus.length > 0
           ? this.discoveryStatus
-          : '仅默认设备：仅当默认电脑在线时自动连接。')
+          : '仅默认连接设备：仅当默认连接设备在线时自动连接。')
           .id('discovery-settings-status')
           .fontSize(11)
           .fontColor(this.discoveryFailed ? '#D93026' : '#999999')
