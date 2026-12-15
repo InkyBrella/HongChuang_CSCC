@@ -524,7 +524,7 @@ export struct DevicesTabView {
             .borderRadius(4)
         }
         if (item.isDefault) {
-          Text('★ 默认电脑')
+          Text('★ 默认连接设备')
             .fontSize(11)
             .fontColor('#8A5A00')
             .backgroundColor('#FFF4D6')
@@ -553,7 +553,7 @@ export struct DevicesTabView {
 
       Flex({ wrap: FlexWrap.Wrap }) {
         if (this.pairedComputers.length > 1 && !item.isDefault) {
-          Button('设为默认')
+          Button('设为默认连接设备')
             .id(`paired-default-${item.deviceId}`)
             .fontSize(12)
             .height(30)

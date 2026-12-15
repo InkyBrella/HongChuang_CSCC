@@ -28,7 +28,7 @@ export interface AutoConnectOption {
 export function createAutoConnectOptions(): AutoConnectOption[] {
   return [
     { mode: 'never', label: '从不自动连接' },
-    { mode: 'defaultOnly', label: '仅默认设备' },
+    { mode: 'defaultOnly', label: '仅默认连接设备' },
     { mode: 'allPaired', label: '所有已配对设备' }
   ];
 }

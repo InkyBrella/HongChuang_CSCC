@@ -601,19 +601,19 @@ export function cancelOutgoingRequest(state: OutgoingPairRequestState): Outgoing
 export async function setDefaultComputer(context: common.Context,
   deviceId: string): Promise<DiscoveryActionResult> {
   if (deviceId.length === 0) {
-    return { success: false, statusText: '未找到要设为默认的电脑。', isError: true };
+    return { success: false, statusText: '未找到要设为默认连接设备的电脑。', isError: true };
   }
   let applied = false;
   try {
     applied = await setDefaultPairedComputer(context, deviceId);
   } catch (_) {
-    return { success: false, statusText: '保存默认电脑失败，请稍后重试。', isError: true };
+    return { success: false, statusText: '保存默认连接设备失败，请稍后重试。', isError: true };
   }
   if (!applied) {
-    return { success: false, statusText: '未找到该电脑的配对记录，无法设为默认。', isError: true };
+    return { success: false, statusText: '未找到该电脑的配对记录，无法设为默认连接设备。', isError: true };
   }
   await controlChannelManager().applyAutoConnectPolicy(context);
-  return { success: true, statusText: '已将这台电脑设为默认电脑。', isError: false };
+  return { success: true, statusText: '已将这台电脑设为默认连接设备。', isError: false };
 }
 
 export async function removePairedComputer(context: common.Context,

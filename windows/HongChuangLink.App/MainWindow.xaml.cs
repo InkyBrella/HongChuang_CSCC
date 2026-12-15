@@ -90,7 +90,7 @@ public sealed partial class MainWindow : Window
         AutoConnectModeComboBox.ItemsSource = new[]
         {
             "从不自动连接",
-            "仅默认设备自动连接（推荐）",
+            "仅默认连接设备自动连接（推荐）",
             "所有已配对设备均自动连接",
         };
 
@@ -1224,7 +1224,7 @@ public sealed partial class MainWindow : Window
             device.IsOnline ? BrushOf(0x1E, 0x8E, 0x3E) : BrushOf(0x6B, 0x72, 0x80));
         head.Children.Add(refs.StatusBadge);
 
-        refs.DefaultBadge = CreateBadge("★ 默认设备", BrushOf(0xF5, 0xA6, 0x23), new SolidColorBrush(Colors.White));
+        refs.DefaultBadge = CreateBadge("★ 默认发送设备", BrushOf(0xF5, 0xA6, 0x23), new SolidColorBrush(Colors.White));
         refs.DefaultBadge.Visibility = device.IsDefault ? Visibility.Visible : Visibility.Collapsed;
         head.Children.Add(refs.DefaultBadge);
 
@@ -1250,7 +1250,7 @@ public sealed partial class MainWindow : Window
 
         refs.SetDefaultButton = new Button
         {
-            Content = "设为默认",
+            Content = "设为默认发送设备",
             Visibility = _pairedDevices.Count > 1 && !device.IsDefault ? Visibility.Visible : Visibility.Collapsed,
         };
         refs.SetDefaultButton.Click += async (_, _) => await SetDefaultDeviceAsync(deviceId);

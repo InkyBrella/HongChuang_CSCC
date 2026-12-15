@@ -78,7 +78,7 @@ public sealed partial class MainWindow
                 {
                     var name = ResolveDeviceName(device);
                     var onlineText = device.IsOnline ? " · 在线" : " · 离线";
-                    var defaultMark = device.IsDefault ? " ★" : string.Empty;
+                    var defaultMark = device.IsDefault ? " · ★ 默认发送设备" : string.Empty;
                     return new OutboundTargetOption(device.DeviceId, $"{name}{onlineText}{defaultMark}");
                 })
                 .ToArray();
