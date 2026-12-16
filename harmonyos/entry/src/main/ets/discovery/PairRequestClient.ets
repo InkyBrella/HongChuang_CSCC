@@ -9,6 +9,7 @@ import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { savePairingForDevice, setPairingFilesDir } from '../pairing/PairingAsset';
 import { PairingCredential, PairingPreview } from '../pairing/PairingCode';
@@ -83,6 +84,25 @@ interface PairRevealBody {
 }
 
 const pendingPrivateKeys: Map<string, string> = new Map<string, string>();
+const pendingPrivateKeyOrder: string[] = [];
+const finalizingRequests: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+const finalizedRequests: Set<string> = new Set<string>();
+const finalizedOrder: string[] = [];
+const maxFinalizedTrackingCount: number = 64;
+
+function recordFinalizedRequest(requestId: string): void {
+  if (finalizedRequests.has(requestId)) {
+    return;
+  }
+  while (finalizedOrder.length >= maxFinalizedTrackingCount) {
+    const oldest = finalizedOrder.shift();
+    if (oldest !== undefined) {
+      finalizedRequests.delete(oldest);
+    }
+  }
+  finalizedRequests.add(requestId);
+  finalizedOrder.push(requestId);
+}
 
 interface PairRequestTicketPayload {
   requestId: string;
@@ -331,15 +351,23 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   }
   const verificationCode = await computeSasCode(info.caDer, info.spkiSha256, id, keyPair.publicKeySpkiBase64,
     nsBytes, npBytes);
-  if (pendingPrivateKeys.size >= 16) {
-    const oldestKey: string | undefined = pendingPrivateKeys.keys().next().value;
-    if (oldestKey !== undefined) {
+  while (pendingPrivateKeys.size >= 16 && pendingPrivateKeyOrder.length > 0) {
+    const oldestKey = pendingPrivateKeyOrder.shift();
+    if (oldestKey !== undefined && pendingPrivateKeys.has(oldestKey)) {
+      if (finalizingRequests.has(oldestKey)) {
+        pendingPrivateKeyOrder.push(oldestKey);
+        break;
+      }
       const oldKey = pendingPrivateKeys.get(oldestKey);
       pendingPrivateKeys.delete(oldestKey);
       deleteDeviceKeyIfHuks(oldKey).catch(() => {});
+      break;
     }
   }
   pendingPrivateKeys.set(payload.requestId, keyPair.privateKeyDerBase64);
+  if (pendingPrivateKeyOrder.indexOf(payload.requestId) < 0) {
+    pendingPrivateKeyOrder.push(payload.requestId);
+  }
   const ticket: PairRequestTicket = {
     requestId: payload.requestId,
     pollToken: payload.pollToken,
@@ -376,19 +404,37 @@ export async function pollPairRequestOnce(_context: common.Context, info: Discov
   return result;
 }
 
-export function discardPendingPairKey(requestId: string): void {
-  if (requestId.length === 0 || !pendingPrivateKeys.has(requestId)) {
+function removePendingKeyOrder(requestId: string): void {
+  const idx = pendingPrivateKeyOrder.indexOf(requestId);
+  if (idx >= 0) {
+    pendingPrivateKeyOrder.splice(idx, 1);
+  }
+}
+
+function discardPendingPairKeyInternal(requestId: string): void {
+  if (requestId.length === 0 || finalizedRequests.has(requestId) || !pendingPrivateKeys.has(requestId)) {
     return;
   }
   const privateKey = pendingPrivateKeys.get(requestId);
   pendingPrivateKeys.delete(requestId);
+  removePendingKeyOrder(requestId);
   if (privateKey !== undefined) {
     deleteDeviceKeyIfHuks(privateKey).catch(() => {});
   }
 }
 
+export function discardPendingPairKey(requestId: string): void {
+  if (requestId.length === 0 || finalizingRequests.has(requestId) || finalizedRequests.has(requestId)) {
+    return;
+  }
+  discardPendingPairKeyInternal(requestId);
+}
+
 export async function cancelPairRequest(info: DiscoverHostInfo | undefined, requestId: string,
   pollToken: string): Promise<void> {
+  if (finalizingRequests.has(requestId) || finalizedRequests.has(requestId)) {
+    return;
+  }
   discardPendingPairKey(requestId);
   if (info !== undefined && requestId.length > 0 && pollToken.length > 0) {
     const caPem = derToPem(info.caDer);
@@ -404,6 +450,35 @@ export async function cancelPairRequest(info: DiscoverHostInfo | undefined, requ
 
 export async function finalizeConfirmedPairRequest(context: common.Context, info: DiscoverHostInfo,
   requestId: string, pollToken: string, deviceId: string, credential: string): Promise<void> {
+  if (requestId.length === 0) {
+    throw new Error('无效的配对请求标识，请重新发起配对。');
+  }
+  if (finalizedRequests.has(requestId)) {
+    return;
+  }
+  const existingTask = finalizingRequests.get(requestId);
+  if (existingTask !== undefined) {
+    return await existingTask;
+  }
+  const task: Promise<void> = executeFinalizeConfirmedPairRequest(
+    context, info, requestId, pollToken, deviceId, credential);
+  finalizingRequests.set(requestId, task);
+  try {
+    await task;
+  } finally {
+    if (finalizingRequests.get(requestId) === task) {
+      finalizingRequests.delete(requestId);
+    }
+  }
+}
+
+async function executeFinalizeConfirmedPairRequest(context: common.Context, info: DiscoverHostInfo,
+  requestId: string, pollToken: string, deviceId: string, credential: string): Promise<void> {
+  const stagedPrivateKey = pendingPrivateKeys.get(requestId);
+  if (stagedPrivateKey === undefined || stagedPrivateKey.length === 0) {
+    hilog.warn(0x0000, 'HclPair', 'finalize_missing_private_key requestId=%{public}s', requestId);
+    throw new Error('本地配对密钥已消费或已失效，请刷新已配对设备或重新发起配对。');
+  }
   setPairingFilesDir(context.filesDir);
   const preview: PairingPreview = {
     address: info.address,
@@ -417,11 +492,15 @@ export async function finalizeConfirmedPairRequest(context: common.Context, info
   let ackResponse: HttpTextResponse;
   try {
     ackResponse = await performRequest(ackUrl, 'POST', ackHeaders, undefined, caPem, info.spkiSha256, true);
-  } catch (_error) {
+  } catch (error) {
+    hilog.warn(0x0000, 'HclPair', 'finalize_ack_network_failed requestId=%{public}s err=%{public}s',
+      requestId, String(error));
     throw new Error('无法向电脑端发送确认信息，请检查网络连接后重试。');
   }
   if (ackResponse.statusCode !== 200) {
-    discardPendingPairKey(requestId);
+    discardPendingPairKeyInternal(requestId);
+    hilog.warn(0x0000, 'HclPair', 'finalize_ack_rejected requestId=%{public}s status=%{public}d',
+      requestId, ackResponse.statusCode);
     throw new Error('电脑端已取消或连接请求已超时，请重新发起配对。');
   }
   let confirmedDeviceId = deviceId;
@@ -433,23 +512,47 @@ export async function finalizeConfirmedPairRequest(context: common.Context, info
   } catch (_error) {
   }
   if (confirmedDeviceId.length === 0) {
-    discardPendingPairKey(requestId);
+    discardPendingPairKeyInternal(requestId);
     throw new Error('电脑端未返回有效的设备标识，请重新发起配对。');
   }
   const privateKey = pendingPrivateKeys.get(requestId);
+  if (privateKey === undefined || privateKey.length === 0) {
+    throw new Error('本地配对密钥已消费或已失效，请刷新已配对设备或重新发起配对。');
+  }
   pendingPrivateKeys.delete(requestId);
-  const credentialPair: PairingCredential = { deviceId: confirmedDeviceId, credential: credential, privateKey: privateKey };
-  await savePairingForDevice(preview, credentialPair, true);
-  const record: PairedComputerRecord = {
+  removePendingKeyOrder(requestId);
+  const credentialPair: PairingCredential = {
     deviceId: confirmedDeviceId,
-    deviceName: info.deviceName,
-    address: info.address,
-    port: String(info.httpsPort),
-    serverId: info.serverId,
-    caDer: info.caDer,
-    pin: info.spkiSha256,
-    isDefault: true,
-    lastSeenMs: Date.now()
+    credential: credential,
+    privateKey: privateKey
   };
-  await upsertPairedComputerRecord(context, record);
+  let pairingPersisted = false;
+  try {
+    await savePairingForDevice(preview, credentialPair, true);
+    pairingPersisted = true;
+    const record: PairedComputerRecord = {
+      deviceId: confirmedDeviceId,
+      deviceName: info.deviceName,
+      address: info.address,
+      port: String(info.httpsPort),
+      serverId: info.serverId,
+      caDer: info.caDer,
+      pin: info.spkiSha256,
+      isDefault: true,
+      lastSeenMs: Date.now()
+    };
+    await upsertPairedComputerRecord(context, record);
+    recordFinalizedRequest(requestId);
+  } catch (error) {
+    // 仅在 Asset Store 尚未落盘该密钥时才恢复内存暂存，防止后续淘汰误删已持久化的 HUKS 密钥。
+    if (!pairingPersisted && !finalizedRequests.has(requestId) && !pendingPrivateKeys.has(requestId)) {
+      pendingPrivateKeys.set(requestId, privateKey);
+      if (pendingPrivateKeyOrder.indexOf(requestId) < 0) {
+        pendingPrivateKeyOrder.push(requestId);
+      }
+    }
+    hilog.error(0x0000, 'HclPair', 'finalize_persist_failed requestId=%{public}s err=%{public}s',
+      requestId, String(error));
+    throw (error instanceof Error ? error : new Error(String(error)));
+  }
 }

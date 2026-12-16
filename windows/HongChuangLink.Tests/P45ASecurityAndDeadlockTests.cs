@@ -211,6 +211,161 @@ public sealed class P45ASecurityAndDeadlockTests
                    statusAfterTimeout.FailureCount == 3 && statusAfterTimeout.NegotiatingCount == 0,
                 "Expiring an unrevealed request must record strike #3 and lock out the window.");
 
+            // 3) Negative regression: Create -> Reveal -> same-source Create (revealed-replacement grinding bypass).
+            //    Must increment FailureCount on every replacement and trip anomaly lockout on the 4th request.
+            pairRequests.OpenPairingWindow();
+            async Task<(HttpStatusCode Status, string Body, string? RequestId, string? PollToken)> PostAndRevealAsync(
+                string instanceId, string clientName)
+            {
+                var npBytes = RandomNumberGenerator.GetBytes(32);
+                var createResp = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair/requests"))
+                {
+                    Content = JsonBody(new
+                    {
+                        clientName,
+                        platform = "harmonyos",
+                        clientInstanceId = instanceId,
+                        commit = Sha256Hex(npBytes),
+                        clientPublicKey = phoneSpki
+                    })
+                }, token);
+                if (createResp.Status != HttpStatusCode.Created)
+                {
+                    return (createResp.Status, createResp.Body, null, null);
+                }
+
+                var reqId = Prop(createResp.Body, "requestId")!;
+                var pTok = Prop(createResp.Body, "pollToken")!;
+                var revealMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/reveal"))
+                {
+                    Content = JsonBody(new { np = Convert.ToHexString(npBytes).ToLowerInvariant() })
+                };
+                revealMsg.Headers.Add("X-Pair-Token", pTok);
+                var revResp = await SendAsync(client, revealMsg, token);
+                Assert(revResp.Status == HttpStatusCode.OK, $"Reveal for {instanceId} must succeed (got {revResp.Status}).");
+                return (createResp.Status, createResp.Body, reqId, pTok);
+            }
+
+            var revealGrindIssued = 0;
+            for (var attempt = 1; attempt <= 6; attempt++)
+            {
+                var res = await PostAndRevealAsync("p45a-reveal-grind", "撞码攻击者");
+                if (res.Status == HttpStatusCode.Created)
+                {
+                    revealGrindIssued++;
+                }
+                else
+                {
+                    Assert(res.Status == HttpStatusCode.Forbidden && Prop(res.Body, "code") == "pairing_window_closed" &&
+                           Prop(res.Body, "ns") is null,
+                        $"Revealed-replacement attempt #{attempt} must lock out with 403 pairing_window_closed and no ns.");
+                }
+            }
+
+            var afterRevealGrind = pairRequests.GetWindowStatus();
+            Assert(revealGrindIssued == PairRequestStore.MaxWindowIssuances && !afterRevealGrind.IsOpen &&
+                   afterRevealGrind.LockedOutByAnomaly && afterRevealGrind.FailureCount >= PairRequestStore.MaxWindowFailures &&
+                   pairRequests.GetPending().Count == 0,
+                $"Create->Reveal->Create grinding must issue at most {PairRequestStore.MaxWindowIssuances} Ns, lock out, and clear pending prompts (issued={revealGrindIssued}, failures={afterRevealGrind.FailureCount}).");
+
+            // 4) Negative regression: Create -> Reveal -> /cancel -> Create bypass must count every cancel and lock out.
+            pairRequests.OpenPairingWindow();
+            var cancelGrindIssued = 0;
+            for (var attempt = 1; attempt <= 5; attempt++)
+            {
+                var res = await PostAndRevealAsync("p45a-cancel-grind", "取消绕过攻击者");
+                if (res.Status == HttpStatusCode.Created)
+                {
+                    cancelGrindIssued++;
+                    var cancelMsg = new HttpRequestMessage(HttpMethod.Post,
+                        new Uri(origin, $"/v1/pair/requests/{res.RequestId}/cancel"));
+                    cancelMsg.Headers.Add("X-Pair-Token", res.PollToken!);
+                    var cancelResp = await SendAsync(client, cancelMsg, token);
+                    Assert(cancelResp.Status == HttpStatusCode.OK, $"Cancel #{attempt} must succeed.");
+                }
+                else
+                {
+                    Assert(res.Status == HttpStatusCode.Forbidden && Prop(res.Body, "code") == "pairing_window_closed",
+                        $"Post-cancel attempt #{attempt} must return 403 pairing_window_closed.");
+                }
+            }
+
+            var afterCancelGrind = pairRequests.GetWindowStatus();
+            Assert(cancelGrindIssued == PairRequestStore.MaxWindowIssuances && !afterCancelGrind.IsOpen &&
+                   afterCancelGrind.LockedOutByAnomaly && afterCancelGrind.FailureCount >= PairRequestStore.MaxWindowFailures,
+                $"Create->Reveal->Cancel grinding must cap Ns at {PairRequestStore.MaxWindowIssuances} and trip anomaly lockout.");
+
+            // 5) Negative regression: Operator Approve immediately closes the pairing window to new Create requests
+            //    while still allowing Poll + /ack on the approved request.
+            pairRequests.OpenPairingWindow();
+            var legit = await PostAndRevealAsync("p45a-legit-approve", "合法手机");
+            Assert(legit.Status == HttpStatusCode.Created && legit.RequestId is not null, "Legit create+reveal must succeed.");
+            Assert(pairRequests.Approve(legit.RequestId), "Operator Approve must succeed.");
+            var afterApproveStatus = pairRequests.GetWindowStatus();
+            Assert(!afterApproveStatus.IsOpen && !afterApproveStatus.LockedOutByAnomaly,
+                "Approve must immediately close the pairing window without marking anomaly lockout.");
+            var sneakResp = await PostPairRequestAsync("p45a-sneak-after-approve", "趁机插入端");
+            Assert(sneakResp.Status == HttpStatusCode.Forbidden && Prop(sneakResp.Body, "code") == "pairing_window_closed",
+                "New Create after Approve must be rejected with 403 pairing_window_closed.");
+            var ackMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{legit.RequestId}/ack"));
+            ackMsg.Headers.Add("X-Pair-Token", legit.PollToken!);
+            var ackResp = await SendAsync(client, ackMsg, token);
+            Assert(ackResp.Status == HttpStatusCode.OK, "Approved request must still complete /ack after window closes.");
+
+            // 6) Red-Team regression #1: Stale expired awaiting_reveal entries from Window 1 must NOT poison
+            //    or instantly lock out a freshly reopened Window 2.
+            pairRequests.OpenPairingWindow(TimeSpan.FromSeconds(30));
+            Assert((await PostPairRequestAsync("p45a-stale-1", "旧窗端1")).Status == HttpStatusCode.Created, "Stale 1 created.");
+            Assert((await PostPairRequestAsync("p45a-stale-2", "旧窗端2")).Status == HttpStatusCode.Created, "Stale 2 created.");
+            var (stale3Outcome, _) = pairRequests.Create("旧窗端3", "harmonyos", "10.0.0.3", "p45a-stale-3",
+                Sha256Hex(RandomNumberGenerator.GetBytes(32)), phoneSpki);
+            Assert(stale3Outcome == PairCreateOutcome.Created, "Stale 3 created from distinct IP.");
+            clock.Advance(PairRequestStore.Lifetime + TimeSpan.FromSeconds(10));
+            pairRequests.OpenPairingWindow();
+            var freshStatus = pairRequests.GetWindowStatus();
+            Assert(freshStatus.IsOpen && !freshStatus.LockedOutByAnomaly && freshStatus.FailureCount == 0 &&
+                   freshStatus.IssuedCount == 0 && freshStatus.NegotiatingCount == 0,
+                "Freshly opened Window 2 must start clean with 0 failures and not be poisoned by expired Window 1 entries.");
+
+            // 7) Red-Team regression #2: Approving phone A rejects competing StatusPending phone B immediately.
+            var phoneA = await PostAndRevealAsync("p45a-comp-a", "合法手机A");
+            var phoneB = await PostAndRevealAsync("p45a-comp-b", "竞争设备B");
+            Assert(phoneA.Status == HttpStatusCode.Created && phoneB.Status == HttpStatusCode.Created, "Both A and B pending.");
+            Assert(pairRequests.Approve(phoneA.RequestId), "Approve A succeeds.");
+            var pendingAfterApproveA = pairRequests.GetPending();
+            Assert(pendingAfterApproveA.Count == 1 && pendingAfterApproveA[0].RequestId == phoneA.RequestId &&
+                   pendingAfterApproveA[0].IsApprovedAwaitingPhone,
+                "Approving A must reject competing pending prompt B so only approved A stays in the banner.");
+            var pollB = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/requests/{phoneB.RequestId}"));
+            pollB.Headers.Add("X-Pair-Token", phoneB.PollToken!);
+            var pollBResp = await SendAsync(client, pollB, token);
+            Assert(pollBResp.Status == HttpStatusCode.OK && Prop(pollBResp.Body, "status") == PairRequestStore.StatusRejected,
+                "Competing pending request B must report rejected after A is approved.");
+
+            // 8) Red-Team regression #3: Reject/CancelByClient cannot corrupt an entry while Acknowledge is committing outside _gate.
+            var commitBlock = new ManualResetEventSlim(false);
+            var commitEntered = new ManualResetEventSlim(false);
+            var commitTask = Task.Run(() => pairRequests.Acknowledge(phoneA.RequestId, phoneA.PollToken, candidateId =>
+            {
+                commitEntered.Set();
+                commitBlock.Wait(TimeSpan.FromSeconds(5));
+                return true;
+            }));
+            Assert(commitEntered.Wait(TimeSpan.FromSeconds(5)), "Acknowledge must enter commitDevice callback.");
+            Assert(!pairRequests.Reject(phoneA.RequestId), "Reject must return false while entry.Committing is true.");
+            var cancelMidCommit = pairRequests.CancelByClient(phoneA.RequestId, phoneA.PollToken);
+            Assert(cancelMidCommit.Outcome == PairPollOutcome.Ok && cancelMidCommit.Status == PairRequestStore.StatusApproved,
+                "CancelByClient must not cancel an entry while entry.Committing is true.");
+            commitBlock.Set();
+            var (commitOutcome, committedDeviceId) = await commitTask;
+            Assert(commitOutcome == PairAcknowledgeOutcome.Redeemed && !string.IsNullOrEmpty(committedDeviceId),
+                "In-flight Acknowledge must complete cleanly with non-null DeviceId.");
+            var pollAfterCommit = pairRequests.Poll(phoneA.RequestId, phoneA.PollToken, "srv", "PC");
+            Assert(pollAfterCommit.Outcome == PairPollOutcome.Ok &&
+                   pollAfterCommit.Response?.Status == PairRequestStore.StatusRedeemed &&
+                   pollAfterCommit.Response?.DeviceId == committedDeviceId,
+                "Poll after in-flight commit must preserve redeemed status and DeviceId.");
+
             await app.StopAsync(token);
         }
         finally
@@ -235,6 +390,7 @@ public sealed class P45ASecurityAndDeadlockTests
         const int totalInjected = 80;
         for (var i = 0; i < totalInjected; i++)
         {
+            store.OpenPairingWindow(TimeSpan.FromMinutes(10));
             var np = RandomNumberGenerator.GetBytes(32);
             var commit = Sha256Hex(np);
             var npHex = Convert.ToHexString(np).ToLowerInvariant();

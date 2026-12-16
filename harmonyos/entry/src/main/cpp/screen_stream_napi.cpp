@@ -443,14 +443,17 @@ void OnEncoderNeedInputBuffer(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* bu
 // 每帧输入参数回调：无锁消费 IDR/QP 请求，最后必须无条件立即推送输入参数
 void OnNeedInputParameter(OH_AVCodec* codec, uint32_t index, OH_AVFormat* parameter, void* userData)
 {
-    bool needIdr = g_pendingIdr.exchange(false);
-    int32_t qpMin = g_pendingQpMin.exchange(-1);
-    if (needIdr) {
-        OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_REQUEST_I_FRAME, 1);
-    }
-    if (qpMin >= 0) {
-        OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_VIDEO_ENCODER_QP_MIN, qpMin);
-        OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_VIDEO_ENCODER_QP_MAX, QP_MAX_LIMIT);
+    uintptr_t callbackGen = reinterpret_cast<uintptr_t>(userData);
+    if (callbackGen == 0 || callbackGen == g_sessionGeneration.load()) {
+        bool needIdr = g_pendingIdr.exchange(false);
+        int32_t qpMin = g_pendingQpMin.exchange(-1);
+        if (needIdr) {
+            OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_REQUEST_I_FRAME, 1);
+        }
+        if (qpMin >= 0) {
+            OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_VIDEO_ENCODER_QP_MIN, qpMin);
+            OH_AVFormat_SetIntValue(parameter, OH_MD_KEY_VIDEO_ENCODER_QP_MAX, QP_MAX_LIMIT);
+        }
     }
     OH_VideoEncoder_PushInputParameter(codec, index);
 }
@@ -686,7 +689,7 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
     if (OH_VideoEncoder_RegisterCallback(encoder, callback, genUserData) != AV_ERR_OK) {
         return FailStart(ERR_ENCODER_REGISTER_CALLBACK, "encoder_register_callback_failed");
     }
-    if (OH_VideoEncoder_RegisterParameterCallback(encoder, OnNeedInputParameter, nullptr) != AV_ERR_OK) {
+    if (OH_VideoEncoder_RegisterParameterCallback(encoder, OnNeedInputParameter, genUserData) != AV_ERR_OK) {
         return FailStart(ERR_ENCODER_REGISTER_PARAMETER_CALLBACK, "encoder_register_parameter_callback_failed");
     }
     OH_AVFormat* format = OH_AVFormat_Create();
@@ -869,7 +872,14 @@ napi_value PollEncodedFrame(napi_env env, napi_callback_info info)
 napi_value RequestKeyFrame(napi_env env, napi_callback_info info)
 {
     g_pendingIdr.store(true);
+    bool tsvcActive = false;
     {
+        std::lock_guard<std::mutex> statsLock(g_statsMutex);
+        tsvcActive = g_tsvcActive;
+    }
+    // H12：TSVC 激活模式下仅走 OnNeedInputParameter 随帧参数通道下发 IDR，
+    // 禁止同时调用 OH_VideoEncoder_SetParameter 触发双 IDR 或破坏时域分层参考链。
+    if (!tsvcActive) {
         std::lock_guard<std::mutex> lock(g_sessionMutex);
         if (g_encoder != nullptr) {
             OH_AVFormat* format = OH_AVFormat_Create();

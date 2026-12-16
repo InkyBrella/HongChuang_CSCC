@@ -5,9 +5,21 @@
  */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
-import { DownloadOffer, findDownloadOffer, OfferChangedError } from './DownloadConnection';
-import { acquireDirectDownloadDirectory, clearDownload, DownloadControl, DownloadDraft, loadDownloadDraft,
-  receiveDownload, saveDownloadDraft, saveDownloadedFile } from './DownloadTask';
+import { DownloadOffer, findDownloadOffer } from './DownloadConnection';
+import {
+  acquireDirectDownloadDirectory,
+  ActiveDownloadSnapshot,
+  clearDownload,
+  consumeLastDownloadNotice,
+  DownloadDraft,
+  getActiveDownloadSnapshot,
+  loadDownloadDraft,
+  requestCancelActiveDownload,
+  saveDownloadDraft,
+  saveDownloadedFile,
+  startOrAttachDownload,
+  subscribeActiveDownload
+} from './DownloadTask';
 
 const noSpaceLeftCode = 13900025;
 
@@ -41,33 +53,127 @@ export struct DownloadPanel {
   @State private loading: boolean = true;
   @State private downloading: boolean = false;
   @State private cancelling: boolean = false;
-  private control: DownloadControl | undefined = undefined;
+  private disposed: boolean = false;
+  private unsubscribeActive: (() => void) | undefined = undefined;
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.restoreDownload();
   }
 
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.detachActiveSubscription();
+  }
+
+  private detachActiveSubscription(): void {
+    if (this.unsubscribeActive !== undefined) {
+      this.unsubscribeActive();
+      this.unsubscribeActive = undefined;
+    }
+  }
+
+  private applyActiveSnapshot(snap: ActiveDownloadSnapshot): void {
+    if (this.disposed || snap.deviceId !== this.deviceId) {
+      return;
+    }
+    if (snap.active) {
+      this.draft = snap.draft;
+      this.offer = snap.draft.offer;
+      this.savedBytes = snap.savedBytes;
+      this.verified = false;
+      this.downloading = true;
+      this.working = true;
+      this.cancelling = snap.cancelling;
+      this.status = snap.status;
+      this.statusKind = snap.statusKind;
+      return;
+    }
+    this.detachActiveSubscription();
+    this.downloading = false;
+    this.cancelling = false;
+    this.working = false;
+    if (snap.shouldResetDraft) {
+      this.reset();
+    } else if (snap.outcome === 'verified') {
+      this.draft = snap.draft;
+      this.offer = snap.draft.offer;
+      this.savedBytes = snap.savedBytes;
+      this.verified = true;
+    } else {
+      this.draft = snap.draft;
+      this.offer = snap.draft.offer;
+      this.savedBytes = snap.savedBytes;
+    }
+    if (snap.toastWarning) {
+      this.notifyWarning(snap.status);
+    } else {
+      this.status = snap.status;
+      this.statusKind = snap.statusKind;
+    }
+  }
+
+  private attachToActiveDownload(deviceId: string): void {
+    if (this.disposed || deviceId !== this.deviceId) {
+      return;
+    }
+    this.detachActiveSubscription();
+    const current = getActiveDownloadSnapshot(deviceId);
+    if (current === undefined) {
+      return;
+    }
+    this.applyActiveSnapshot(current);
+    this.unsubscribeActive = subscribeActiveDownload(deviceId, (snap: ActiveDownloadSnapshot) => {
+      this.applyActiveSnapshot(snap);
+    });
+  }
+
   private async restoreDownload(): Promise<void> {
+    this.detachActiveSubscription();
     this.reset();
+    this.downloading = false;
+    this.working = false;
     this.loading = true;
     const device = this.deviceId;
+    const active = getActiveDownloadSnapshot(device);
+    if (active !== undefined) {
+      this.attachToActiveDownload(device);
+      this.loading = false;
+      return;
+    }
     try {
       const context = this.getUIContext().getHostContext();
       if (context !== undefined) {
         const draft = await loadDownloadDraft(context, device);
-        if (this.deviceId === device && draft !== undefined) {
-          this.draft = draft;
-          this.offer = draft.offer;
-          this.savedBytes = draft.offset;
-          this.verified = draft.verified;
+        if (!this.disposed && this.deviceId === device) {
+          const raceActive = getActiveDownloadSnapshot(device);
+          if (raceActive !== undefined) {
+            this.attachToActiveDownload(device);
+          } else {
+            const lastNotice = consumeLastDownloadNotice(device);
+            if (draft !== undefined) {
+              this.draft = draft;
+              this.offer = draft.offer;
+              this.savedBytes = draft.offset;
+              this.verified = draft.verified;
+              if (lastNotice !== undefined && lastNotice.status.length > 0 &&
+                lastNotice.draft.offer.offerId === draft.offer.offerId) {
+                this.status = lastNotice.status;
+                this.statusKind = lastNotice.statusKind;
+              }
+            } else if (lastNotice !== undefined && lastNotice.status.length > 0) {
+              this.status = lastNotice.status;
+              this.statusKind = lastNotice.statusKind;
+            }
+          }
         }
       }
     } catch (_) {
-      if (this.deviceId === device) {
+      if (!this.disposed && this.deviceId === device) {
         this.status = '暂时无法读取上次的下载任务。';
       }
     } finally {
-      if (this.deviceId === device) {
+      if (!this.disposed && this.deviceId === device) {
         this.loading = false;
       }
     }
@@ -123,96 +229,104 @@ export struct DownloadPanel {
   private async startDownload(): Promise<void> {
     const context = this.getUIContext().getHostContext();
     const offer = this.offer;
+    const targetDevice = this.deviceId;
     if (context === undefined || this.blocked || this.working || offer === undefined || this.verified) {
       return;
     }
+    if (getActiveDownloadSnapshot(targetDevice) !== undefined) {
+      this.attachToActiveDownload(targetDevice);
+      return;
+    }
+    // 挑选下载目录阶段仅置 working=true、不置 downloading=true，避免取消按钮在目录选择前无响应；
+    // 且目录选择器返回后严格复核 disposed 与并发活动任务，防止旧实例覆盖新活动下载草稿或泄漏监听器。
     this.working = true;
-    this.downloading = true;
-    this.status = '正在下载…';
-    const control: DownloadControl = { cancelled: false };
-    this.control = control;
+    this.status = '正在准备下载…';
+    this.statusKind = 'info';
+    let launched = false;
     try {
       let existing = this.draft;
       if (existing === undefined) {
         const directDir = await acquireDirectDownloadDirectory(context);
-        const created: DownloadDraft = { deviceId: this.deviceId, offer, offset: 0, verified: false };
+        if (this.disposed || this.deviceId !== targetDevice) {
+          return;
+        }
+        if (getActiveDownloadSnapshot(targetDevice) !== undefined) {
+          launched = true;
+          this.attachToActiveDownload(targetDevice);
+          return;
+        }
+        const created: DownloadDraft = { deviceId: targetDevice, offer, offset: 0, verified: false };
         if (directDir !== undefined) {
           created.targetDirPath = directDir;
         }
         await saveDownloadDraft(context, created);
+        if (this.disposed || this.deviceId !== targetDevice) {
+          return;
+        }
+        if (getActiveDownloadSnapshot(targetDevice) !== undefined) {
+          launched = true;
+          this.attachToActiveDownload(targetDevice);
+          return;
+        }
         this.draft = created;
         existing = created;
       } else if (existing.offset === 0 && (existing.targetDirPath === undefined || existing.targetDirPath.length === 0)) {
         const directDir = await acquireDirectDownloadDirectory(context);
+        if (this.disposed || this.deviceId !== targetDevice) {
+          return;
+        }
+        if (getActiveDownloadSnapshot(targetDevice) !== undefined) {
+          launched = true;
+          this.attachToActiveDownload(targetDevice);
+          return;
+        }
         if (directDir !== undefined) {
           existing.targetDirPath = directDir;
+          existing.partFilePath = undefined;
           await saveDownloadDraft(context, existing);
         }
       }
-      if (existing === undefined) {
+      if (existing === undefined || this.disposed || this.deviceId !== targetDevice) {
         return;
       }
-      const draft: DownloadDraft = existing;
-      const directSavedName = await receiveDownload(context, draft, control, (offset: number) => { this.savedBytes = offset; });
-      if (control.cancelled) {
-        await clearDownload(context, draft);
-        this.reset();
-        this.status = '已取消下载。';
-        this.statusKind = 'info';
-      } else if (directSavedName !== undefined && directSavedName.length > 0) {
-        this.reset();
-        this.statusKind = 'success';
-        this.status = 'SHA-256 校验通过，已直接保存至下载目录：' + directSavedName;
+      const initialSnap = startOrAttachDownload(context, existing);
+      if (initialSnap.active) {
+        launched = true;
+        this.attachToActiveDownload(existing.deviceId);
       } else {
-        this.verified = true;
-        this.statusKind = 'success';
-        this.status = 'SHA-256 校验通过。请选择保存位置。';
+        this.applyActiveSnapshot(initialSnap);
       }
     } catch (error) {
-      if (!control.cancelled && error instanceof OfferChangedError) {
-        try {
-          await clearDownload(context, this.draft);
-          this.reset();
-          this.notifyWarning(`分享已失效：「${offer.fileName}」已被电脑端取消或更换，请重新查找分享。`);
-        } catch (_) {
-          this.status = '暂时无法清理下载任务，请重试取消。';
+      if (!this.disposed) {
+        if ((error as BusinessError).code === noSpaceLeftCode) {
+          this.status = '手机存储空间不足。释放空间后可继续下载。';
+          this.statusKind = 'warning';
+        } else {
+          this.status = (error as Error).message || '无法启动下载，请重试。';
           this.statusKind = 'warning';
         }
-      } else if (control.cancelled) {
-        try {
-          await clearDownload(context, this.draft);
-          this.reset();
-          this.status = '已取消下载。';
-          this.statusKind = 'info';
-        } catch (_) {
-          this.status = '暂时无法清理下载任务，请重试取消。';
-          this.statusKind = 'warning';
-        }
-      } else if ((error as BusinessError).code === noSpaceLeftCode) {
-        this.status = '手机存储空间不足。释放空间后可继续下载。';
-        this.statusKind = 'warning';
-      } else {
-        this.status = (error as Error).message || '下载中断，可继续下载。';
-        this.statusKind = 'warning';
       }
     } finally {
-      this.control = undefined;
-      this.downloading = false;
-      this.cancelling = false;
-      this.working = false;
+      if (!launched && !this.disposed) {
+        this.downloading = false;
+        this.cancelling = false;
+        this.working = false;
+      }
     }
   }
 
   private async cancelDownload(): Promise<void> {
     const context = this.getUIContext().getHostContext();
-    if (this.control !== undefined) {
-      if (this.control.cancelled || this.cancelling) {
+    if (getActiveDownloadSnapshot(this.deviceId) !== undefined) {
+      if (this.unsubscribeActive === undefined) {
+        this.attachToActiveDownload(this.deviceId);
+      }
+      if (requestCancelActiveDownload(this.deviceId)) {
+        this.cancelling = true;
+        this.status = '正在取消下载…';
+        this.statusKind = 'info';
         return;
       }
-      this.control.cancelled = true;
-      this.cancelling = true;
-      this.status = '正在取消下载…';
-      return;
     }
     if (this.blocked || this.working || context === undefined) {
       return;

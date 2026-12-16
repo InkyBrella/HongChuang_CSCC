@@ -290,6 +290,7 @@ async function saveRecord(aliasName: string, target: PairingPreview, device: Pai
     if (pairingFilesDir.length > 0) {
       writeMetaFile(aliasName, preview);
     }
+    let obsoleteHuksKey: string | undefined = undefined;
     if (aliasName.startsWith(deviceAliasPrefix)) {
       try {
         const oldRecord = await readPairingAssetByName(aliasName);
@@ -300,8 +301,9 @@ async function saveRecord(aliasName: string, target: PairingPreview, device: Pai
           if (keyChanged || endpointChanged) {
             evictTrustedSession(oldRecord);
             invalidateSessionToken(oldRecord.deviceId);
-            if (keyChanged) {
-              await deleteDeviceKeyIfHuks(oldRecord.privateKey);
+            if (keyChanged && oldRecord.privateKey !== undefined &&
+              device.privateKey !== undefined && device.privateKey.length > 0) {
+              obsoleteHuksKey = oldRecord.privateKey;
             }
           }
         }
@@ -310,6 +312,13 @@ async function saveRecord(aliasName: string, target: PairingPreview, device: Pai
     }
     await writePairingAsset(encodeAlias(aliasName), secret);
     previewCache.set(aliasName, preview);
+    // 仅在新记录成功写入 Asset Store 后才清理旧 HUKS 密钥，防止写入失败时旧记录悬空。
+    if (obsoleteHuksKey !== undefined) {
+      try {
+        await deleteDeviceKeyIfHuks(obsoleteHuksKey);
+      } catch (_) {
+      }
+    }
   } finally {
     secret.fill(0);
   }

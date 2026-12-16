@@ -27,8 +27,8 @@
 | 目录 | 文件 | 初始迁入功能 | 本赛事重构后已完成的系统级升级 |
 | --- | --- | --- | --- |
 | `harmonyos/entry/src/main/ets/pairing/` | `PairingCode.ets`、`PairingAsset.ets`、`PairingConnection.ets` | 二维码解析、基础凭据存取、HTTPS 封装 | 升级为 `AssetStoreKit` `DEVICE_FIRST_UNLOCKED`（支持首次解锁后锁屏续传）与沙箱元数据分离；基于实验 E9 真机发现构建 `TrustedDeviceSession` 按 `address:port\|pin\|caDer` 四元组隔离的 LRU `rcp.Session` 池；支持 `401` 刷新与 `409 challenge_expired` 解耦 |
-| `harmonyos/entry/src/main/ets/upload/` | `UploadFile.ets`、`UploadClient.ets`、`UploadDraftStore.ets`、`UploadPanel.ets` | 分块读取上传与单槽草稿 | 新增 `fileShare.persistPermission` 持久化只读授权、首尾各 64 KiB 边缘采样快速续传、按 `deviceId` 分槽隔离草稿、单块 `X-Chunk-Sha256`、`409 activeUploadId` 孤儿冲突自动清理重试与统一长时任务联动 |
-| `harmonyos/entry/src/main/ets/download/` | `DownloadConnection.ets`、`DownloadTask.ets`、`DownloadPanel.ets` | 单文件分块下载与沙箱暂存 | 重构为 `DocumentPickerMode.DOWNLOAD` 直写公共下载目录同目录隐藏 `.part`、内存单遍逐块加整文件双层 SHA-256 校验与同目录原子 `fileIo.rename`（实测达成 `1.0× 写 + 0.0× 额外读`） |
+| `harmonyos/entry/src/main/ets/upload/` | `UploadFile.ets`、`UploadClient.ets`、`UploadDraftStore.ets`、`UploadPanel.ets` | 分块读取上传与单槽草稿 | 尽力尝试 `fileShare.persistPermission` 并平滑回退至首尾各 64 KiB 边缘采样快速续传、按 `deviceId` 分槽隔离草稿、单块 `X-Chunk-Sha256`、`409 activeUploadId` 孤儿冲突自动清理重试、支持上传中随时取消与页面重挂接及统一长时任务联动 |
+| `harmonyos/entry/src/main/ets/download/` | `DownloadConnection.ets`、`DownloadTask.ets`、`DownloadPanel.ets` | 单文件分块下载与沙箱暂存 | 重构为 `DocumentPickerMode.DOWNLOAD` 直写公共下载目录同目录隐藏 `.part`、按设备分槽草稿与全局单写者防并发截断、内存单遍逐块加整文件双层 SHA-256 校验与同目录原子 `fileIo.rename`（实测达成 `1.0× 写 + 0.0× 额外读`） |
 
 ## 3. 本项目相对早期原型的全新构建与赛事增量贡献（阶段 P0–P5 全部落地）
 
@@ -37,12 +37,12 @@
 | 类别 | 模块与核心机制 | 代码位置 | 完成状态 |
 | --- | --- | --- | --- |
 | **双端硬件信任根与密钥自洁** | Windows TPM 2.0 PCP / DPAPI 持久根 CA、固定叶私钥 12h 热续期、`active-leaf-cng.txt` 崩溃孤儿 CNG 容器启动清扫、物理局域网网卡优先分类与公用网络风险检测；HarmonyOS HUKS TEE 硬件不可导出 ECDSA P-256 密钥对 | `windows/HongChuangLink.Core/ProbeIdentity.cs`、`windows/HongChuangLink.App/Services/`；`harmonyos/.../pairing/DeviceKeyAuth.ets` | **✅ 已完成** |
-| **带外配对安全窗口与双向挑战认证** | 二维码操作员二次确认（批准自动关窗）、免扫码默认关闭 + 2 分钟人工安全窗口 + 3 次异常自动熔断、Commit-Reveal 6 位 SAS、双向 P-256 挑战换取内存令牌与 30s 单次即焚 `wsTicket`、严格单向锁序防死锁 | `windows/HongChuangLink.Host/DeviceSessionAuth.cs`、`PairRequestStore.cs`、`PairingSession.cs`；`harmonyos/.../discovery/PairRequestClient.ets` | **✅ 已完成** |
-| **生命周期控制平面与事件纪元分页** | 单子网 UDP 发现（手机会话随机 ID 零周期广播）、同 CA+PIN 换 IP 自愈、单调时钟 RTT 收敛降频、服务端 `serverEpoch` 纪元轮换 + 未送达消息启动重挂 + `128 KiB` UTF-8 字节预算分页、统一多模式长时任务（`dataTransfer` + `audioRecording`） | `windows/HongChuangLink.Host/EventLogStore.cs`、`MessageStore.cs`、`ControlChannelHub.cs`；`harmonyos/.../discovery/ControlChannelManager.ets`、`services/BackgroundTransferService.ets` | **✅ 已完成** |
+| **带外配对安全窗口与双向挑战认证** | 二维码操作员二次确认（批准自动关窗）、免扫码默认关闭 + 2 分钟人工安全窗口 + 单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断、Commit-Reveal 6 位 SAS、双向 P-256 挑战换取内存令牌与 30s 单次即焚 `wsTicket`、严格单向锁序防死锁 | `windows/HongChuangLink.Host/DeviceSessionAuth.cs`、`PairRequestStore.cs`、`PairingSession.cs`；`harmonyos/.../discovery/PairRequestClient.ets` | **✅ 已完成** |
+| **生命周期控制平面与事件纪元分页** | 单子网 UDP 发现（手机会话随机 ID 零周期广播）、同 CA+PIN 换 IP 自愈、单调时钟 RTT 收敛降频、服务端 `serverEpoch` 纪元轮换 + 未送达消息启动重挂 + `128 KiB` UTF-8 字节预算分页与缺口锁定、统一多模式长时任务（`dataTransfer` 系统实况窗 + `audioRecording`） | `windows/HongChuangLink.Host/EventLogStore.cs`、`MessageStore.cs`、`ControlChannelHub.cs`；`harmonyos/.../discovery/ControlChannelManager.ets`、`services/BackgroundTransferService.ets` | **✅ 已完成** |
 | **零权限双向幂等消息与系统分享** | 零 `READ_PASTEBOARD` 权限下 `PasteButton` 安全控件 + `ohos.want.action.sendData` 冷热启动桥接、64 KiB 幂等消息存储、模块级异步互斥待发队列（永不因 401 误删用户待发数据） | `windows/HongChuangLink.App/MainWindow.Messages.cs`；`harmonyos/.../messages/MessageClient.ets`、`services/SystemShareBridge.ets` | **✅ 已完成** |
 | **写透屏障上传存储与崩溃状态枚举** | 锁外网络流读取与锁外流式哈希（`IsBusy` 细粒度互斥）、8 MiB 检查点写透屏障、完成记录 `O(1)` 恢复、30 分钟孤儿接管与 7 天保留清理、外部装饰器注入的受 ALICE 启发崩溃状态枚举器（106 状态 0 违例） | `windows/HongChuangLink.Host/UploadStore.cs`、`StorageFileSystem.cs`、`CrashStateEnumerator.cs`、`ShareStore.cs` | **✅ 已完成** |
 | **原生无声投屏、流控与跨平面调度** | C++17 NAPI `AVScreenCapture → Surface → AVCodec` 硬件 TSVC H.264 编码、横竖屏自适应与居中黑边剥离、32 字节大端媒体帧头、接收端 `screen.ack` 0–3 级拥塞流控、隐私窗口毛玻璃遮罩、Windows 流式 Media Foundation 解码 + SSE2 SIMD `NV12→BGRA` 呈现、跨平面令牌桶 `TransferTrafficLimiter` | `harmonyos/entry/src/main/cpp/screen_stream_napi.cpp`、`ets/media/`；`windows/HongChuangLink.Media/`、`Host/ScreenMediaHub.cs`、`TransferTrafficLimiter.cs`、`App/ScreenShareWindow.xaml.cs` | **✅ 已完成** |
-| **跨端测试向量、参考客户端、E1–E11 基准与 OS 教学包** | 跨端共享测试向量 `auth-and-sas-v1.json` 及双端自检、23 项标准 `xUnit` 测试套件、Linux + Windows 全解决方案双 CI 流水线、G7 `.NET` 虚拟手机第二独立参考客户端、`--run-benchmarks` 5 轮实测引擎与 3 份可单机复现的 OS 教学实验指导书 | `protocol/test-vectors/`、`windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`harmonyos/.../ProtocolVectorSelfTest.ets`、`docs/benchmarks/`、`docs/teaching/` | **✅ 已完成** |
+| **跨端测试向量、参考客户端、E1–E11 基准与 OS 教学包** | 跨端共享测试向量 `auth-and-sas-v1.json` 及双端自检、26 项标准 `xUnit` 测试套件、Linux + Windows 全解决方案双 CI 流水线（含超时保护）、G7 `.NET` 虚拟手机第二独立参考客户端、`--run-benchmarks` 5 轮实测引擎（含独立 TCP 瓶颈代理与 OS 子进程强杀）及 3 份可单机复现的 OS 教学实验指导书 | `protocol/test-vectors/`、`windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`harmonyos/.../ProtocolVectorSelfTest.ets`、`docs/benchmarks/`、`docs/teaching/` | **✅ 已完成** |
 
 ## 4. 历史遗留命名统一清理记录
 

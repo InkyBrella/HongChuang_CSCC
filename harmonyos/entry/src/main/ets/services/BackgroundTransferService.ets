@@ -45,6 +45,45 @@ let notificationPermissionPrompted: boolean = false;
 /** 上一次进度通知发布时间（毫秒时间戳）。 */
 let lastProgressNotifyMs: number = 0;
 
+/** 实况窗发布失败降级日志仅输出一次，避免高频刷屏。 */
+let liveViewFallbackLogged: boolean = false;
+
+export type ContinuousTaskCancelHandler = () => void;
+
+const cancelHandlers: ContinuousTaskCancelHandler[] = [];
+
+export function registerContinuousTaskCancelHandler(handler: ContinuousTaskCancelHandler): void {
+  if (cancelHandlers.indexOf(handler) < 0) {
+    cancelHandlers.push(handler);
+  }
+}
+
+export function unregisterContinuousTaskCancelHandler(handler: ContinuousTaskCancelHandler): void {
+  const index = cancelHandlers.indexOf(handler);
+  if (index >= 0) {
+    cancelHandlers.splice(index, 1);
+  }
+}
+
+function parsePercentFromDetail(detail: string): number {
+  const match = detail.match(/(\d{1,3})\s*%/);
+  if (match !== null && match.length >= 2) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) {
+      return Math.min(100, Math.max(0, Math.floor(parsed)));
+    }
+  }
+  return 0;
+}
+
+function extractFileNameFromDetail(detail: string): string {
+  const sepIndex = detail.indexOf(' · ');
+  if (sepIndex > 0) {
+    return detail.substring(0, sepIndex);
+  }
+  return detail;
+}
+
 /**
  * 更新应用前后台状态标记。
  *
@@ -70,15 +109,25 @@ export function isAbilityInBackground(): boolean {
  *
  * @param context 应用上下文
  */
-async function syncBackgroundRunning(context: common.Context): Promise<void> {
+async function syncBackgroundRunning(context: common.Context, allowStart: boolean = true): Promise<void> {
   if (!cancelListenerRegistered) {
     cancelListenerRegistered = true;
     try {
       backgroundTaskManager.on('continuousTaskCancel',
-        (_info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+        (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
           bgRunningStarted = false;
           activeBgModesKey = '';
           activeNotificationId = transferNotificationId;
+          hilog.warn(logDomain, logTag, '系统触发长时任务取消回调 reason=%{public}d id=%{public}d',
+            typeof info.reason === 'number' ? info.reason : -1,
+            typeof info.id === 'number' ? info.id : -1);
+          const snapshot: ContinuousTaskCancelHandler[] = cancelHandlers.slice();
+          for (let index = 0; index < snapshot.length; index++) {
+            try {
+              snapshot[index]();
+            } catch (_) {
+            }
+          }
         });
     } catch (_) {
       // 监听注册失败不影响长时任务的正常申请与释放。
@@ -104,6 +153,9 @@ async function syncBackgroundRunning(context: common.Context): Promise<void> {
     return;
   }
   if (!bgRunningStarted) {
+    if (!allowStart) {
+      return;
+    }
     let agent: WantAgent | undefined = undefined;
     try {
       const info: wantAgent.WantAgentInfo = {
@@ -174,19 +226,23 @@ export async function beginTransferKeepAlive(context: common.Context, title: str
     }
   }
   await syncBackgroundRunning(context);
-  await updateTransferKeepAliveProgress(title, detail, true);
+  await updateTransferKeepAliveProgress(title, detail, true, 0, detail);
 }
 
 /**
- * 发布（或节流更新）传输保活进度通知。
+ * 发布（或节流更新）传输保活进度通知：
+ * 优先按鸿蒙 dataTransfer 长时任务规范发布系统实况窗（NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW + typeCode=8 +
+ * SlotType.LIVE_VIEW + downloadTemplate），若目标系统/渠道不支持则自动平滑回退至普通文本通知。
  * 非 force 调用将按 800 毫秒间隔节流。
  *
  * @param title 通知标题
  * @param detail 通知正文
  * @param force 是否跳过节流强制发布
+ * @param progressPercent 可选显式百分比（0..100）
+ * @param fileName 可选文件名（用于实况窗 downloadTemplate）
  */
 export async function updateTransferKeepAliveProgress(title: string, detail: string,
-  force: boolean = false): Promise<void> {
+  force: boolean = false, progressPercent?: number, fileName?: string): Promise<void> {
   if (activeTransferTasks <= 0) {
     return;
   }
@@ -195,7 +251,46 @@ export async function updateTransferKeepAliveProgress(title: string, detail: str
     return;
   }
   lastProgressNotifyMs = now;
-  const request: notificationManager.NotificationRequest = {
+  const pct: number = progressPercent !== undefined && Number.isFinite(progressPercent)
+    ? Math.min(100, Math.max(0, Math.floor(progressPercent)))
+    : parsePercentFromDetail(detail);
+  const resolvedFileName: string = fileName !== undefined && fileName.length > 0
+    ? fileName
+    : extractFileNameFromDetail(detail);
+  const templateData: Record<string, Object> = {
+    'title': title,
+    'fileName': resolvedFileName,
+    'progressValue': pct,
+    'progressMaxValue': 100
+  };
+  const downloadTemplate: notificationManager.NotificationTemplate = {
+    name: 'downloadTemplate',
+    data: templateData
+  };
+  const liveViewRequest: notificationManager.NotificationRequest = {
+    id: activeNotificationId,
+    notificationSlotType: notificationManager.SlotType.LIVE_VIEW,
+    content: {
+      notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW,
+      systemLiveView: {
+        typeCode: 8,
+        title: title,
+        text: detail
+      }
+    },
+    template: downloadTemplate
+  };
+  try {
+    await notificationManager.publish(liveViewRequest);
+    return;
+  } catch (error) {
+    if (!liveViewFallbackLogged) {
+      liveViewFallbackLogged = true;
+      const msg = error instanceof Error ? error.message : String(error);
+      hilog.warn(logDomain, logTag, '实况窗进度通知发布失败，回退普通文本通知: %{public}s', msg);
+    }
+  }
+  const fallbackRequest: notificationManager.NotificationRequest = {
     id: activeNotificationId,
     content: {
       notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
@@ -206,7 +301,7 @@ export async function updateTransferKeepAliveProgress(title: string, detail: str
     }
   };
   try {
-    await notificationManager.publish(request);
+    await notificationManager.publish(fallbackRequest);
   } catch (_) {
   }
 }
@@ -223,7 +318,7 @@ export async function endTransferKeepAlive(context: common.Context): Promise<voi
   }
   if (activeTransferTasks === 0) {
     const prevNotifyId = activeNotificationId;
-    await syncBackgroundRunning(context);
+    await syncBackgroundRunning(context, false);
     if (prevNotifyId === transferNotificationId) {
       try {
         await notificationManager.cancel(transferNotificationId);
@@ -240,7 +335,7 @@ export async function endTransferKeepAlive(context: common.Context): Promise<voi
  */
 export async function beginScreenKeepAlive(context: common.Context): Promise<void> {
   activeScreenTasks += 1;
-  await syncBackgroundRunning(context);
+  await syncBackgroundRunning(context, true);
 }
 
 /**
@@ -252,5 +347,5 @@ export async function endScreenKeepAlive(context: common.Context): Promise<void>
   if (activeScreenTasks > 0) {
     activeScreenTasks -= 1;
   }
-  await syncBackgroundRunning(context);
+  await syncBackgroundRunning(context, false);
 }

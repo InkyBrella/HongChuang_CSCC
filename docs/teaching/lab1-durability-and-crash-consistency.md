@@ -9,7 +9,7 @@
 ## 1. 实验目的
 
 1. **辨析两类截然不同的“崩溃”**：理解为什么“应用程序被 `kill -9` 强杀”时写入 `FileStream` 的数据通常不会丢失，而“操作系统内核崩溃或整机断电”时未显式刷盘的数据与元数据会发生乱序落盘与半截撕裂（Torn Write）。
-2. **掌握断点续传存储引擎的持久化不变式**：通过剖析 `UploadStore` 源码，掌握“**预分配数据文件 → 写入分块 → `Flush(flushToDisk: true)` 数据刷盘屏障 → 写透临时元数据 `.tmp` → 同卷写透原子替换 `meta.json`**”的严格顺序协议。
+2. **掌握断点续传存储引擎的持久化不变式**：通过剖析 `UploadStore` 源码，掌握“**写入 `data.part` 分块 → `Flush(flushToDisk: true)` 数据刷盘屏障 → 写透临时元数据 `.tmp` → 同卷写透原子替换 `meta.json`**”的严格顺序协议。
 3. **体验系统级崩溃一致性枚举验证思想**：借鉴 OSDI'14 经典论文 *ALICE: Application-Level Intelligent Crash Explorer* 的核心思想，运行 `CrashStateEnumerator` 枚举断电瞬间未跨越持久化屏障的四类典型刷页重排与 4 KiB / 半截撕裂快照，亲手复现并定位三种典型文件系统持久化缺陷。
 4. **量化持久化安全性与 I/O 吞吐率的工程权衡**：测量不同检查点刷盘间隔（`commitIntervalChunks = 1, 4, 8, 16`）下的系统调用次数与吞吐率变化。
 
@@ -85,7 +85,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 打开 `./lab1-bench/p5-e2-commit-intervals-5rounds.json` 与 `./lab1-bench/p5-e11-powerloss-resume-5rounds.json`，分析：
 1. 当 `commitIntervalChunks` 从 `1`（每 `1 MiB` 刷盘一次）增大到 `4`、`8`、`16` 时，单次 `16 MiB` 上传触发的 `dataStreamFlushesPerUpload` 和 `atomicMetaAndInboxMovesPerUpload` 分别下降了多少倍？平均吞吐率（`throughputMiBpsMean`）变化幅度如何？
-2. 查看 `p5-e11-powerloss-resume-5rounds.json`：当 `commitIntervalChunks = 4`、上传完第 7 个 `1 MiB` 分块尚未到达第 8 块检查点时发生断电崩溃，重启后的 `Recover()` 将续传偏移回退到了多少字节？这一回退是否违反崩溃一致性协议？最多需要重传多少数据？
+2. 查看 `p5-e11-powerloss-resume-5rounds.json`（真实操作系统子进程强杀恢复实验，`crashInjectionMethod = os_process_kill_terminate_process_without_dispose`）：当独立子进程在 `commitIntervalChunks = 4` 下写完第 7 个 `1 MiB` 分块（`preRecoverPartBytesPerRound = 7,340,032 B`）、未到达第 8 块检查点即被父进程以 `Process.Kill` 强制终止时，重启后的 `Recover()` 将 `data.part` 截断并把续传偏移回退到了多少字节（`postRecoverPartBytesPerRound`）？这一回退是否违反崩溃一致性协议？最多需要重传多少数据？并说明为什么本实验验证的是**进程强杀后的未提交尾部回退**，而整机掉电刷页重排需要借助任务一的崩溃枚举器验证。
 
 ### 任务三：动手实验——修改代码制造缺陷并观察测试拦截（拓展 20 分）
 

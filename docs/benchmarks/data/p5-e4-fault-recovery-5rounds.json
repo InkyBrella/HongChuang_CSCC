@@ -1,48 +1,51 @@
 {
   "experiment": "E4-FaultInjectionAndSelfHealing",
+  "scope": "simulated_client_fault_injection_against_real_kestrel_host",
   "environment": {
-    "osDescription": "Microsoft Windows 10.0.22631",
+    "osDescription": "Microsoft Windows 10.0.26300",
     "frameworkDescription": ".NET 10.0.16",
     "processArchitecture": "X64",
-    "processorCount": 16,
-    "measuredAtUtc": "2026-12-14T19:17:06.8995568+00:00"
+    "processorCount": 32,
+    "measuredAtUtc": "2026-12-15T16:52:51.464919+00:00"
   },
   "rounds": 5,
+  "totalChecks": 20,
+  "passedChecks": 20,
   "recoveryRatePercent": 100,
   "chunkBitFlip422RecoveryMs": {
     "rounds": 5,
-    "mean": 35.964,
-    "stdDev": 10.333,
-    "p50": 33.735,
-    "p95": 49.927,
-    "min": 28.462,
-    "max": 53.967
+    "mean": 68.542,
+    "stdDev": 16.609,
+    "p50": 58.055,
+    "p95": 90.682,
+    "min": 56.27,
+    "max": 94.21
   },
   "offerMutated410DetectMs": {
     "rounds": 5,
-    "mean": 1.305,
-    "stdDev": 2.037,
-    "p50": 0.396,
-    "p95": 4.047,
-    "min": 0.362,
-    "max": 4.95
+    "mean": 2.116,
+    "stdDev": 2.525,
+    "p50": 1.09,
+    "p95": 5.566,
+    "min": 0.538,
+    "max": 6.594
   },
   "orphanConflict409TakeoverMs": {
     "rounds": 5,
-    "mean": 9.168,
-    "stdDev": 3.896,
-    "p50": 7.444,
-    "p95": 14.539,
-    "min": 6.638,
-    "max": 16.002
+    "mean": 38.113,
+    "stdDev": 3.208,
+    "p50": 38.909,
+    "p95": 41.425,
+    "min": 34.218,
+    "max": 41.688
   },
   "serverEpochOfflineCatchUpMs": {
     "rounds": 5,
-    "mean": 0.176,
-    "stdDev": 0.385,
-    "p50": 0.004,
-    "p95": 0.693,
-    "min": 0.003,
-    "max": 0.864
+    "mean": 0.257,
+    "stdDev": 0.562,
+    "p50": 0.007,
+    "p95": 1.012,
+    "min": 0.002,
+    "max": 1.262
   }
 }

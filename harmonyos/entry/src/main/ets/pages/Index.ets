@@ -49,7 +49,7 @@ import {
 } from '../services/DiscoveryUiBridge';
 import { prepareUpload } from '../upload/UploadFile';
 import { loadUploadDraft, saveUploadDraft } from '../upload/UploadDraftStore';
-import { cancelUpload } from '../upload/UploadClient';
+import { cancelUpload, hasActiveUpload } from '../upload/UploadClient';
 import {
   ScreenSessionUiState,
   ScreenShareSessionManager,
@@ -81,6 +81,7 @@ struct Index {
   @State private inboundMessages: InboundComputerMessage[] = [];
   @State private clockSyncText: string = '';
   private noticeHideTimer: number = -1;
+  private handlingShareFile: boolean = false;
 
   private controlEventHandler: () => void = () => {};
   private connectionNoticeHandler: (kind: ConnectionNoticeKind, message: string) => void =
@@ -472,45 +473,82 @@ struct Index {
       return;
     }
     if (payload.payloadType === 'file' && payload.fileUri.length > 0) {
-      const context = this.hostContext();
-      let summary: SavedPairingSummary | undefined = undefined;
-      try {
-        summary = await loadPairingSummary();
-      } catch (_) {
-        summary = undefined;
+      if (this.handlingShareFile) {
+        this.getUIContext().getPromptAction().showToast({
+          message: '正在处理上一份系统分享文件，请稍候…',
+          duration: 2000
+        });
+        return;
       }
-      if (context !== undefined && summary !== undefined) {
+      this.handlingShareFile = true;
+      try {
+        const context = this.hostContext();
+        let summary: SavedPairingSummary | undefined = undefined;
         try {
-          // 载入新分享文件前，尽力取消该设备滞留的旧上传任务。
-          try {
-            const prevDraft = await loadUploadDraft(context, summary.deviceId);
-            if (prevDraft !== undefined && prevDraft.createAttempted) {
-              await cancelUpload(prevDraft);
-            }
-          } catch (_) {
-            // 旧任务取消失败不阻塞新分享文件的载入。
-          }
-          const uploadDraft = await prepareUpload(payload.fileUri, summary.deviceId);
-          await saveUploadDraft(context, uploadDraft);
+          summary = await loadPairingSummary();
         } catch (_) {
-          this.getUIContext().getPromptAction().showToast({ message: '无法读取分享的文件，请重试', duration: 2800 });
-          return;
+          summary = undefined;
         }
-        const names = this.navStack.getAllPathName();
-        if (names.length > 0 && names[names.length - 1] === 'PairAndUpload') {
-          this.navStack.pop();
+        if (context !== undefined && summary !== undefined) {
+          const navigateToUploadPage = (replaceIfPresent: boolean): void => {
+            const names = this.navStack.getAllPathName();
+            const top = names.length > 0 ? names[names.length - 1] : '';
+            if (replaceIfPresent && (top === 'PairAndUpload' || top === 'Diagnostics')) {
+              this.navStack.replacePathByName('PairAndUpload', '', false);
+            } else if (top !== 'PairAndUpload' && top !== 'Diagnostics') {
+              this.navStack.pushPathByName('PairAndUpload', '');
+            }
+          };
+          if (hasActiveUpload(summary.deviceId)) {
+            navigateToUploadPage(false);
+            this.getUIContext().getPromptAction().showToast({
+              message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
+              duration: 2800
+            });
+            return;
+          }
+          try {
+            // 载入新分享文件前，尽力取消该设备滞留的非活动旧上传任务。
+            try {
+              const prevDraft = await loadUploadDraft(context, summary.deviceId);
+              if (prevDraft !== undefined && prevDraft.createAttempted && !hasActiveUpload(summary.deviceId)) {
+                await cancelUpload(prevDraft);
+              }
+            } catch (_) {
+              // 旧任务取消失败不阻塞新分享文件的载入。
+            }
+            const uploadDraft = await prepareUpload(payload.fileUri, summary.deviceId);
+            // 哈希计算耗时较长，落盘前再次复核是否已有进行中的上传，避免 TOCTOU 覆盖活动草稿。
+            if (hasActiveUpload(summary.deviceId)) {
+              navigateToUploadPage(false);
+              this.getUIContext().getPromptAction().showToast({
+                message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
+                duration: 2800
+              });
+              return;
+            }
+            await saveUploadDraft(context, uploadDraft);
+          } catch (_) {
+            this.getUIContext().getPromptAction().showToast({ message: '无法读取分享的文件，请重试', duration: 2800 });
+            return;
+          }
+          navigateToUploadPage(true);
+          this.getUIContext().getPromptAction().showToast({
+            message: '已载入系统分享文件，请点击「上传到 Windows」确认发送',
+            duration: 2800
+          });
+        } else {
+          const names = this.navStack.getAllPathName();
+          if (names.length === 0 || names[names.length - 1] !== 'PairAndUpload') {
+            this.navStack.pushPathByName('PairAndUpload', '');
+          }
+          this.getUIContext().getPromptAction().showToast({
+            message: '请先与电脑完成配对后再发送分享文件',
+            duration: 2800
+          });
         }
-        this.navStack.pushPathByName('PairAndUpload', '');
-        this.getUIContext().getPromptAction().showToast({
-          message: '已载入系统分享文件，请点击「上传到 Windows」确认发送',
-          duration: 2800
-        });
-      } else {
-        this.navStack.pushPathByName('PairAndUpload', '');
-        this.getUIContext().getPromptAction().showToast({
-          message: '请先与电脑完成配对后再发送分享文件',
-          duration: 2800
-        });
+      } finally {
+        this.handlingShareFile = false;
       }
     }
   }

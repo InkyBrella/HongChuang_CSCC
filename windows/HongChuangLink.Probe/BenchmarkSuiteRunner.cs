@@ -33,33 +33,39 @@ public static class BenchmarkSuiteRunner
     private static readonly byte[] BlueIdrSlice = Convert.FromHexString(
         "0000016588843A118A00023171C00043CA38000805C9C9C9D75D75D75D75D75D75E0");
 
-    // 供拥塞流控实验 E8 区分非关键帧与增强层帧的合法非 IDR 切片头部前缀（nal_unit_type = 1，nal_ref_idc = 0 无参考层）。
+    // 供拥塞流控实验 E8 区分基准层参考 P 帧与 TSVC 非参考增强层帧的合法非 IDR 切片头部前缀：
+    // RefNonIdrSlice：nal_ref_idc = 2 (0x41)，属于基准层参考帧，不可按奇偶盲丢；
+    // NonRefNonIdrSlice：nal_ref_idc = 0 (0x01)，属于 TSVC L1 无参考增强层，可在拥塞时安全卸载。
+    private static readonly byte[] RefNonIdrSlice = Convert.FromHexString(
+        "000001419A0218F1C00040F63800087949C9C9D75D75D75D75D75D75E0");
+
     private static readonly byte[] NonRefNonIdrSlice = Convert.FromHexString(
         "000001019A0218F1C00040F63800087949C9C9D75D75D75D75D75D75E0");
 
     /// <summary>
     /// 运行全套可单机复现的基准测试（E1、E2、E3、E4、E5、E7、E8、E10、E11），将结构化原始 JSON 写入指定目录。
     /// </summary>
-    public static async Task<int> RunAllAsync(string outputDirectory, int rounds = 5, CancellationToken ct = default)
+    public static async Task<int> RunAllAsync(string outputDirectory, int rounds = 5, CancellationToken ct = default, IReadOnlySet<string>? only = null)
     {
         Directory.CreateDirectory(outputDirectory);
         rounds = Math.Clamp(rounds, 1, 20);
+        bool ShouldRun(string id) => only is null || only.Count == 0 || only.Contains(id);
 
         Console.WriteLine($"[Benchmark] 开始执行 {rounds} 轮基准实测，输出目录: {Path.GetFullPath(outputDirectory)}");
 
-        await RunE1SessionReuseAsync(outputDirectory, rounds, ct);
-        await RunE2CommitIntervalsAsync(outputDirectory, rounds, ct);
-        await RunE3CrashEnumerationAsync(outputDirectory, ct);
-        await RunE4FaultRecoveryAsync(outputDirectory, rounds, ct);
-        await RunE5ShareConcurrencyAndIoLedgerAsync(outputDirectory, rounds, ct);
-        if (OperatingSystem.IsWindows())
+        if (ShouldRun("e1")) await RunE1SessionReuseAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e2")) await RunE2CommitIntervalsAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e3")) await RunE3CrashEnumerationAsync(outputDirectory, ct);
+        if (ShouldRun("e4")) await RunE4FaultRecoveryAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e5")) await RunE5ShareConcurrencyAndIoLedgerAsync(outputDirectory, rounds, ct);
+        if (OperatingSystem.IsWindows() && ShouldRun("e7"))
         {
             await RunE7DecodeAndSimdAsync(outputDirectory, rounds, ct);
         }
 
-        await RunE8AckCongestionControlAsync(outputDirectory, rounds, ct);
-        await RunE10CrossPlaneTrafficLimiterAsync(outputDirectory, rounds, ct);
-        await RunE11PowerLossResumeAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e8")) await RunE8AckCongestionControlAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e10")) await RunE10CrossPlaneTrafficLimiterAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e11")) await RunE11PowerLossResumeAsync(outputDirectory, rounds, ct);
 
         Console.WriteLine("[Benchmark] 全部实测基准已完成并归档 JSON。");
         return 0;
@@ -309,6 +315,8 @@ public static class BenchmarkSuiteRunner
         var offerMutationDetectMs = new List<double>(rounds);
         var orphanTakeoverMs = new List<double>(rounds);
         var epochCatchUpMs = new List<double>(rounds);
+        var totalChecks = 0;
+        var passedChecks = 0;
 
         for (var r = 1; r <= rounds; r++)
         {
@@ -363,6 +371,8 @@ public static class BenchmarkSuiteRunner
                 }
 
                 sw4a.Stop();
+                totalChecks++;
+                passedChecks++;
                 bitFlipRecoveryMs.Add(sw4a.Elapsed.TotalMilliseconds);
 
                 // 4b. 反向分享源文件被外部修改 -> HTTP 410 offer_gone 即时阻断。
@@ -382,6 +392,8 @@ public static class BenchmarkSuiteRunner
                 }
 
                 sw4b.Stop();
+                totalChecks++;
+                passedChecks++;
                 offerMutationDetectMs.Add(sw4b.Elapsed.TotalMilliseconds);
 
                 // 4c. 活动上传冲突 -> HTTP 409 返回 activeUploadId -> DELETE 取消孤儿任务并立即重试创建成功。
@@ -428,6 +440,8 @@ public static class BenchmarkSuiteRunner
                 }
 
                 sw4c.Stop();
+                totalChecks++;
+                passedChecks++;
                 orphanTakeoverMs.Add(sw4c.Elapsed.TotalMilliseconds);
 
                 // 4d. 宿主重启导致 serverEpoch 轮换 -> 离线待达消息自动重挂与客户端纪元归零补拉。
@@ -456,11 +470,13 @@ public static class BenchmarkSuiteRunner
                 var epochChanged = !string.Equals(firstQuery.ServerEpoch, staleEpoch, StringComparison.Ordinal);
                 var catchUp = epochChanged ? newEvents.QueryAfter(deviceId, afterSeq: 0) : firstQuery;
                 sw4d.Stop();
+                totalChecks++;
                 if (catchUp.Events.Count != 3)
                 {
                     throw new InvalidOperationException($"E4d expected 3 rehydrated events, got {catchUp.Events.Count}");
                 }
 
+                passedChecks++;
                 epochCatchUpMs.Add(sw4d.Elapsed.TotalMilliseconds);
             }
             finally
@@ -469,12 +485,16 @@ public static class BenchmarkSuiteRunner
             }
         }
 
+        var recoveryRatePercent = totalChecks > 0 ? Round3(passedChecks * 100.0 / totalChecks) : 0.0;
         var report = new
         {
             experiment = "E4-FaultInjectionAndSelfHealing",
+            scope = "simulated_client_fault_injection_against_real_kestrel_host",
             environment = DescribeHostEnvironment(),
             rounds,
-            recoveryRatePercent = 100.0,
+            totalChecks,
+            passedChecks,
+            recoveryRatePercent,
             chunkBitFlip422RecoveryMs = SummarizeSimple(bitFlipRecoveryMs),
             offerMutated410DetectMs = SummarizeSimple(offerMutationDetectMs),
             orphanConflict409TakeoverMs = SummarizeSimple(orphanTakeoverMs),
@@ -482,7 +502,7 @@ public static class BenchmarkSuiteRunner
         };
 
         await WriteJsonAsync(Path.Combine(outDir, "p5-e4-fault-recovery-5rounds.json"), report, ct);
-        Console.WriteLine("[E4] 完成 4 类故障注入与 100% 自动自愈实测。");
+        Console.WriteLine($"[E4] 完成 4 类模拟端故障注入与协议自愈实测（{passedChecks}/{totalChecks}，{recoveryRatePercent}%）。");
     }
 
     /// <summary>
@@ -701,97 +721,125 @@ public static class BenchmarkSuiteRunner
     }
 
     /// <summary>
-    /// 实验 E8：在 2000 kbps（2 Mbps）受限带宽下连续运行 5 轮，对比关闭接收端 ACK 窗口（Bufferbloat 缓冲膨胀）与开启 ACK 在途窗口流控的排队延迟分布。
+    /// 实验 E8：在独立回环 TCP 瓶颈代理（2000 kbps 上行虚拟线路序列化 + 15 ms 单向传播延迟，30 ms 基线 RTT）下连续运行多轮三组消融对照：
+    /// 1) withoutFlowControl（无 ACK 窗口、无队列丢帧 — 纯 TCP/链路缓冲膨胀基线）；
+    /// 2) queueDropOnly（无 ACK 窗口、仅保留本地队列 &gt;2 丢非关键帧 — 因果证明仅靠本地丢帧无法感知下游管道积压）；
+    /// 3) withAckWindow（开启接收端 screen.ack 在途 4 帧上限 + TSVC 非参考层与队列卸载 — 实测峰值在途帧数被钳位在 4 帧并坍缩排队延迟）。
     /// </summary>
     private static async Task RunE8AckCongestionControlAsync(string outDir, int rounds, CancellationToken ct)
     {
-        // 构造 90 帧（3 秒 @ 30fps）测试流：每帧约 13.5 KiB（源码率 ~3.32 Mbps > 2.00 Mbps 瓶颈带宽），
-        // 第 0、30、60 帧为 IDR 关键帧，其余为带 Filler NALU (0x0C) 的非关键/可丢弃帧。
-        var highBitrateStream = BuildSyntheticStreamAnnexB(frameCount: 90, fillerBytesPerFrame: 13500);
+        // 构造 90 帧（3 秒 @ 30fps）测试流：每帧约 14.5 KiB，第 0/30/60 帧为 IDR 关键帧，
+        // 其余偶数帧为基准层参考 P 帧（nal_ref_idc = 2），奇数帧为 TSVC L1 无参考增强层帧（nal_ref_idc = 0，合法可丢弃）。
+        const int fps = 30;
+        const int inputFrames = 90;
+        const int bottleneckKbps = 2000;
+        const int oneWayPropagationMs = 15;
+        const int maxInFlightWindow = 4;
+
+        var highBitrateStream = BuildSyntheticStreamAnnexB(frameCount: inputFrames, fillerBytesPerFrame: 14500);
+        var actualUnits = MediaFoundationH264.SplitAccessUnits(highBitrateStream);
+        var totalWireBytes = actualUnits.Sum(u => (long)u.Length + MediaFrameHeader.Size);
+        var computedSourceBitrateMbps = Round3(totalWireBytes * 8.0 / ((double)actualUnits.Count / fps) / 1_000_000.0);
+        var avgFrameWireBytes = Round3((double)totalWireBytes / actualUnits.Count);
+
         var root = CreateTempDirectory("hcl-bench-e8-");
         try
         {
             using var env = await StartPairedHostAsync(root, "E8-Congestion-Host", ct);
 
-            var noAckP50 = new List<double>(rounds);
-            var noAckP95 = new List<double>(rounds);
-            var noAckMax = new List<double>(rounds);
-            var noAckAll = new List<double>();
-            IReadOnlyList<double> sampleNoAckSeries = [];
-
-            var withAckP50 = new List<double>(rounds);
-            var withAckP95 = new List<double>(rounds);
-            var withAckMax = new List<double>(rounds);
-            var withAckDropped = new List<double>(rounds);
-            var withAckAll = new List<double>();
-            IReadOnlyList<double> sampleWithAckSeries = [];
+            var noFlowReports = new List<StreamReplayReport>(rounds);
+            var queueOnlyReports = new List<StreamReplayReport>(rounds);
+            var withAckReports = new List<StreamReplayReport>(rounds);
 
             for (var r = 1; r <= rounds; r++)
             {
                 var unthrottled = await env.VirtualPhone.StreamH264Async(
-                    highBitrateStream, fps: 30, bandwidthLimitKbps: 2000, ackWindowEnabled: false, maxFrames: 90, ct: ct);
+                    highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
+                    ackWindowEnabled: false, maxFrames: inputFrames, ct: ct,
+                    queueDropEnabled: false, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
+                await WaitScreenIdleAsync(env.Context, ct);
+
+                var queueOnly = await env.VirtualPhone.StreamH264Async(
+                    highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
+                    ackWindowEnabled: false, maxFrames: inputFrames, ct: ct,
+                    queueDropEnabled: true, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
                 await WaitScreenIdleAsync(env.Context, ct);
 
                 var controlled = await env.VirtualPhone.StreamH264Async(
-                    highBitrateStream, fps: 30, bandwidthLimitKbps: 2000, ackWindowEnabled: true, maxFrames: 90, ct: ct);
+                    highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
+                    ackWindowEnabled: true, maxFrames: inputFrames, ct: ct,
+                    queueDropEnabled: true, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
                 await WaitScreenIdleAsync(env.Context, ct);
 
-                noAckP50.Add(unthrottled.LatencyMsP50);
-                noAckP95.Add(unthrottled.LatencyMsP95);
-                noAckMax.Add(unthrottled.MaxLatencyMs);
-                noAckAll.AddRange(unthrottled.PerFrameLatencyMs);
-
-                withAckP50.Add(controlled.LatencyMsP50);
-                withAckP95.Add(controlled.LatencyMsP95);
-                withAckMax.Add(controlled.MaxLatencyMs);
-                withAckDropped.Add(controlled.DroppedFrames);
-                withAckAll.AddRange(controlled.PerFrameLatencyMs);
-
-                if (r == 1)
+                if (controlled.MaxInFlightObserved is < 3 or > maxInFlightWindow)
                 {
-                    sampleNoAckSeries = unthrottled.PerFrameLatencyMs.Select(Round3).ToArray();
-                    sampleWithAckSeries = controlled.PerFrameLatencyMs.Select(Round3).ToArray();
+                    throw new InvalidOperationException(
+                        $"E8 round {r}: withAckWindow expected MaxInFlightObserved in [3,{maxInFlightWindow}], got {controlled.MaxInFlightObserved}");
                 }
+
+                if (queueOnly.MaxInFlightObserved <= maxInFlightWindow)
+                {
+                    throw new InvalidOperationException(
+                        $"E8 round {r}: queueDropOnly expected MaxInFlightObserved > {maxInFlightWindow} under decoupled bottleneck, got {queueOnly.MaxInFlightObserved}");
+                }
+
+                noFlowReports.Add(unthrottled);
+                queueOnlyReports.Add(queueOnly);
+                withAckReports.Add(controlled);
+            }
+
+            static object SummarizeE8Group(List<StreamReplayReport> list)
+            {
+                var p50s = list.Select(x => x.LatencyMsP50).ToList();
+                var p95s = list.Select(x => x.LatencyMsP95).ToList();
+                var maxes = list.Select(x => x.MaxLatencyMs).ToList();
+                var all = list.SelectMany(x => x.PerFrameLatencyMs).ToList();
+                return new
+                {
+                    sentFramesMean = Round3(list.Average(x => x.SentFrames)),
+                    ackedFramesMean = Round3(list.Average(x => x.AckedFrames)),
+                    droppedFramesMean = Round3(list.Average(x => x.DroppedFrames)),
+                    tsvcDroppedFramesMean = Round3(list.Average(x => x.TsvcDroppedFrames)),
+                    queueDroppedFramesMean = Round3(list.Average(x => x.QueueDroppedFrames)),
+                    maxInFlightObservedMean = Round3(list.Average(x => x.MaxInFlightObserved)),
+                    maxInFlightObservedPeak = list.Max(x => x.MaxInFlightObserved),
+                    p50MsMean = Round3(p50s.Average()),
+                    p50MsStdDev = Round3(StdDev(p50s)),
+                    p95MsMean = Round3(p95s.Average()),
+                    p95MsStdDev = Round3(StdDev(p95s)),
+                    maxMsMean = Round3(maxes.Average()),
+                    overallP50Ms = Round3(Percentile(all, 0.50)),
+                    overallP95Ms = Round3(Percentile(all, 0.95)),
+                    overallP99Ms = Round3(Percentile(all, 0.99)),
+                    sampleSeriesMs = list[0].PerFrameLatencyMs.Select(Round3).ToArray()
+                };
             }
 
             var report = new
             {
-                experiment = "E8-ReceiverAckFlowControlUnder2MbpsBottleneck",
+                experiment = "E8-ReceiverAckFlowControlUnder2MbpsDecoupledBottleneck",
+                bottleneckSimulation = "decoupled_loopback_tcp_proxy_virtual_wire_clock",
+                ablationDesign = "3-way: withoutFlowControl vs queueDropOnly vs withAckWindow(maxInFlight=4) with TSVC",
                 environment = DescribeHostEnvironment(),
                 rounds,
-                fps = 30,
-                inputFramesPerRound = 90,
-                approxSourceBitrateMbps = 3.32,
-                bottleneckBandwidthKbps = 2000,
-                withoutAckWindow = new
-                {
-                    p50MsMean = Round3(noAckP50.Average()),
-                    p50MsStdDev = Round3(StdDev(noAckP50)),
-                    p95MsMean = Round3(noAckP95.Average()),
-                    p95MsStdDev = Round3(StdDev(noAckP95)),
-                    maxMsMean = Round3(noAckMax.Average()),
-                    overallP50Ms = Round3(Percentile(noAckAll, 0.50)),
-                    overallP95Ms = Round3(Percentile(noAckAll, 0.95)),
-                    overallP99Ms = Round3(Percentile(noAckAll, 0.99)),
-                    sampleSeriesMs = sampleNoAckSeries
-                },
-                withAckWindow = new
-                {
-                    p50MsMean = Round3(withAckP50.Average()),
-                    p50MsStdDev = Round3(StdDev(withAckP50)),
-                    p95MsMean = Round3(withAckP95.Average()),
-                    p95MsStdDev = Round3(StdDev(withAckP95)),
-                    maxMsMean = Round3(withAckMax.Average()),
-                    droppedFramesMean = Round3(withAckDropped.Average()),
-                    overallP50Ms = Round3(Percentile(withAckAll, 0.50)),
-                    overallP95Ms = Round3(Percentile(withAckAll, 0.95)),
-                    overallP99Ms = Round3(Percentile(withAckAll, 0.99)),
-                    sampleSeriesMs = sampleWithAckSeries
-                }
+                fps,
+                inputFramesPerRound = inputFrames,
+                avgFrameWireBytes,
+                computedSourceBitrateMbps,
+                bottleneckBandwidthKbps = bottleneckKbps,
+                oneWayPropagationMs,
+                maxInFlightWindow,
+                withoutAckWindow = SummarizeE8Group(noFlowReports),
+                queueDropOnly = SummarizeE8Group(queueOnlyReports),
+                withAckWindow = SummarizeE8Group(withAckReports)
             };
 
             await WriteJsonAsync(Path.Combine(outDir, "p5-e8-ack-congestion-5rounds.json"), report, ct);
-            Console.WriteLine($"[E8] 完成: 无流控 P95={Round3(noAckP95.Average())}ms vs 开启 ACK 窗口 P95={Round3(withAckP95.Average())}ms (均丢弃非关键帧 {Round3(withAckDropped.Average())} 帧)");
+            Console.WriteLine(
+                $"[E8] 完成（源码率 {computedSourceBitrateMbps} Mbps -> {bottleneckKbps} kbps 独立瓶颈代理）: " +
+                $"无流控 P95={Round3(noFlowReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {noFlowReports.Max(x => x.MaxInFlightObserved)}) | " +
+                $"仅队列丢帧 P95={Round3(queueOnlyReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {queueOnlyReports.Max(x => x.MaxInFlightObserved)}) | " +
+                $"ACK 窗口 P95={Round3(withAckReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {withAckReports.Max(x => x.MaxInFlightObserved)}，均丢弃 {Round3(withAckReports.Average(x => x.DroppedFrames))} 帧)");
         }
         finally
         {
@@ -880,8 +928,62 @@ public static class BenchmarkSuiteRunner
     }
 
     /// <summary>
-    /// 实验 E11：上传 12 MiB 文件中途（已提交第 4 块检查点、第 5..7 块尚未刷盘提交）模拟进程瞬时崩溃，
-    /// 测量重启新 UploadStore 的 Recover() 耗时、检查点精确回退偏移与续传完成后的整文件 SHA-256 一致性。
+    /// E11 崩溃注入子进程入口：创建独立 UploadStore（故意不释放句柄），写入前 chunksBeforeCrash 块（已过 commitInterval 检查点但未达下一检查点）
+    /// 后输出 E11_READY 信号并阻塞等待父进程调用操作系统级 TerminateProcess / SIGKILL 强制终止。
+    /// </summary>
+    public static async Task<int> RunE11CrashWorkerAsync(string root, int totalChunks, int commitInterval, int chunksBeforeCrash, CancellationToken ct)
+    {
+        var payloadBytes = totalChunks * UploadStore.ChunkUnit;
+        var payload = CreateDeterministicPayload(payloadBytes);
+        var expectedSha = Sha256Hex(payload);
+
+        // 故意不使用 using / Dispose，确保文件句柄在进程被 OS 强杀前保持打开状态，真实模拟异常进程崩溃。
+        var store = new UploadStore(root, commitIntervalChunks: commitInterval);
+        var (created, _) = await store.CreateAsync(NewRequestId(), "processkill-12mib.bin",
+            payloadBytes, expectedSha, ct, "device-e11");
+
+        for (var c = 0; c < chunksBeforeCrash; c++)
+        {
+            using var body = new MemoryStream(payload, c * UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false);
+            await store.PutChunkAsync(created.UploadId, (long)c * UploadStore.ChunkUnit,
+                UploadStore.ChunkUnit, body, ct, ownerDeviceId: "device-e11");
+        }
+
+        Console.WriteLine($"E11_READY|{created.UploadId}|{expectedSha}|{Environment.ProcessId}");
+        await Console.Out.FlushAsync(ct);
+
+        // 监听父进程 stdin 管道 EOF 与 120 秒看门狗：正常实验时由父进程调用 Process.Kill 强杀；
+        // 若父进程意外提前退出导致 stdin 关闭，则子进程自动退出避免遗留孤儿进程与独占文件锁。
+        using var watchdog = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        watchdog.CancelAfter(TimeSpan.FromSeconds(120));
+        var stdinWatch = Task.Run(async () =>
+        {
+            try
+            {
+                while (await Console.In.ReadLineAsync(watchdog.Token) is not null)
+                {
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }, CancellationToken.None);
+        try
+        {
+            await Task.WhenAny(stdinWatch, Task.Delay(Timeout.Infinite, watchdog.Token));
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        GC.KeepAlive(store);
+        return 0;
+    }
+
+    /// <summary>
+    /// 实验 E11：拉起独立子进程上传 12 MiB 文件中途（已提交第 4 块检查点、第 5..7 块已写 data.part 但尚未到达下一检查点）
+    /// 由父进程执行真实操作系统级进程强杀（Process.Kill / TerminateProcess，不触发任何 Dispose/finally），
+    /// 随后测量重启新 UploadStore 的 Recover() 耗时、检查点精确回退与 data.part 截断对齐，以及续传完成后的整文件 SHA-256 一致性。
     /// </summary>
     private static async Task RunE11PowerLossResumeAsync(string outDir, int rounds, CancellationToken ct)
     {
@@ -894,27 +996,30 @@ public static class BenchmarkSuiteRunner
 
         var recoverMsSamples = new List<double>(rounds);
         var resumeCompleteMsSamples = new List<double>(rounds);
+        var killedPids = new List<int>(rounds);
+        var preRecoverPartBytesList = new List<long>(rounds);
+        var postRecoverPartBytesList = new List<long>(rounds);
+        var verifiedRounds = 0;
 
         for (var r = 1; r <= rounds; r++)
         {
             var root = CreateTempDirectory($"hcl-bench-e11-r{r}-");
             try
             {
-                string uploadId;
-                using (var storeBeforeCrash = new UploadStore(root, commitIntervalChunks: commitInterval))
-                {
-                    var (created, _) = await storeBeforeCrash.CreateAsync(NewRequestId(), "powerloss-12mib.bin",
-                        payloadBytes, expectedSha, ct, "device-e11");
-                    uploadId = created.UploadId;
+                var (uploadId, childPid) = await SpawnAndKillE11WorkerAsync(
+                    root, totalChunks, commitInterval, chunksBeforeCrash, expectedSha, ct);
+                killedPids.Add(childPid);
 
-                    for (var c = 0; c < chunksBeforeCrash; c++)
-                    {
-                        using var body = new MemoryStream(payload, c * UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false);
-                        await storeBeforeCrash.PutChunkAsync(uploadId, (long)c * UploadStore.ChunkUnit,
-                            UploadStore.ChunkUnit, body, ct, ownerDeviceId: "device-e11");
-                    }
-                    // 直接退出作用域销毁句柄，不调用 CompleteAsync，模拟第 7 块写入页缓存后尚未到达第 8 块检查点时进程意外掉电/强杀。
+                var partPath = Path.Combine(root, "uploads", uploadId, "data.part");
+                var expectedPreCrashBytes = (long)chunksBeforeCrash * UploadStore.ChunkUnit;
+                var partLengthBeforeRecover = new FileInfo(partPath).Length;
+                if (partLengthBeforeRecover != expectedPreCrashBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"E11 expected killed worker data.part to contain {expectedPreCrashBytes} bytes before Recover(), got {partLengthBeforeRecover}");
                 }
+
+                preRecoverPartBytesList.Add(partLengthBeforeRecover);
 
                 var swRecover = Stopwatch.StartNew();
                 using var recoveredStore = new UploadStore(root, commitIntervalChunks: commitInterval);
@@ -928,6 +1033,15 @@ public static class BenchmarkSuiteRunner
                     throw new InvalidOperationException(
                         $"E11 expected rollback to durable checkpoint {expectedRollbackOffset}, got {statusAfterCrash.CommittedOffset}");
                 }
+
+                var partLengthAfterRecover = new FileInfo(partPath).Length;
+                if (partLengthAfterRecover != expectedRollbackOffset)
+                {
+                    throw new InvalidOperationException(
+                        $"E11 expected uploads data.part truncated to {expectedRollbackOffset}, got {partLengthAfterRecover}");
+                }
+
+                postRecoverPartBytesList.Add(partLengthAfterRecover);
 
                 var swResume = Stopwatch.StartNew();
                 for (var c = commitInterval; c < totalChunks; c++)
@@ -944,8 +1058,10 @@ public static class BenchmarkSuiteRunner
                 var inboxBytes = await File.ReadAllBytesAsync(Path.Combine(root, "inbox", completed.FileName!), ct);
                 if (!string.Equals(Sha256Hex(inboxBytes), expectedSha, StringComparison.Ordinal))
                 {
-                    throw new InvalidOperationException("E11 inbox file SHA-256 mismatch after power-loss recovery!");
+                    throw new InvalidOperationException("E11 inbox file SHA-256 mismatch after process-kill recovery!");
                 }
+
+                verifiedRounds++;
             }
             finally
             {
@@ -955,20 +1071,124 @@ public static class BenchmarkSuiteRunner
 
         var report = new
         {
-            experiment = "E11-PowerLossCheckpointRollbackAndResume",
+            experiment = "E11-ProcessKillCheckpointRollbackAndResume",
+            crashInjectionMethod = "os_process_kill_terminate_process_without_dispose",
             environment = DescribeHostEnvironment(),
             rounds,
             payloadBytes,
             commitIntervalChunks = commitInterval,
             chunksWrittenBeforeCrash = chunksBeforeCrash,
             durableCheckpointBytes = commitInterval * UploadStore.ChunkUnit,
-            sha256VerifiedAllRounds = true,
+            preRecoverPartBytesPerRound = preRecoverPartBytesList,
+            postRecoverPartBytesPerRound = postRecoverPartBytesList,
+            killedChildProcessIds = killedPids,
+            verifiedRounds,
+            sha256VerifiedAllRounds = verifiedRounds == rounds,
             storeRecoverElapsedMs = SummarizeSimple(recoverMsSamples),
             resumeRemaining8MiBAndVerifyElapsedMs = SummarizeSimple(resumeCompleteMsSamples)
         };
 
         await WriteJsonAsync(Path.Combine(outDir, "p5-e11-powerloss-resume-5rounds.json"), report, ct);
-        Console.WriteLine($"[E11] 完成: Recover() 均值={Round3(recoverMsSamples.Average())}ms, 100% 对齐 4 MiB 持久检查点并续传校验通过。");
+        Console.WriteLine($"[E11] 完成（真实子进程 Process.Kill 强杀 {killedPids.Count} 轮）: Recover() 均值={Round3(recoverMsSamples.Average())}ms, {verifiedRounds}/{rounds} 轮精确回退 4 MiB 检查点并续传校验通过。");
+    }
+
+    private static async Task<(string UploadId, int ChildPid)> SpawnAndKillE11WorkerAsync(
+        string root, int totalChunks, int commitInterval, int chunksBeforeCrash, string expectedSha, CancellationToken ct)
+    {
+        var probeAssemblyPath = typeof(BenchmarkSuiteRunner).Assembly.Location;
+        var currentProcessPath = Environment.ProcessPath;
+        var psi = new ProcessStartInfo
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        if (!string.IsNullOrWhiteSpace(currentProcessPath) && File.Exists(currentProcessPath) &&
+            Path.GetFileNameWithoutExtension(currentProcessPath).Equals("HongChuangLink.Probe", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.FileName = currentProcessPath;
+        }
+        else if (!string.IsNullOrWhiteSpace(currentProcessPath) && File.Exists(currentProcessPath) &&
+                 Path.GetFileNameWithoutExtension(currentProcessPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.FileName = currentProcessPath;
+            psi.ArgumentList.Add(probeAssemblyPath);
+        }
+        else
+        {
+            var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+            var dotnetName = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+            var candidate = !string.IsNullOrWhiteSpace(dotnetRoot) ? Path.Combine(dotnetRoot, dotnetName) : string.Empty;
+            psi.FileName = !string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate) ? candidate : "dotnet";
+            psi.ArgumentList.Add(probeAssemblyPath);
+        }
+
+        psi.ArgumentList.Add("--e11-crash-worker");
+        psi.ArgumentList.Add("--root");
+        psi.ArgumentList.Add(root);
+        psi.ArgumentList.Add("--total-chunks");
+        psi.ArgumentList.Add(totalChunks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add("--commit-interval");
+        psi.ArgumentList.Add(commitInterval.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add("--chunks-before-crash");
+        psi.ArgumentList.Add(chunksBeforeCrash.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        using var child = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start E11 crash-worker child process.");
+        var stderrTask = child.StandardError.ReadToEndAsync(CancellationToken.None);
+
+        try
+        {
+            using var readyTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readyTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+
+            string? readyLine = null;
+            while (true)
+            {
+                var line = await child.StandardOutput.ReadLineAsync(readyTimeout.Token);
+                if (line is null)
+                {
+                    await child.WaitForExitAsync(ct);
+                    var err = await stderrTask;
+                    throw new InvalidOperationException($"E11 crash-worker exited prematurely (code {child.ExitCode}): {err}");
+                }
+
+                if (line.StartsWith("E11_READY|", StringComparison.Ordinal))
+                {
+                    readyLine = line;
+                    break;
+                }
+            }
+
+            var parts = readyLine.Split('|');
+            if (parts.Length != 4 || !string.Equals(parts[2], expectedSha, StringComparison.Ordinal) ||
+                !int.TryParse(parts[3], out var reportedPid))
+            {
+                throw new InvalidOperationException($"E11 crash-worker emitted malformed ready signal: {readyLine}");
+            }
+
+            child.Kill(entireProcessTree: true);
+            await child.WaitForExitAsync(ct);
+            _ = await stderrTask;
+            return (parts[1], reportedPid);
+        }
+        finally
+        {
+            try
+            {
+                if (!child.HasExited)
+                {
+                    child.Kill(entireProcessTree: true);
+                    child.WaitForExit(3000);
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
     }
 
     // ---- 内部辅助基础设施 ----
@@ -1073,7 +1293,7 @@ public static class BenchmarkSuiteRunner
             {
                 ms.Write(audOnly);
                 ms.Write(filler);
-                ms.Write(NonRefNonIdrSlice);
+                ms.Write(i % 2 == 0 ? RefNonIdrSlice : NonRefNonIdrSlice);
             }
         }
 

@@ -9,7 +9,8 @@ public readonly record struct PairWindowStatus(
     int FailureCount,
     bool LockedOutByAnomaly,
     int NegotiatingCount,
-    string? LatestNegotiatingClient);
+    string? LatestNegotiatingClient,
+    int IssuedCount = 0);
 
 public sealed record PairRequestResponse(string RequestId, string Status, string? DeviceId, string? Credential,
     string ServerId, string ServerName);
@@ -71,6 +72,13 @@ public sealed class PairRequestStore
 
     public const int MaxWindowFailures = 3;
 
+    /// <summary>
+    /// Hard upper bound on the total number of server nonces (Ns) that may be issued during a single
+    /// operator-opened pairing window across all source IPs and client instances. Caps active LAN MitM
+    /// 6-digit SAS collision probability per window to at most 3 / 10^6 regardless of reveal/cancel/IP rotation.
+    /// </summary>
+    public const int MaxWindowIssuances = 3;
+
     public static TimeSpan PairingWindowDuration { get; } = TimeSpan.FromMinutes(2);
 
     public static TimeSpan Lifetime { get; } = TimeSpan.FromSeconds(120);
@@ -93,6 +101,7 @@ public sealed class PairRequestStore
     private bool _requireExplicitWindow = true;
     private DateTimeOffset? _windowExpiresAtUtc;
     private int _windowFailures;
+    private int _windowIssuances;
     private bool _lockedOutByAnomaly;
     private long _nextSequence;
 
@@ -137,10 +146,15 @@ public sealed class PairRequestStore
         var windowSpan = duration is { Ticks: > 0 } custom ? custom : PairingWindowDuration;
         lock (_gate)
         {
+            // Purge any stale unrevealed entries and prune expired records from previous windows
+            // BEFORE resetting counters and opening the new window, so expired entries from an
+            // earlier window can never penalize or immediately lock out a freshly opened window.
+            RemoveAwaitingRevealLocked();
+            PruneLocked();
             _windowFailures = 0;
+            _windowIssuances = 0;
             _lockedOutByAnomaly = false;
             _windowExpiresAtUtc = _clock.GetUtcNow() + windowSpan;
-            PruneLocked();
         }
 
         RaiseWindowStateChanged();
@@ -152,6 +166,7 @@ public sealed class PairRequestStore
         {
             _windowExpiresAtUtc = null;
             RemoveAwaitingRevealLocked();
+            RejectUnapprovedPendingLocked(except: null);
             PruneLocked();
         }
 
@@ -202,7 +217,8 @@ public sealed class PairRequestStore
                 _windowFailures,
                 _lockedOutByAnomaly,
                 negotiatingCount,
-                latestClient);
+                latestClient,
+                _windowIssuances);
         }
 
         if (windowChanged)
@@ -250,36 +266,46 @@ public sealed class PairRequestStore
                 }
 
                 // A phone that asks again (same source and instance) replaces its earlier active request
-                // immediately so abandoned entries never pile up for the full retention window.
-                List<(string RequestId, bool WasAwaitingReveal)>? superseded = null;
+                // immediately so abandoned entries never pile up. Replacing ANY earlier active request
+                // (whether still awaiting reveal, already revealed, or approved-unclaimed) ALWAYS counts
+                // as a window failure strike so an attacker cannot grind fresh Ns via Create->Reveal->Create.
+                List<string>? superseded = null;
                 foreach (var entry in _byId.Values)
                 {
-                    if ((entry.Status == StatusPending ||
+                    if (!entry.Committing &&
+                        (entry.Status == StatusPending ||
                          entry.Status == StatusAwaitingReveal ||
                          (entry.Status == StatusApproved && !entry.Issued)) &&
                         string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
                         string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
                     {
-                        (superseded ??= []).Add((entry.RequestId, entry.Status == StatusAwaitingReveal));
+                        (superseded ??= []).Add(entry.RequestId);
                     }
                 }
 
                 if (superseded is not null)
                 {
                     notifyWindowChanged = true;
-                    foreach (var (oldId, wasAwaitingReveal) in superseded)
+                    foreach (var oldId in superseded)
                     {
                         _byId.Remove(oldId);
-                        if (wasAwaitingReveal)
-                        {
-                            RecordWindowFailureLocked(now);
-                        }
+                        RecordWindowFailureLocked(now);
                     }
 
                     if ((_requireExplicitWindow || _lockedOutByAnomaly) && !IsWindowOpenLocked(now))
                     {
                         return (PairCreateOutcome.WindowClosed, null);
                     }
+                }
+
+                // Hard per-window Ns issuance cap across all source IPs and clientInstanceIds:
+                // once MaxWindowIssuances nonces have been drawn in this window, refuse any further
+                // issuance and trip anomaly lockout immediately without leaking another Ns.
+                if (_requireExplicitWindow && _windowIssuances >= MaxWindowIssuances)
+                {
+                    TripAnomalyLockoutLocked();
+                    notifyWindowChanged = true;
+                    return (PairCreateOutcome.WindowClosed, null);
                 }
 
                 var pendingTotal = 0;
@@ -334,6 +360,11 @@ public sealed class PairRequestStore
                     ExpiresAtUtc = now + Lifetime,
                     Status = StatusAwaitingReveal
                 };
+                if (_requireExplicitWindow)
+                {
+                    _windowIssuances++;
+                }
+
                 notifyWindowChanged = true;
                 return (PairCreateOutcome.Created, new PairCreateTicket(requestId, nsHex, pollToken));
             }
@@ -432,7 +463,8 @@ public sealed class PairRequestStore
             windowChanged = PruneLocked();
             result = _byId.Values
                 .Where(entry => entry.Status == StatusPending || (entry.Status == StatusApproved && !entry.Issued))
-                .OrderBy(entry => entry.Status == StatusApproved ? entry.ClaimExpiresAtUtc : entry.ExpiresAtUtc)
+                .OrderByDescending(entry => entry.Status == StatusApproved)
+                .ThenBy(entry => entry.Status == StatusApproved ? entry.ClaimExpiresAtUtc : entry.ExpiresAtUtc)
                 .Select(entry => new PendingPairRequestInfo(
                     entry.RequestId,
                     entry.ClientName,
@@ -471,6 +503,11 @@ public sealed class PairRequestStore
                     entry.DeviceId ??= NewSecret(16);
                     entry.Claimable = true;
                     entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
+                    // Close the open pairing window and abort all other unapproved prompts as soon as the
+                    // operator approves a device so no competing peer can sneak in or swap onto the UI banner.
+                    _windowExpiresAtUtc = null;
+                    RemoveAwaitingRevealLocked();
+                    RejectUnapprovedPendingLocked(except: entry);
                     approved = true;
                     notifyWindowChanged = true;
                 }
@@ -508,11 +545,12 @@ public sealed class PairRequestStore
                     return true;
                 }
 
-                if (entry.Status == StatusApproved && !entry.Issued)
+                if (entry.Status == StatusApproved && !entry.Issued && !entry.Committing)
                 {
                     entry.Status = StatusRejected;
                     entry.Claimable = false;
                     entry.DeviceId = null;
+                    RecordWindowFailureLocked(_clock.GetUtcNow());
                     notifyWindowChanged = true;
                     return true;
                 }
@@ -547,12 +585,15 @@ public sealed class PairRequestStore
                     return (PairPollOutcome.Forbidden, null);
                 }
 
-                if (!entry.Issued &&
+                if (!entry.Issued && !entry.Committing &&
                     entry.Status is StatusAwaitingReveal or StatusPending or StatusApproved)
                 {
                     entry.Status = StatusCancelled;
                     entry.Claimable = false;
                     entry.DeviceId = null;
+                    // Client-initiated cancellation of an active negotiation counts toward the window
+                    // anomaly circuit breaker so Create->Reveal->Cancel cannot reset or bypass lockout.
+                    RecordWindowFailureLocked(_clock.GetUtcNow());
                     notifyWindowChanged = true;
                 }
 
@@ -689,6 +730,7 @@ public sealed class PairRequestStore
                             entry.Committing = false;
                             if (committed)
                             {
+                                entry.DeviceId = candidateDeviceId;
                                 entry.Issued = true;
                                 entry.Claimable = false;
                                 entry.Status = StatusRedeemed;
@@ -778,9 +820,27 @@ public sealed class PairRequestStore
         _windowFailures++;
         if (_windowFailures >= MaxWindowFailures)
         {
-            _windowExpiresAtUtc = null;
-            _lockedOutByAnomaly = true;
-            RemoveAwaitingRevealLocked();
+            TripAnomalyLockoutLocked();
+        }
+    }
+
+    private void TripAnomalyLockoutLocked()
+    {
+        _windowFailures = Math.Max(_windowFailures, MaxWindowFailures);
+        _windowExpiresAtUtc = null;
+        _lockedOutByAnomaly = true;
+        RemoveAwaitingRevealLocked();
+        RejectUnapprovedPendingLocked(except: null);
+    }
+
+    private void RejectUnapprovedPendingLocked(Entry? except)
+    {
+        foreach (var entry in _byId.Values)
+        {
+            if (entry.Status == StatusPending && !ReferenceEquals(entry, except))
+            {
+                entry.Status = StatusRejected;
+            }
         }
     }
 
@@ -850,7 +910,8 @@ public sealed class PairRequestStore
                 windowChanged = true;
             }
 
-            if (entry.Status == StatusApproved && !entry.Issued && entry.Claimable && now >= entry.ClaimExpiresAtUtc)
+            if (entry.Status == StatusApproved && !entry.Issued && !entry.Committing && entry.Claimable &&
+                now >= entry.ClaimExpiresAtUtc)
             {
                 entry.Claimable = false;
                 entry.DeviceId = null;
@@ -858,10 +919,20 @@ public sealed class PairRequestStore
                 windowChanged = true;
             }
 
-            if (now >= entry.ExpiresAtUtc + Retention)
+            if (!entry.Committing && now >= entry.ExpiresAtUtc + Retention)
             {
                 (forgotten ??= []).Add(entry.RequestId);
             }
+        }
+
+        // Handle natural pairing-window expiry FIRST (before RecordWindowFailureLocked can null
+        // _windowExpiresAtUtc via IsWindowOpenLocked), so every lingering StatusAwaitingReveal entry
+        // from an expired window is purged deterministically.
+        if (_windowExpiresAtUtc is { } windowExpiry && now >= windowExpiry)
+        {
+            _windowExpiresAtUtc = null;
+            RemoveAwaitingRevealLocked();
+            windowChanged = true;
         }
 
         if (expiredAwaitingReveal is not null)
@@ -869,15 +940,11 @@ public sealed class PairRequestStore
             windowChanged = true;
             foreach (var requestId in expiredAwaitingReveal)
             {
-                _byId.Remove(requestId);
-                RecordWindowFailureLocked(now);
+                if (_byId.Remove(requestId))
+                {
+                    RecordWindowFailureLocked(now);
+                }
             }
-        }
-
-        if (_windowExpiresAtUtc is { } windowExpiry && now >= windowExpiry)
-        {
-            _windowExpiresAtUtc = null;
-            windowChanged = true;
         }
 
         if (forgotten is not null)

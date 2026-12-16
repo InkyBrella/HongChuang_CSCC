@@ -37,8 +37,11 @@ public sealed class P45CDesktopResilienceTests
         VerifyOrphanLeafContainerSweep();
         VerifyEphemeralDiscoveryPairedDeduplication();
 
+        var cngNote = OperatingSystem.IsWindows()
+            ? "orphan CNG leaf container sweep verified"
+            : "non-Windows CNG no-op guard verified (Windows CNG sweep skipped)";
         Console.WriteLine(
-            "PASS: P4.5-C network interface classification/demotion, start-failure diagnostics, and orphan CNG leaf container sweep verified.");
+            $"PASS: P4.5-C network interface classification/demotion, start-failure diagnostics, and {cngNote}.");
     }
 
     /// <summary>

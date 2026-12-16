@@ -13,42 +13,70 @@ namespace HongChuangLink.Probe;
 
 /// <summary>
 /// H.264 投屏码流回放与流控实验统计报告，汇总输入访问单元总数、实际发出帧数、接收端累计确认帧数、
-/// 发送端拥塞主动丢弃帧数，以及从帧封装到收到 screen.ack 的端到端延迟分位数（毫秒）。
+/// 发送端拥塞主动丢弃帧数（含 TSVC 非参考层卸载与队列积压卸载）、观测到的峰值在途未确认帧数，
+/// 以及从帧封装到收到 screen.ack 的端到端延迟分位数（毫秒）。
 /// </summary>
 public sealed record StreamReplayReport(int TotalInputFrames, int SentFrames, int AckedFrames, int DroppedFrames,
-    double LatencyMsP50, double LatencyMsP95, double LatencyMsP99, double MaxLatencyMs, IReadOnlyList<double> PerFrameLatencyMs);
+    double LatencyMsP50, double LatencyMsP95, double LatencyMsP99, double MaxLatencyMs, IReadOnlyList<double> PerFrameLatencyMs,
+    int MaxInFlightObserved = 0, int QueueDroppedFrames = 0, int TsvcDroppedFrames = 0);
 
 public sealed partial class VirtualPhoneClient {
     /// <summary>
     /// 回放 Annex B H.264 裸流以复刻鸿蒙手机端实时屏幕镜像链路：
     /// 1. 申请单次即焚 wsTicket 升级至 WSS 媒体通道并发送 screen.start 控制信令；
-    /// 2. 将切分后的 H.264 访问单元封装为 32 字节大端二进制媒体帧头（MediaFrameHeader + Annex B 负载）；
-    /// 3. 支持通过 bandwidthLimitKbps 施加应用层令牌桶等效发送节流以在单机回环网络复现弱网缓冲膨胀（Bufferbloat），
-    /// 并通过 ackWindowEnabled 对比启用或关闭基于接收端 screen.ack 在途帧流控窗口与非关键帧主动丢帧的延迟抑制效果。
+    /// 2. 将切分后的 H.264 访问单元封装为 32 字节大端二进制媒体帧头（MediaFrameHeader + Annex B 负载，帧序号从 1 起）；
+    /// 3. 当指定 bandwidthLimitKbps &gt; 0 时，启动独立于发送协程的本地回环 TCP 带宽瓶颈代理（虚拟线路序列化时钟 + 双向传播延迟），
+    /// 真实复现下游 Wi-Fi/TCP 缓冲膨胀（Bufferbloat），并通过 ackWindowEnabled 与 queueDropEnabled 独立控制
+    /// 接收端 screen.ack 在途帧上限（默认 4 帧）与本地队列非关键帧主动卸载，实现三组对照因果验证。
     /// </summary>
     public async Task<StreamReplayReport> StreamH264Async(ReadOnlyMemory<byte> annexBData, int fps = 30, int bandwidthLimitKbps = 0,
-        bool ackWindowEnabled = true, int maxFrames = 180, ushort width = 720, ushort height = 1280, CancellationToken ct = default) {
+        bool ackWindowEnabled = true, int maxFrames = 180, ushort width = 720, ushort height = 1280, CancellationToken ct = default,
+        bool? queueDropEnabled = null, int maxInFlight = 4, int oneWayPropagationMs = 15) {
         var units = MediaFoundationH264.SplitAccessUnits(annexBData.Span);
         if (units.Count == 0) throw new ArgumentException("No H.264 access units found in annexBData.", nameof(annexBData));
         int frameCount = Math.Min(maxFrames, units.Count);
+        bool effectiveQueueDrop = queueDropEnabled ?? ackWindowEnabled;
+        int effectiveMaxInFlight = Math.Max(1, maxInFlight);
 
         var ticket = await IssueWsTicketAsync(ct);
+
+        await using var bottleneckProxy = bandwidthLimitKbps > 0
+            ? LoopbackBottleneckProxy.Start(_host, _port, bandwidthLimitKbps, oneWayPropagationMs)
+            : null;
+        string wsHost = bottleneckProxy is not null ? "127.0.0.1" : _host;
+        int wsPort = bottleneckProxy?.Port ?? _port;
+
         using var ws = new ClientWebSocket();
-        ws.Options.RemoteCertificateValidationCallback = (_, cert, chain, _) =>
-            ValidateServerCertificate(cert as X509Certificate2 ?? (cert is null ? null : new X509Certificate2(cert)), chain);
-        await ws.ConnectAsync(new Uri($"wss://{_host}:{_port}/v1/media/screen?ticket={Uri.EscapeDataString(ticket)}"), ct);
+        ws.Options.RemoteCertificateValidationCallback = (_, cert, chain, _) => {
+            if (cert is X509Certificate2 cert2) return ValidateServerCertificate(cert2, chain);
+            if (cert is null) return false;
+            using var wrapped = new X509Certificate2(cert);
+            return ValidateServerCertificate(wrapped, chain);
+        };
+        await ws.ConnectAsync(new Uri($"wss://{wsHost}:{wsPort}/v1/media/screen?ticket={Uri.EscapeDataString(ticket)}"), ct);
 
         string startJson = JsonSerializer.Serialize(
             new { type = "screen.start", width = (int)width, height = (int)height, fps, bitrate = 4000000, tsvc = true });
         await ws.SendAsync(Encoding.UTF8.GetBytes(startJson), WebSocketMessageType.Text, true, ct);
 
-        // 锁序与并发约定：inFlight 采用无锁并发字典记录在途帧生成时刻；queueLock 保护待发双端队列 queue 与 producerDone 标志；
-        // latencyLock 独立保护延迟样本列表 latenciesMs，避免在持有 queueLock 时执行延迟统计。
+        // 锁序与并发约定：inFlight 采用无锁并发字典记录在途帧生成时刻；queueLock 保护待发双端队列 queue、producerDone 与出队入在途原子切换；
+        // latencyLock 独立保护延迟样本列表 latenciesMs；wakeLock 仅保护 wakeSender 单次释放，不与上述锁嵌套。
         var inFlight = new ConcurrentDictionary<uint, long>();
         object latencyLock = new(); List<double> latenciesMs = new();
         uint lastAckSeq = 0; bool anyAck = false;
         var queue = new LinkedList<(uint Seq, MediaFrameFlags Flags, byte[] Packet, long GenTick)>();
-        object queueLock = new(); bool producerDone = false; int dropped = 0, sentFrames = 0;
+        object queueLock = new(); bool producerDone = false;
+        int dropped = 0, queueDropped = 0, tsvcDropped = 0, sentFrames = 0, maxInFlightObserved = 0;
+        using var wakeSender = new SemaphoreSlim(0, 1);
+        object wakeLock = new();
+        bool wakeDisposed = false;
+        void SignalWake() {
+            lock (wakeLock) {
+                if (!wakeDisposed && wakeSender.CurrentCount == 0) {
+                    try { wakeSender.Release(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
 
         // 独立接收协程：持续消费桌面端解码渲染后回传的 screen.ack 累计确认帧序号，回收在途窗口配额并记录端到端确认延迟。
         async Task ReceiveAcksAsync(CancellationToken token) {
@@ -59,10 +87,16 @@ public sealed partial class VirtualPhoneClient {
                     result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
                     total = result.Count;
                     while (!result.EndOfMessage) {
-                        result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer, total, buffer.Length - total), token);
+                        int remaining = buffer.Length - total;
+                        if (remaining <= 0) {
+                            var drain = new byte[4096];
+                            result = await ws.ReceiveAsync(new ArraySegment<byte>(drain), token);
+                            continue;
+                        }
+                        result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer, total, remaining), token);
                         total += result.Count;
                     }
-                } catch (OperationCanceledException) { break; } catch (WebSocketException) { break; }
+                } catch (OperationCanceledException) { break; } catch (WebSocketException) { break; } catch (ObjectDisposedException) { break; }
                 if (result.MessageType == WebSocketMessageType.Close) break;
                 if (result.MessageType != WebSocketMessageType.Text) continue;
                 uint ackSeq;
@@ -76,138 +110,196 @@ public sealed partial class VirtualPhoneClient {
                 if (anyAck && ackSeq <= lastAckSeq) continue;
                 anyAck = true; lastAckSeq = ackSeq;
                 long nowTick = Stopwatch.GetTimestamp();
-                foreach (uint key in inFlight.Keys)
-                    if (key <= ackSeq && inFlight.TryRemove(key, out long genTick))
+                bool freedAny = false;
+                foreach (uint key in inFlight.Keys) {
+                    if (key <= ackSeq && inFlight.TryRemove(key, out long genTick)) {
+                        freedAny = true;
                         lock (latencyLock) latenciesMs.Add((nowTick - genTick) * 1000.0 / Stopwatch.Frequency);
+                    }
+                }
+                if (freedAny) SignalWake();
             }
+            SignalWake();
         }
 
         using var receiverCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var senderCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var ackTask = Task.Run(() => ReceiveAcksAsync(receiverCts.Token), CancellationToken.None);
 
-        // 发送协程：启用 ackWindowEnabled 时将在途未确认帧上限约束为 4 帧，防止发送速率超越瓶颈带宽导致底层套接字队列无限膨胀；
-        // 若配置了 bandwidthLimitKbps，则按当前帧字节数折算传输耗时进行节流等待，从而在本地环回链路上可重复地模拟受限带宽信道。
+        // 发送协程：不再在发送循环内睡眠模拟带宽（带宽瓶颈由独立的 LoopbackBottleneckProxy 施加于底层 TCP 字节流）。
+        // 启用 ackWindowEnabled 时将在途未确认帧严格约束在 effectiveMaxInFlight（默认 4 帧）以内，
+        // 从而把下游链路拥塞背压真实反传至本地队列与采集层；未启用时则直接排空本地队列写入底层套接字。
         var senderTask = Task.Run(async () => {
+            var sendToken = senderCts.Token;
             long stallStart = 0;
             while (true) {
                 (uint Seq, MediaFrameFlags Flags, byte[] Packet, long GenTick) item = (0u, MediaFrameFlags.None, Array.Empty<byte>(), 0L); bool have = false;
                 lock (queueLock) {
-                    if (queue.Count > 0 && (!ackWindowEnabled || inFlight.Count < 4)) { item = queue.First!.Value; queue.RemoveFirst(); have = true; }
+                    if (queue.Count > 0 && (!ackWindowEnabled || inFlight.Count < effectiveMaxInFlight)) {
+                        item = queue.First!.Value;
+                        queue.RemoveFirst();
+                        inFlight[item.Seq] = item.GenTick;
+                        RecordMaxInFlight(inFlight.Count, ref maxInFlightObserved);
+                        have = true;
+                    }
                 }
                 if (!have) {
                     lock (queueLock) { if (producerDone && queue.Count == 0) break; }
                     long now = Stopwatch.GetTimestamp();
                     if (stallStart == 0) stallStart = now;
-                    else if ((now - stallStart) * 1000.0 / Stopwatch.Frequency > 3000) break;
-                    await Task.Delay(5, ct);
+                    else if ((now - stallStart) * 1000.0 / Stopwatch.Frequency > 5000) break;
+                    await wakeSender.WaitAsync(50, sendToken);
                     continue;
                 }
                 stallStart = 0;
-                inFlight[item.Seq] = item.GenTick;
-                await ws.SendAsync(new ArraySegment<byte>(item.Packet), WebSocketMessageType.Binary, true, ct);
-                sentFrames++;
-                if (bandwidthLimitKbps > 0) {
-                    double throttleSeconds = item.Packet.Length * 8.0 / (bandwidthLimitKbps * 1000.0);
-                    if (throttleSeconds > 0) await Task.Delay(TimeSpan.FromSeconds(throttleSeconds), ct);
+                try {
+                    await ws.SendAsync(new ArraySegment<byte>(item.Packet), WebSocketMessageType.Binary, true, sendToken);
+                    sentFrames++;
+                } catch (Exception) {
+                    inFlight.TryRemove(item.Seq, out _);
+                    throw;
                 }
             }
         }, CancellationToken.None);
 
-        // 采集编码节拍模拟：按设定 fps 恒定间隔产出 32 字节大端头封装数据包。
-        // 当开启流控窗口时执行两级拥塞卸载：(1) 在途帧满 3 帧时直接丢弃新产生的 TSVC 可丢弃增强层帧；
-        // (2) 待发队列积压超过 2 帧或最早在途帧超时 300ms 时，剔除队列内所有尚未发出的非关键帧，优先保全 IDR 关键帧并排空排队延迟。
-        long intervalTicks = (long)(Stopwatch.Frequency / Math.Max(1.0, fps));
-        long producerStart = Stopwatch.GetTimestamp();
-        for (int i = 0; i < frameCount; i++) {
-            long target = producerStart + i * intervalTicks;
-            long nowTs = Stopwatch.GetTimestamp();
-            if (nowTs < target) await Task.Delay(TimeSpan.FromMilliseconds((target - nowTs) * 1000.0 / Stopwatch.Frequency), ct);
-            byte[] au = units[i];
-            MediaFrameFlags flags = ClassifyFrameFlags(au, i);
-            bool droppable = flags.HasFlag(MediaFrameFlags.Droppable);
-            long genTick = Stopwatch.GetTimestamp();
-            long captureUs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
-            byte[] packet = new MediaFrameHeader {
-                Version = MediaFrameHeader.CurrentVersion, Flags = flags, Seq = (uint)i,
-                CaptureTsUs = captureUs, EncodeDoneTsUs = captureUs + 2000,
-                Width = width, Height = height, Rotation = 0,
-                TemporalLayer = droppable ? (byte)1 : (byte)0, DegradationLevel = 0
-            }.ToPacket(au);
-            if (!ackWindowEnabled) { lock (queueLock) queue.AddLast(((uint)i, flags, packet, genTick)); continue; }
-            lock (queueLock) {
-                if (inFlight.Count >= 3 && droppable) { dropped++; continue; }
-                bool agedOut = false;
-                if (inFlight.Count > 0) {
-                    long oldestGen = long.MaxValue;
-                    foreach (long v in inFlight.Values) if (v < oldestGen) oldestGen = v;
-                    agedOut = (Stopwatch.GetTimestamp() - oldestGen) * 1000.0 / Stopwatch.Frequency > 300;
+        try {
+            // 采集编码节拍模拟：按设定 fps 恒定间隔产出 32 字节大端头封装数据包（帧序号从 1 起始，符合 protocol/media.md）。
+            // (1) 开启 ACK 窗口时：在途帧达到 effectiveMaxInFlight - 1（默认 3 帧）时主动卸载 H.264 非参考增强层帧（nal_ref_idc == 0）；
+            // (2) 开启本地队列卸载时：待发队列超过 2 帧或（在 ACK 窗口开启下）最早在途帧超时 300ms 时，剔除队列内非关键帧，保全 IDR 关键帧。
+            long intervalTicks = (long)(Stopwatch.Frequency / Math.Max(1.0, fps));
+            long producerStart = Stopwatch.GetTimestamp();
+            int tsvcDropThreshold = Math.Max(1, effectiveMaxInFlight - 1);
+            for (int i = 0; i < frameCount; i++) {
+                long target = producerStart + i * intervalTicks;
+                long nowTs = Stopwatch.GetTimestamp();
+                if (nowTs < target) await Task.Delay(TimeSpan.FromMilliseconds((target - nowTs) * 1000.0 / Stopwatch.Frequency), ct);
+                byte[] au = units[i];
+                MediaFrameFlags flags = ClassifyFrameFlags(au);
+                bool droppable = flags.HasFlag(MediaFrameFlags.Droppable);
+                uint seq = (uint)(i + 1);
+                long genTick = Stopwatch.GetTimestamp();
+                long captureUs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
+                byte[] packet = new MediaFrameHeader {
+                    Version = MediaFrameHeader.CurrentVersion, Flags = flags, Seq = seq,
+                    CaptureTsUs = captureUs, EncodeDoneTsUs = captureUs + 2000,
+                    Width = width, Height = height, Rotation = 0,
+                    TemporalLayer = droppable ? (byte)1 : (byte)0, DegradationLevel = 0
+                }.ToPacket(au);
+                if (!ackWindowEnabled && !effectiveQueueDrop) {
+                    lock (queueLock) queue.AddLast((seq, flags, packet, genTick));
+                    SignalWake();
+                    continue;
                 }
-                if (queue.Count > 2 || agedOut) {
-                    for (var node = queue.First; node != null; ) {
-                        var next = node.Next;
-                        if (!node.Value.Flags.HasFlag(MediaFrameFlags.KeyFrame)) { queue.Remove(node); dropped++; }
-                        node = next;
+                lock (queueLock) {
+                    if (ackWindowEnabled && inFlight.Count >= tsvcDropThreshold && droppable) {
+                        dropped++;
+                        tsvcDropped++;
+                        continue;
                     }
+                    if (effectiveQueueDrop) {
+                        bool agedOut = false;
+                        if (ackWindowEnabled && inFlight.Count > 0) {
+                            long oldestGen = long.MaxValue;
+                            foreach (long v in inFlight.Values) if (v < oldestGen) oldestGen = v;
+                            agedOut = (Stopwatch.GetTimestamp() - oldestGen) * 1000.0 / Stopwatch.Frequency > 300;
+                        }
+                        if (queue.Count > 2 || agedOut) {
+                            for (var node = queue.First; node != null; ) {
+                                var next = node.Next;
+                                if (!node.Value.Flags.HasFlag(MediaFrameFlags.KeyFrame)) {
+                                    queue.Remove(node);
+                                    dropped++;
+                                    queueDropped++;
+                                }
+                                node = next;
+                            }
+                        }
+                    }
+                    queue.AddLast((seq, flags, packet, genTick));
                 }
-                queue.AddLast(((uint)i, flags, packet, genTick));
+                SignalWake();
             }
+            lock (queueLock) producerDone = true;
+            SignalWake();
+
+            await senderTask;
+            lock (queueLock) { dropped += queue.Count; queueDropped += queue.Count; queue.Clear(); }
+
+            var ackDeadline = Stopwatch.StartNew();
+            while (!inFlight.IsEmpty && ackDeadline.ElapsedMilliseconds < 12000) await Task.Delay(20, ct);
+
+            string stopJson = JsonSerializer.Serialize(new { type = "screen.stop", reason = "stream_completed" });
+            try {
+                if (ws.State == WebSocketState.Open)
+                    await ws.SendAsync(Encoding.UTF8.GetBytes(stopJson), WebSocketMessageType.Text, true, CancellationToken.None);
+            } catch (WebSocketException) { }
+            receiverCts.Cancel();
+            await ackTask;
+            try {
+                if (ws.State == WebSocketState.Open)
+                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "stream_completed", CancellationToken.None);
+            } catch (WebSocketException) { }
+        } finally {
+            lock (queueLock) producerDone = true;
+            senderCts.Cancel();
+            receiverCts.Cancel();
+            SignalWake();
+            try { await senderTask; } catch (Exception) { }
+            try { await ackTask; } catch (Exception) { }
+            lock (wakeLock) wakeDisposed = true;
         }
-        lock (queueLock) producerDone = true;
-
-        await senderTask;
-        lock (queueLock) { dropped += queue.Count; queue.Clear(); }
-
-        var ackDeadline = Stopwatch.StartNew();
-        while (inFlight.Count > 0 && ackDeadline.ElapsedMilliseconds < 3000) await Task.Delay(20, ct);
-
-        string stopJson = JsonSerializer.Serialize(new { type = "screen.stop", reason = "stream_completed" });
-        try {
-            if (ws.State == WebSocketState.Open)
-                await ws.SendAsync(Encoding.UTF8.GetBytes(stopJson), WebSocketMessageType.Text, true, CancellationToken.None);
-        } catch (WebSocketException) { }
-        receiverCts.Cancel();
-        await ackTask;
-        try {
-            if (ws.State == WebSocketState.Open)
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "stream_completed", CancellationToken.None);
-        } catch (WebSocketException) { }
 
         double[] ordered;
         lock (latencyLock) { ordered = new double[latenciesMs.Count]; latenciesMs.CopyTo(ordered); }
         Array.Sort(ordered);
-        return new StreamReplayReport(units.Count, sentFrames, ordered.Length, dropped,
+        return new StreamReplayReport(frameCount, sentFrames, ordered.Length, dropped,
             Percentile(ordered, 50), Percentile(ordered, 95), Percentile(ordered, 99),
-            ordered.Length > 0 ? ordered[^1] : 0, latenciesMs);
+            ordered.Length > 0 ? ordered[^1] : 0, latenciesMs,
+            Volatile.Read(ref maxInFlightObserved), queueDropped, tsvcDropped);
+    }
+
+    private static void RecordMaxInFlight(int current, ref int maxObserved) {
+        while (true) {
+            int prev = Volatile.Read(ref maxObserved);
+            if (current <= prev) return;
+            if (Interlocked.CompareExchange(ref maxObserved, current, prev) == prev) return;
+        }
     }
 
     private static double Percentile(double[] sorted, double percentile) {
         if (sorted.Length == 0) return 0;
-        int index = (int)Math.Ceiling(percentile / 100.0 * sorted.Length) - 1;
-        return sorted[Math.Clamp(index, 0, sorted.Length - 1)];
+        double rank = Math.Clamp(percentile / 100.0, 0.0, 1.0) * (sorted.Length - 1);
+        int low = (int)Math.Floor(rank);
+        int high = (int)Math.Ceiling(rank);
+        return low == high ? sorted[low] : sorted[low] + (sorted[high] - sorted[low]) * (rank - low);
     }
 
-    // 检查单字节 H.264 NALU 头部：低 5 位为 nal_unit_type（5=IDR 关键帧，7=SPS，8=PPS），第 5..6 位为 nal_ref_idc（0 表示非参考帧）。
-    private static void InspectNalu(byte b, ref bool hasKey, ref bool hasConfig, ref bool allVclNonReference) {
+    // 检查单字节 H.264 NALU 头部：低 5 位为 nal_unit_type（1..5 为 VCL 切片，5=IDR 关键帧，7=SPS，8=PPS），
+    // 第 5..6 位为 nal_ref_idc（0 表示非参考帧，可安全丢弃而不破坏后续参考链）。
+    private static void InspectNalu(byte b, ref bool hasKey, ref bool hasConfig, ref bool hasVcl, ref bool allVclNonReference) {
         int type = b & 0x1F;
         if (type == 5) hasKey = true;
         if (type == 7 || type == 8) hasConfig = true;
-        if (type >= 1 && type <= 5 && (b & 0x60) != 0) allVclNonReference = false;
+        if (type >= 1 && type <= 5) {
+            hasVcl = true;
+            if ((b & 0x60) != 0) allVclNonReference = false;
+        }
     }
 
-    // 扫描访问单元中的 Annex B 起始码以提取帧级语义标志：非关键帧若全部为无参考 VCL 单元或处于奇数时域增强层位置，则标记为拥塞可丢弃（Droppable）。
-    private static MediaFrameFlags ClassifyFrameFlags(ReadOnlySpan<byte> au, int frameIndex) {
-        bool hasKey = false, hasConfig = false, allVclNonReference = true;
+    // 严格依据 H.264 码流 NALU 语义提取帧级标志：仅当访问单元包含 VCL 切片、非 IDR 关键帧且全部 VCL 均满足 nal_ref_idc == 0 时
+    // 标记为可丢弃（Droppable），绝不按帧序奇偶盲目破坏有参考关系的基准层 P 帧。
+    public static MediaFrameFlags ClassifyFrameFlags(ReadOnlySpan<byte> au) {
+        bool hasKey = false, hasConfig = false, hasVcl = false, allVclNonReference = true;
         int i = 0;
         while (i + 3 < au.Length) {
-            if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) { InspectNalu(au[i + 3], ref hasKey, ref hasConfig, ref allVclNonReference); i += 4; }
-            else if (i + 4 < au.Length && au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1) { InspectNalu(au[i + 4], ref hasKey, ref hasConfig, ref allVclNonReference); i += 5; }
+            if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) { InspectNalu(au[i + 3], ref hasKey, ref hasConfig, ref hasVcl, ref allVclNonReference); i += 4; }
+            else if (i + 4 < au.Length && au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1) { InspectNalu(au[i + 4], ref hasKey, ref hasConfig, ref hasVcl, ref allVclNonReference); i += 5; }
             else i++;
         }
         MediaFrameFlags flags = 0;
         if (hasKey) flags |= MediaFrameFlags.KeyFrame;
         if (hasConfig) flags |= MediaFrameFlags.CodecConfig;
-        bool oddNonFirst = frameIndex > 0 && frameIndex % 2 == 1;
-        if (!hasKey && (allVclNonReference || oddNonFirst)) flags |= MediaFrameFlags.Droppable;
+        if (!hasKey && !hasConfig && hasVcl && allVclNonReference) flags |= MediaFrameFlags.Droppable;
         return flags;
     }
 }

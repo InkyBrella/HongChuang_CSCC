@@ -93,6 +93,7 @@ public sealed class MessageStore
     private readonly List<StoredMessageRecord> _messages = new();
     private readonly Dictionary<(string DeviceId, string RequestId), StoredMessageRecord> _dedupe = new();
     private readonly LinkedList<(string DeviceId, string RequestId)> _dedupeOrder = new();
+    private bool _deferredUnreadableOnLoad;
 
     /// <summary>
     /// Raised after a fresh, non-duplicate inbound message is accepted. Invoked outside the store lock.
@@ -247,10 +248,20 @@ public sealed class MessageStore
                 byteLength,
                 DateTimeOffset.UtcNow,
                 true);
-            _messages.Add(record);
-            TrimMessagesLocked();
+            // Persist candidate snapshot BEFORE mutating _messages/_dedupe so a disk failure never leaves
+            // phantom dedupe hits that would cause client retries to drop an unpersisted message.
+            var candidate = new List<StoredMessageRecord>(_messages.Count + 1);
+            candidate.AddRange(_messages);
+            candidate.Add(record);
+            while (candidate.Count > _maxRetainedMessages)
+            {
+                candidate.RemoveAt(0);
+            }
+
+            PersistCandidateLocked(candidate);
+            _messages.Clear();
+            _messages.AddRange(candidate);
             AddDedupeLocked(key, record);
-            PersistLocked();
         }
 
         RaiseMessageReceived(record);
@@ -305,9 +316,17 @@ public sealed class MessageStore
 
         lock (_gate)
         {
-            _messages.Add(record);
-            TrimMessagesLocked();
-            PersistLocked();
+            var candidate = new List<StoredMessageRecord>(_messages.Count + 1);
+            candidate.AddRange(_messages);
+            candidate.Add(record);
+            while (candidate.Count > _maxRetainedMessages)
+            {
+                candidate.RemoveAt(0);
+            }
+
+            PersistCandidateLocked(candidate);
+            _messages.Clear();
+            _messages.AddRange(candidate);
         }
 
         RaiseChanged();
@@ -339,8 +358,10 @@ public sealed class MessageStore
                 return true;
             }
 
-            _messages[index] = _messages[index] with { DeliveredToPeer = true };
-            PersistLocked();
+            var candidate = new List<StoredMessageRecord>(_messages);
+            candidate[index] = candidate[index] with { DeliveredToPeer = true };
+            PersistCandidateLocked(candidate);
+            _messages[index] = candidate[index];
         }
 
         RaiseChanged();
@@ -348,12 +369,14 @@ public sealed class MessageStore
     }
 
     /// <summary>
-    /// Returns retained messages ordered newest first, optionally filtered by direction.
+    /// Returns retained messages ordered newest first, optionally filtered by direction and/or device.
     /// </summary>
     /// <param name="direction">Optional direction filter.</param>
     /// <param name="limit">Maximum number of records to return; clamped to a sensible range.</param>
+    /// <param name="deviceId">Optional device identifier filter applied before applying <paramref name="limit"/>.</param>
     /// <returns>A snapshot of the matching messages.</returns>
-    public IReadOnlyList<StoredMessageRecord> GetMessages(string? direction = null, int limit = 100)
+    public IReadOnlyList<StoredMessageRecord> GetMessages(string? direction = null, int limit = 100,
+        string? deviceId = null)
     {
         var effectiveLimit = Math.Clamp(limit, 1, DefaultMaxRetainedMessages);
         lock (_gate)
@@ -362,6 +385,11 @@ public sealed class MessageStore
             if (!string.IsNullOrWhiteSpace(direction))
             {
                 query = query.Where(record => string.Equals(record.Direction, direction, StringComparison.Ordinal));
+            }
+
+            if (!string.IsNullOrWhiteSpace(deviceId))
+            {
+                query = query.Where(record => string.Equals(record.DeviceId, deviceId, StringComparison.Ordinal));
             }
 
             return query
@@ -408,9 +436,11 @@ public sealed class MessageStore
             }
 
             var removed = _messages[index];
+            var candidate = new List<StoredMessageRecord>(_messages);
+            candidate.RemoveAt(index);
+            PersistCandidateLocked(candidate);
             _messages.RemoveAt(index);
             RemoveDedupeForKeyLocked((removed.DeviceId, removed.RequestId));
-            PersistLocked();
         }
 
         RaiseChanged();
@@ -427,6 +457,7 @@ public sealed class MessageStore
         {
             if (string.IsNullOrWhiteSpace(direction))
             {
+                PersistCandidateLocked([]);
                 _messages.Clear();
                 _dedupe.Clear();
                 _dedupeOrder.Clear();
@@ -436,17 +467,20 @@ public sealed class MessageStore
                 var removed = _messages
                     .Where(record => string.Equals(record.Direction, direction, StringComparison.Ordinal))
                     .ToArray();
+                var candidate = _messages
+                    .Where(record => !string.Equals(record.Direction, direction, StringComparison.Ordinal))
+                    .ToList();
+                PersistCandidateLocked(candidate);
+                _messages.Clear();
+                _messages.AddRange(candidate);
                 foreach (var record in removed)
                 {
-                    _messages.Remove(record);
                     if (record.Direction == DirectionPhoneToPc)
                     {
                         RemoveDedupeForKeyLocked((record.DeviceId, record.RequestId));
                     }
                 }
             }
-
-            PersistLocked();
         }
 
         RaiseChanged();
@@ -525,20 +559,23 @@ public sealed class MessageStore
                 }
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or
-            NotSupportedException or ArgumentException)
+        catch (Exception error) when (error is JsonException or NotSupportedException or ArgumentException)
         {
+            // Preserve corrupted history file as .unreadable-* instead of silently wiping it on next write.
             _messages.Clear();
             _dedupe.Clear();
             _dedupeOrder.Clear();
+            HongChuangLink.Core.StateFile.SetAside(_filePath);
         }
-    }
-
-    private void TrimMessagesLocked()
-    {
-        while (_messages.Count > _maxRetainedMessages)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            _messages.RemoveAt(0);
+            // Transient lock/permission error during startup: do NOT rename a healthy file away yet,
+            // and mark _deferredUnreadableOnLoad so the first subsequent write reloads or preserves it
+            // rather than silently overwriting intact history with an empty list.
+            _messages.Clear();
+            _dedupe.Clear();
+            _dedupeOrder.Clear();
+            _deferredUnreadableOnLoad = true;
         }
     }
 
@@ -595,13 +632,27 @@ public sealed class MessageStore
         }
     }
 
-    private void PersistLocked()
+    private void PersistCandidateLocked(IReadOnlyList<StoredMessageRecord> snapshot)
     {
-        var json = JsonSerializer.SerializeToUtf8Bytes(_messages, JsonOptions);
+        if (_deferredUnreadableOnLoad && File.Exists(_filePath))
+        {
+            // Previous startup could not read messages.json due to a transient lock; preserve the prior
+            // file before overwriting it so existing history is never silently destroyed.
+            var moved = HongChuangLink.Core.StateFile.SetAside(_filePath);
+            if (moved is null && File.Exists(_filePath))
+            {
+                throw new IOException("Cannot preserve previously locked messages.json before overwriting.");
+            }
+
+            _deferredUnreadableOnLoad = false;
+        }
+
+        var json = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
         var temporary = Path.Combine(_directory, $"{FileName}.{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096,
+                       FileOptions.WriteThrough))
             {
                 stream.Write(json);
                 stream.Flush(flushToDisk: true);

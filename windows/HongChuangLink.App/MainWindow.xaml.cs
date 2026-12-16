@@ -69,7 +69,7 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         ApplyBrandIcons();
-        AppWindow.Resize(new SizeInt32(1160, 820));
+        ResizeWindowForDpi(1160, 820);
 
         _connectionNoticeTimer.Interval = TimeSpan.FromSeconds(4);
         _connectionNoticeTimer.Tick += OnConnectionNoticeTimerTick;
@@ -998,7 +998,7 @@ public sealed partial class MainWindow : Window
         ScanNowButton.IsEnabled = !_discoveryBusy;
 
         var visible = _discoveredDevices.Where(device => !device.IsAlreadyPaired).ToList();
-        NearbyDevicesEmptyText.Text = "暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿蒙互联并允许局域网发现，或点击「生成配对二维码」手动扫码连接。";
+        NearbyDevicesEmptyText.Text = "暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿窗互联并允许局域网发现，或点击「生成配对二维码」手动扫码连接。";
         NearbyDevicesEmptyText.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var signature = string.Join("\n", visible.Select(d =>
@@ -2243,6 +2243,49 @@ public sealed partial class MainWindow : Window
         finally
         {
             Close();
+        }
+    }
+
+    private void ResizeWindowForDpi(int logicalWidth, int logicalHeight)
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var scale = GetWindowDpiScale(hwnd);
+        var targetWidth = (int)Math.Round(logicalWidth * scale);
+        var targetHeight = (int)Math.Round(logicalHeight * scale);
+        try
+        {
+            var displayArea = Microsoft.UI.Windowing.DisplayArea
+                .GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary);
+            if (displayArea is not null)
+            {
+                var workArea = displayArea.WorkArea;
+                if (workArea.Width > 0 && workArea.Height > 0)
+                {
+                    targetWidth = Math.Min(targetWidth, (int)(workArea.Width * 0.94));
+                    targetHeight = Math.Min(targetHeight, (int)(workArea.Height * 0.92));
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        AppWindow.Resize(new SizeInt32(Math.Max(800, targetWidth), Math.Max(600, targetHeight)));
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    private static double GetWindowDpiScale(IntPtr hwnd)
+    {
+        try
+        {
+            var dpi = GetDpiForWindow(hwnd);
+            return dpi >= 96 ? dpi / 96.0 : 1.0;
+        }
+        catch (Exception)
+        {
+            return 1.0;
         }
     }
 
