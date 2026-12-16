@@ -692,16 +692,60 @@ static void RunPairRequestLimitTests()
     Require(store.Create("缺公钥", "harmonyos", "192.168.1.30", "inst-nokey", commitSample, null).Outcome ==
         PairCreateOutcome.InvalidPublicKey, "missing clientPublicKey rejected");
 
+    // Adversarial SAS grinding regression (strict explicit window mode):
+    // 1) Repeating Create->Reveal from the same (ip, instanceId) MUST count a window failure and lock out after 3 Ns.
     var first = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
     var retry = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
     Require(store.GetPending().Count == 1 && store.GetPending()[0].RequestId == retry.RequestId,
         "a repeated request from the same phone replaces its earlier one");
+    Require(store.GetWindowStatus().FailureCount == 1 && store.GetWindowStatus().IssuedCount == 2,
+        "replacing an already-revealed request must record a window failure and consume an Ns slot");
     Require(store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Outcome ==
         PairPollOutcome.NotFound, "the superseded request is removed immediately");
     Require(store.Poll(retry.RequestId, "wrong-token", NeverIssued, "server", "电脑").Outcome ==
         PairPollOutcome.Forbidden, "polling without matching X-Pair-Token is forbidden");
 
+    var third = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
+    Require(store.GetWindowStatus().FailureCount == 2 && store.GetWindowStatus().IssuedCount == 3,
+        "third revealed draw records failure #2 and reaches the 3-Ns budget");
+    var fourth = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a", commitSample, phoneSpki);
+    Require(fourth.Outcome == PairCreateOutcome.WindowClosed && fourth.Ticket is null &&
+        store.GetWindowStatus().LockedOutByAnomaly && !store.GetWindowStatus().IsOpen &&
+        store.GetPending().Count == 0,
+        "fourth Create->Reveal->Create attempt trips anomaly lockout, leaks no Ns, and clears pending prompts");
+
+    // 2) High-speed mixed grinding attack (500 attempts across reveal-replace, cancel-retry, and distinct IPs/instances):
+    //    No single pairing window may EVER issue more than MaxWindowIssuances (3) server nonces.
+    store.OpenPairingWindow(TimeSpan.FromMinutes(2));
+    var mixedIssued = 0;
+    for (var attempt = 0; attempt < 500; attempt++)
+    {
+        var ip = attempt % 3 == 0 ? "192.168.9.10" : $"192.168.{10 + (attempt / 200)}.{(attempt % 200) + 1}";
+        var inst = attempt % 3 == 0 ? "inst-grind-same" : $"inst-grind-{attempt}";
+        var (outc, tkt) = store.Create("撞码攻击端", "harmonyos", ip, inst, commitSample, phoneSpki);
+        if (outc == PairCreateOutcome.Created && tkt is not null)
+        {
+            mixedIssued++;
+            Require(store.Reveal(tkt.RequestId, tkt.PollToken, npHexSample, identity.CaDerBase64,
+                identity.ServerPublicKeyPin) == PairRevealOutcome.Revealed, "reveal inside grinding sim");
+            if (attempt % 2 == 1)
+            {
+                Require(store.CancelByClient(tkt.RequestId, tkt.PollToken).Outcome == PairPollOutcome.Ok,
+                    "cancel inside grinding sim");
+            }
+        }
+        else
+        {
+            Require(outc == PairCreateOutcome.WindowClosed && tkt is null,
+                "post-lockout grinding attempts must be refused with WindowClosed");
+        }
+    }
+    Require(mixedIssued == PairRequestStore.MaxWindowIssuances && store.GetWindowStatus().LockedOutByAnomaly &&
+        !store.GetWindowStatus().IsOpen && store.GetPending().Count == 0,
+        $"mixed 500-iteration SAS grinding attack must issue strictly {PairRequestStore.MaxWindowIssuances} Ns and lock out (issued={mixedIssued})");
+
     // 3A-S1 MITM forwarding regression: attacker with its own identity relays commit/ns/np verbatim.
+    store.OpenPairingWindow(TimeSpan.FromMinutes(10));
     using (var attackerIdentity = ProbeIdentity.CreateForPairing(IPAddress.Loopback))
     {
         var phoneNp = RandomNumberGenerator.GetBytes(32);
@@ -732,31 +776,35 @@ static void RunPairRequestLimitTests()
             PairPollOutcome.NotFound, "commit mismatch removes the request");
     }
 
-    Require(CreateAndReveal(store, "手机乙", "192.168.1.30", "inst-limit-b") is not null,
+    // Structural queue capacity & retention limits (isolated store with RequireExplicitWindow = false).
+    var capClock = new PairingTestClock();
+    var capStore = new PairRequestStore(capClock) { RequireExplicitWindow = false };
+    var capFirst = CreateAndReveal(capStore, "手机甲", "192.168.1.30", "inst-limit-a");
+    Require(CreateAndReveal(capStore, "手机乙", "192.168.1.30", "inst-limit-b") is not null,
         "a second phone behind the same address is accepted");
-    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c", commitSample, phoneSpki).Outcome ==
+    Require(capStore.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c", commitSample, phoneSpki).Outcome ==
         PairCreateOutcome.TooManyRequests, "a third pending request from one address is refused");
-    Require(CreateAndReveal(store, "手机丁", "192.168.1.31", "inst-limit-d") is not null,
+    Require(CreateAndReveal(capStore, "手机丁", "192.168.1.31", "inst-limit-d") is not null,
         "another address is not affected by the per-source limit");
 
-    for (var index = store.GetPending().Count; index < PairRequestStore.MaxPending; index++)
+    for (var index = capStore.GetPending().Count; index < PairRequestStore.MaxPending; index++)
     {
-        Require(CreateAndReveal(store, $"手机{index}", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
+        Require(CreateAndReveal(capStore, $"手机{index}", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
             "requests from distinct addresses fill the remaining slots");
     }
 
-    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e", commitSample, phoneSpki).Outcome ==
+    Require(capStore.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e", commitSample, phoneSpki).Outcome ==
         PairCreateOutcome.TooManyRequests, "the total number of pending requests stays capped");
 
-    Require(store.Reject(retry.RequestId), "pending request rejected");
-    clock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
-    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
+    Require(capStore.Reject(capFirst.RequestId), "pending request rejected");
+    capClock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
+    Require(capStore.Poll(capFirst.RequestId, capFirst.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
         PairRequestStore.StatusRejected, "a finished request stays answerable during the retention period");
-    clock.Advance(TimeSpan.FromSeconds(2));
-    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
-        store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
-        store.GetPending().Count == 0,
+    capClock.Advance(TimeSpan.FromSeconds(2));
+    Require(capStore.Poll(capFirst.RequestId, capFirst.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
+        capStore.GetPending().Count == 0,
         "requests are forgotten after the retention period");
+    _ = third;
 }
 
 static async Task RunPersistentTestsAsync(CancellationToken token)
@@ -952,6 +1000,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
 
         // Mutual confirmation regression:
         // 1) Desktop approves, then phone cancels -> neither side persists a paired device.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var (cancelAfterApproveId, cancelAfterApproveToken, _) = await SubmitAndRevealSasAsync(authClient, origin,
             identity, "取消配对手机", "inst-cancel-after-approve", firstPhoneSpki);
         Require(pairRequests.Approve(cancelAfterApproveId), "approve before phone cancel succeeds");
@@ -978,6 +1027,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             "ack after phone cancel is rejected and DeviceStore stays unchanged");
 
         // 2) Desktop approves, then desktop withdraws before phone confirms -> DeviceStore stays unchanged.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var (withdrawId, withdrawToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
             "被撤回手机", "inst-desktop-withdraw", firstPhoneSpki);
         Require(pairRequests.Approve(withdrawId), "approve before desktop withdraw succeeds");
@@ -987,6 +1037,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             "ack after desktop withdraw is rejected and DeviceStore stays unchanged");
 
         // 3) Desktop approves, phone never confirms until ClaimWindow expires -> transitions to expired without persisting.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var (unclaimedId, unclaimedToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
             "未确认超时手机", "inst-unclaimed-expire", firstPhoneSpki);
         Require(pairRequests.Approve(unclaimedId), "approve before claim timeout succeeds");
@@ -996,6 +1047,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             "unacknowledged approved request expires cleanly without persisting to DeviceStore");
 
         // Reject flow.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var (rejectId, rejectPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "被拒手机",
             "inst-2", firstPhoneSpki);
         Require(pairRequests.Reject(rejectId), "reject succeeds");
@@ -1228,6 +1280,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(restartedDevices.GetPairedIdentifiers().Contains("hm-dedup-instance-0001"),
                 "paired identifiers include clientInstanceId");
 
+            restartedPairs.OpenPairingWindow(TimeSpan.FromMinutes(10));
             using var dedupKey2 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var dedupSpki2 = Convert.ToBase64String(dedupKey2.ExportSubjectPublicKeyInfo());
             var (dedupId2, dedupToken2, _) = await SubmitAndRevealSasAsync(authClient, restartedOrigin, identity,
@@ -1319,6 +1372,7 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
 
         async Task<(string DeviceId, string Credential, ECDsa Key)> PairAsync(string name, string instanceId)
         {
+            pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
             var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             allocatedKeys.Add(key);
             var spki = Convert.ToBase64String(key.ExportSubjectPublicKeyInfo());

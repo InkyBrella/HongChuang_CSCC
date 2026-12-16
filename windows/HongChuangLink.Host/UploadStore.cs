@@ -177,7 +177,8 @@ public sealed class UploadStore : IDisposable
             {
                 var now = _clock.GetUtcNow();
                 var blocking = activeRecords.FirstOrDefault(active =>
-                    active.IsBusy || active.UpdatedAtUtc == default || now - active.UpdatedAtUtc <= ActiveIdleTimeout);
+                    active.IsBusy || active.PrimingHashTask is { IsCompleted: false } ||
+                    active.UpdatedAtUtc == default || now - active.UpdatedAtUtc <= ActiveIdleTimeout);
                 if (blocking is not null)
                 {
                     throw new UploadException(409, "upload_in_progress", activeUploadId: blocking.UploadId);
@@ -382,16 +383,52 @@ public sealed class UploadStore : IDisposable
                     else
                     {
                         // 服务端重启恢复后的首次续传：内存中尚无 RunningHash，需在锁外流式读取已落盘的 [0, offset) 前缀预热增量哈希。
-                        // 释放 _gate 前必须先关闭独占写句柄并置 IsBusy = true，防止并发 PutChunk/Complete/Cancel 在锁外读取期间介入。
-                        DisposeActiveStreamQuietly(record);
+                        // 预热任务与单次 HTTP 请求取消令牌解耦并挂载在 record.PrimingHashTask 上：
+                        // 1) 当前调用方等待期间置 IsBusy = true，确保同一上传绝不并发重入（并发第二路立返 409 upload_busy）；
+                        // 2) 若慢盘读大文件超过客户端单块 15 秒超时，本调用方退出前复位 IsBusy = false 但保留后台 PrimingHashTask，
+                        //    后续客户端重试即可直接接续已完成或进行中的同一后台预热任务，不再从 0 字节死循环。
+                        Task<IncrementalHash> sharedPrimingTask;
+                        if (record.PrimingHashTask is { IsFaulted: false, IsCanceled: false } existingPriming &&
+                            record.PrimingHashOffset == offset)
+                        {
+                            sharedPrimingTask = existingPriming;
+                        }
+                        else
+                        {
+                            CancelAndDetachPriming(record);
+                            DisposeActiveStreamQuietly(record);
+                            var primingCts = new CancellationTokenSource();
+                            sharedPrimingTask = ComputeIncrementalHashAsync(dataPath, offset, primingCts.Token);
+                            record.PrimingCts = primingCts;
+                            record.PrimingHashTask = sharedPrimingTask;
+                            record.PrimingHashOffset = offset;
+                        }
+
                         record.IsBusy = true;
                         ReleaseGateQuietly();
                         gateHeld = false;
 
-                        IncrementalHash? primedHash = null;
                         try
                         {
-                            primedHash = await ComputeIncrementalHashAsync(dataPath, offset, cancellationToken);
+                            _ = await sharedPrimingTask.WaitAsync(cancellationToken);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            // Single HTTP request timed out or disconnected: release IsBusy so retry can attach,
+                            // while keeping sharedPrimingTask running in background.
+                            await ResetBusyAfterFailureAsync(record);
+                            throw;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            // PrimingCts was cancelled externally (CancelAsync / CompleteAsync / Purge / Dispose).
+                            await ResetBusyAfterFailureAsync(record);
+                            if (_disposed)
+                            {
+                                throw new ObjectDisposedException(nameof(UploadStore));
+                            }
+
+                            throw new UploadException(409, "upload_state_conflict");
                         }
                         catch (Exception error)
                         {
@@ -416,7 +453,6 @@ public sealed class UploadStore : IDisposable
                         }
                         catch
                         {
-                            primedHash.Dispose();
                             await ResetBusyAfterFailureAsync(record);
                             throw;
                         }
@@ -424,7 +460,6 @@ public sealed class UploadStore : IDisposable
                         record.IsBusy = false;
                         if (_disposed)
                         {
-                            primedHash.Dispose();
                             throw new ObjectDisposedException(nameof(UploadStore));
                         }
 
@@ -433,12 +468,23 @@ public sealed class UploadStore : IDisposable
                             record.State != Receiving ||
                             record.CommittedOffset != offset)
                         {
-                            primedHash.Dispose();
                             throw new UploadException(409, "upload_state_conflict");
                         }
 
-                        record.RunningHash?.Dispose();
-                        record.RunningHash = primedHash;
+                        if (record.RunningHash is null)
+                        {
+                            if (!ReferenceEquals(record.PrimingHashTask, sharedPrimingTask) ||
+                                !sharedPrimingTask.IsCompletedSuccessfully)
+                            {
+                                throw new UploadException(409, "upload_state_conflict");
+                            }
+
+                            record.RunningHash = sharedPrimingTask.Result;
+                            record.PrimingHashTask = null;
+                            record.PrimingHashOffset = 0;
+                            record.PrimingCts?.Dispose();
+                            record.PrimingCts = null;
+                        }
                     }
                 }
 
@@ -597,6 +643,41 @@ public sealed class UploadStore : IDisposable
                 }
             }
 
+            if (record.PrimingHashTask is not null)
+            {
+                var (primingTask, primingCts) = DetachPrimingForAwaitLocked(record);
+                record.IsBusy = true;
+                ReleaseGateQuietly();
+                gateHeld = false;
+
+                await AwaitDetachedPrimingQuietlyAsync(primingTask, primingCts);
+
+                try
+                {
+                    await _gate.WaitAsync(cancellationToken);
+                    gateHeld = true;
+                }
+                catch
+                {
+                    await ResetBusyAfterFailureAsync(record);
+                    throw;
+                }
+
+                record.IsBusy = false;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (!_byId.TryGetValue(record.UploadId, out var currentAfterPriming) ||
+                    !ReferenceEquals(currentAfterPriming, record) ||
+                    record.State != Receiving)
+                {
+                    if (record.State == Completed)
+                    {
+                        return ToStatus(record);
+                    }
+
+                    throw new UploadException(409, "upload_state_conflict");
+                }
+            }
+
             DisposeActiveStreamQuietly(record);
 
             var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
@@ -658,9 +739,31 @@ public sealed class UploadStore : IDisposable
 
                 if (destinationMatched)
                 {
+                    var prevState = record.State;
+                    var prevUpdated = record.UpdatedAtUtc;
                     record.State = Completed;
                     record.UpdatedAtUtc = _clock.GetUtcNow();
-                    Persist(record);
+                    try
+                    {
+                        Persist(record);
+                    }
+                    catch (Exception persistError)
+                    {
+                        record.State = prevState;
+                        record.UpdatedAtUtc = prevUpdated;
+                        if (persistError is IOException ioError)
+                        {
+                            throw MapIoException(ioError);
+                        }
+
+                        if (persistError is UnauthorizedAccessException)
+                        {
+                            throw new UploadException(500, "storage_write_failed");
+                        }
+
+                        throw;
+                    }
+
                     CloseRuntimeResources(record);
                     completedNotification = new UploadCompletedNotification(
                         record.UploadId,
@@ -785,9 +888,33 @@ public sealed class UploadStore : IDisposable
                     throw new UploadException(500, "storage_write_failed");
                 }
 
+                var prevState = record.State;
+                var prevUpdated = record.UpdatedAtUtc;
                 record.State = Completed;
                 record.UpdatedAtUtc = _clock.GetUtcNow();
-                Persist(record);
+                try
+                {
+                    Persist(record);
+                }
+                catch (Exception persistError)
+                {
+                    // Roll back in-memory state if persisting completed metadata fails so a client retry
+                    // re-verifies the inbox destination, persists completed, and still emits UploadCompleted.
+                    record.State = prevState;
+                    record.UpdatedAtUtc = prevUpdated;
+                    if (persistError is IOException ioError)
+                    {
+                        throw MapIoException(ioError);
+                    }
+
+                    if (persistError is UnauthorizedAccessException)
+                    {
+                        throw new UploadException(500, "storage_write_failed");
+                    }
+
+                    throw;
+                }
+
                 CloseRuntimeResources(record);
                 completedNotification = new UploadCompletedNotification(
                     record.UploadId,
@@ -821,7 +948,9 @@ public sealed class UploadStore : IDisposable
     public async Task<UploadStatus> CancelAsync(string? uploadId, CancellationToken cancellationToken,
         string? ownerDeviceId = null)
     {
+        var gateHeld = false;
         await _gate.WaitAsync(cancellationToken);
+        gateHeld = true;
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -841,7 +970,46 @@ public sealed class UploadStore : IDisposable
                 return ToStatus(record);
             }
 
+            if (record.PrimingHashTask is not null)
+            {
+                var (primingTask, primingCts) = DetachPrimingForAwaitLocked(record);
+                record.IsBusy = true;
+                ReleaseGateQuietly();
+                gateHeld = false;
+
+                await AwaitDetachedPrimingQuietlyAsync(primingTask, primingCts);
+
+                try
+                {
+                    await _gate.WaitAsync(cancellationToken);
+                    gateHeld = true;
+                }
+                catch
+                {
+                    await ResetBusyAfterFailureAsync(record);
+                    throw;
+                }
+
+                record.IsBusy = false;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (!_byId.TryGetValue(record.UploadId, out var current) || !ReferenceEquals(current, record))
+                {
+                    throw new UploadException(404, "upload_not_found");
+                }
+
+                if (record.State == Completed)
+                {
+                    throw new UploadException(409, "upload_completed");
+                }
+
+                if (record.State == Cancelled)
+                {
+                    return ToStatus(record);
+                }
+            }
+
             var previousState = record.State;
+            var previousUpdatedAt = record.UpdatedAtUtc;
             record.State = Cancelled;
             record.UpdatedAtUtc = _clock.GetUtcNow();
             try
@@ -851,6 +1019,7 @@ public sealed class UploadStore : IDisposable
             catch
             {
                 record.State = previousState;
+                record.UpdatedAtUtc = previousUpdatedAt;
                 throw;
             }
 
@@ -860,7 +1029,10 @@ public sealed class UploadStore : IDisposable
         }
         finally
         {
-            ReleaseGateQuietly();
+            if (gateHeld)
+            {
+                ReleaseGateQuietly();
+            }
         }
     }
 
@@ -884,6 +1056,7 @@ public sealed class UploadStore : IDisposable
             return 0;
         }
 
+        var gateHeld = true;
         try
         {
             if (_disposed)
@@ -892,12 +1065,19 @@ public sealed class UploadStore : IDisposable
             }
 
             var purged = 0;
+            var dirsToDelete = new List<string>();
+            var detachedPriming = new List<(Task<IncrementalHash>? Task, CancellationTokenSource? Cts)>();
             var targets = _byId.Values
                 .Where(record => record.State != Completed &&
                                  string.Equals(NormalizeOwner(record.OwnerDeviceId), owner, StringComparison.Ordinal))
                 .ToList();
             foreach (var record in targets)
             {
+                if (record.PrimingHashTask is not null)
+                {
+                    detachedPriming.Add(DetachPrimingForAwaitLocked(record));
+                }
+
                 CloseRuntimeResources(record);
                 _byId.Remove(record.UploadId);
                 if (_byRequestId.TryGetValue(record.RequestId, out var mappedId) &&
@@ -906,20 +1086,59 @@ public sealed class UploadStore : IDisposable
                     _byRequestId.Remove(record.RequestId);
                 }
 
-                TryDeleteDirectory(UploadDirectory(record.UploadId));
+                dirsToDelete.Add(UploadDirectory(record.UploadId));
                 purged++;
+            }
+
+            // Release _gate before waiting for cancelled priming readers to close their FileStreams so
+            // Windows directory deletion succeeds cleanly without sharing violations.
+            gateHeld = false;
+            ReleaseGateQuietly();
+            try
+            {
+                foreach (var (primingTask, primingCts) in detachedPriming)
+                {
+                    try
+                    {
+                        primingTask?.Wait(TimeSpan.FromSeconds(2));
+                        if (primingTask is { IsCompletedSuccessfully: true })
+                        {
+                            primingTask.Result.Dispose();
+                        }
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    finally
+                    {
+                        primingCts?.Dispose();
+                    }
+                }
+
+                foreach (var dir in dirsToDelete)
+                {
+                    TryDeleteDirectory(dir);
+                }
+            }
+            catch (Exception)
+            {
             }
 
             return purged;
         }
         finally
         {
-            ReleaseGateQuietly();
+            if (gateHeld)
+            {
+                ReleaseGateQuietly();
+            }
         }
     }
 
     /// <summary>
     /// 释放存储引擎持有的全部活动写入流、增量哈希实例与异步互斥锁（线程安全且幂等）。
+    /// 对已脱附的前缀哈希后台读取任务先发取消信号并在锁外有限等待其释放 data.part 只读句柄，
+    /// 避免重启或切换网卡立即重建 UploadStore 时触发 Windows 文件共享冲突。
     /// </summary>
     public void Dispose()
     {
@@ -928,12 +1147,18 @@ public sealed class UploadStore : IDisposable
             return;
         }
 
+        var detachedPriming = new List<(Task<IncrementalHash>? Task, CancellationTokenSource? Cts)>();
         _gate.Wait();
         try
         {
             _disposed = true;
             foreach (var record in _byId.Values)
             {
+                if (record.PrimingHashTask is not null)
+                {
+                    detachedPriming.Add(DetachPrimingForAwaitLocked(record));
+                }
+
                 CloseRuntimeResources(record);
             }
         }
@@ -941,6 +1166,62 @@ public sealed class UploadStore : IDisposable
         {
             _gate.Release();
             _gate.Dispose();
+        }
+
+        foreach (var (primingTask, primingCts) in detachedPriming)
+        {
+            var finished = false;
+            try
+            {
+                if (primingTask is not null)
+                {
+                    finished = primingTask.Wait(TimeSpan.FromSeconds(2));
+                    if (finished && primingTask.IsCompletedSuccessfully)
+                    {
+                        primingTask.Result.Dispose();
+                    }
+                    else if (!finished)
+                    {
+                        var danglingCts = primingCts;
+                        _ = primingTask.ContinueWith(completed =>
+                        {
+                            if (completed.IsCompletedSuccessfully)
+                            {
+                                completed.Result.Dispose();
+                            }
+                            else
+                            {
+                                _ = completed.Exception;
+                            }
+
+                            try
+                            {
+                                danglingCts?.Dispose();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }, TaskScheduler.Default);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                finished = true;
+            }
+            finally
+            {
+                if (finished || primingTask is null)
+                {
+                    try
+                    {
+                        primingCts?.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
         }
     }
 
@@ -953,106 +1234,15 @@ public sealed class UploadStore : IDisposable
     {
         foreach (var directory in _fileSystem.EnumerateDirectories(_uploads))
         {
-            var id = Path.GetFileName(directory);
-            TryDelete(Path.Combine(directory, MetaFile + ".tmp"));
-            if (!IsIdentifier(id))
-            {
-                TryDeleteDirectory(directory);
-                continue;
-            }
-
-            var metaPath = Path.Combine(directory, MetaFile);
-            if (!_fileSystem.FileExists(metaPath))
-            {
-                TryDeleteDirectory(directory);
-                continue;
-            }
-
-            UploadRecord? record;
             try
             {
-                record = JsonSerializer.Deserialize<UploadRecord>(_fileSystem.ReadAllBytes(metaPath), JsonOptions);
+                RecoverSingleDirectory(directory);
             }
-            catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or UploadException)
             {
-                TryDeleteDirectory(directory);
-                continue;
+                // Isolate per-directory recovery failures (e.g., locked data.part or disk full) so a single
+                // bad staging entry can never prevent the entire host from starting.
             }
-
-            if (record is null || record.UploadId != id || !IsIdentifier(record.UploadId) ||
-                !IsIdentifier(record.RequestId) || !IsSafeFileName(record.FileName) ||
-                (record.FinalName is not null && !IsSafeFileName(record.FinalName)) ||
-                !IsSha256(record.Sha256) || record.Size < 0 || record.Size > MaximumSize ||
-                record.ChunkSize is not (ChunkUnit or 2 * ChunkUnit or 4 * ChunkUnit) ||
-                record.State is not (Receiving or Completed or Cancelled or Failed))
-            {
-                TryDeleteDirectory(directory);
-                continue;
-            }
-
-            if (record.UpdatedAtUtc != default &&
-                _clock.GetUtcNow() - record.UpdatedAtUtc > RetentionPeriod)
-            {
-                TryDeleteDirectory(directory);
-                continue;
-            }
-
-            var dataPath = Path.Combine(directory, DataFile);
-            if (record.CommittedOffset < 0 || record.CommittedOffset > record.Size ||
-                (record.CommittedOffset != record.Size && record.CommittedOffset % record.ChunkSize != 0))
-            {
-                record.State = Failed;
-                record.CommittedOffset = 0;
-                Persist(record);
-            }
-            else if (record.State == Receiving)
-            {
-                if (!_fileSystem.FileExists(dataPath))
-                {
-                    if (record.CommittedOffset == record.Size && record.FinalName is not null &&
-                        DestinationMatchesHash(record))
-                    {
-                        record.State = Completed;
-                    }
-                    else
-                    {
-                        record.State = Failed;
-                        record.CommittedOffset = 0;
-                    }
-
-                    Persist(record);
-                }
-                else
-                {
-                    var length = _fileSystem.GetFileLength(dataPath);
-                    if (record.CommittedOffset < 0 || record.CommittedOffset > record.Size || length < record.CommittedOffset)
-                    {
-                        record.State = Failed;
-                        record.CommittedOffset = 0;
-                        Persist(record);
-                    }
-                    else if (length > record.CommittedOffset)
-                    {
-                        using var stream = _fileSystem.OpenOrCreateDataStream(dataPath);
-                        stream.SetLength(record.CommittedOffset);
-                        stream.FlushToDiskAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
-                    }
-                }
-            }
-            else
-            {
-                TryDelete(dataPath);
-                if (record.State == Completed && string.IsNullOrEmpty(record.FinalName))
-                {
-                    record.State = Failed;
-                    Persist(record);
-                }
-            }
-
-            record.DurableOffset = record.CommittedOffset;
-            record.UnflushedChunks = 0;
-            _byId[record.UploadId] = record;
-            _byRequestId[record.RequestId] = record.UploadId;
         }
 
         var extraActive = _byId.Values
@@ -1062,10 +1252,133 @@ public sealed class UploadStore : IDisposable
             .ToList();
         foreach (var record in extraActive)
         {
+            try
+            {
+                record.State = Failed;
+                record.CommittedOffset = 0;
+                Persist(record);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or UploadException)
+            {
+                record.State = Failed;
+                record.CommittedOffset = 0;
+            }
+        }
+    }
+
+    private void RecoverSingleDirectory(string directory)
+    {
+        var id = Path.GetFileName(directory);
+        TryDelete(Path.Combine(directory, MetaFile + ".tmp"));
+        if (!IsIdentifier(id))
+        {
+            TryDeleteDirectory(directory);
+            return;
+        }
+
+        var metaPath = Path.Combine(directory, MetaFile);
+        if (!_fileSystem.FileExists(metaPath))
+        {
+            TryDeleteDirectory(directory);
+            return;
+        }
+
+        UploadRecord? record;
+        byte[] metaBytes;
+        try
+        {
+            metaBytes = _fileSystem.ReadAllBytes(metaPath);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Transient file lock or access hiccup: skip this directory WITHOUT deleting user staging data.
+            return;
+        }
+
+        try
+        {
+            record = JsonSerializer.Deserialize<UploadRecord>(metaBytes, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            TryDeleteDirectory(directory);
+            return;
+        }
+
+        if (record is null || record.UploadId != id || !IsIdentifier(record.UploadId) ||
+            !IsIdentifier(record.RequestId) || !IsSafeFileName(record.FileName) ||
+            (record.FinalName is not null && !IsSafeFileName(record.FinalName)) ||
+            !IsSha256(record.Sha256) || record.Size < 0 || record.Size > MaximumSize ||
+            record.ChunkSize is not (ChunkUnit or 2 * ChunkUnit or 4 * ChunkUnit) ||
+            record.State is not (Receiving or Completed or Cancelled or Failed))
+        {
+            TryDeleteDirectory(directory);
+            return;
+        }
+
+        if (record.UpdatedAtUtc != default &&
+            _clock.GetUtcNow() - record.UpdatedAtUtc > RetentionPeriod)
+        {
+            TryDeleteDirectory(directory);
+            return;
+        }
+
+        var dataPath = Path.Combine(directory, DataFile);
+        if (record.CommittedOffset < 0 || record.CommittedOffset > record.Size ||
+            (record.CommittedOffset != record.Size && record.CommittedOffset % record.ChunkSize != 0))
+        {
             record.State = Failed;
             record.CommittedOffset = 0;
             Persist(record);
         }
+        else if (record.State == Receiving)
+        {
+            if (!_fileSystem.FileExists(dataPath))
+            {
+                if (record.CommittedOffset == record.Size && record.FinalName is not null &&
+                    DestinationMatchesHash(record))
+                {
+                    record.State = Completed;
+                }
+                else
+                {
+                    record.State = Failed;
+                    record.CommittedOffset = 0;
+                }
+
+                Persist(record);
+            }
+            else
+            {
+                var length = _fileSystem.GetFileLength(dataPath);
+                if (record.CommittedOffset < 0 || record.CommittedOffset > record.Size || length < record.CommittedOffset)
+                {
+                    record.State = Failed;
+                    record.CommittedOffset = 0;
+                    Persist(record);
+                }
+                else if (length > record.CommittedOffset)
+                {
+                    using var stream = _fileSystem.OpenOrCreateDataStream(dataPath);
+                    stream.SetLength(record.CommittedOffset);
+                    stream.FlushToDiskAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+                }
+            }
+        }
+        else
+        {
+            TryDelete(dataPath);
+            if (record.State == Completed && string.IsNullOrEmpty(record.FinalName))
+            {
+                record.State = Failed;
+                Persist(record);
+            }
+        }
+
+        record.DurableOffset = record.CommittedOffset;
+        record.UnflushedChunks = 0;
+        _byId[record.UploadId] = record;
+        _byRequestId[record.RequestId] = record.UploadId;
     }
 
     private UploadRecord Find(string? uploadId, string? ownerDeviceId = null)
@@ -1158,8 +1471,76 @@ public sealed class UploadStore : IDisposable
         record.ActiveStream = null;
     }
 
+    private static (Task<IncrementalHash>? Task, CancellationTokenSource? Cts) DetachPrimingForAwaitLocked(
+        UploadRecord record)
+    {
+        var task = record.PrimingHashTask;
+        var cts = record.PrimingCts;
+        record.PrimingHashTask = null;
+        record.PrimingCts = null;
+        record.PrimingHashOffset = 0;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        return (task, cts);
+    }
+
+    private static async Task AwaitDetachedPrimingQuietlyAsync(Task<IncrementalHash>? primingTask,
+        CancellationTokenSource? primingCts)
+    {
+        try
+        {
+            if (primingTask is not null)
+            {
+                var hash = await primingTask.ConfigureAwait(false);
+                hash.Dispose();
+            }
+        }
+        catch (Exception)
+        {
+        }
+        finally
+        {
+            primingCts?.Dispose();
+        }
+    }
+
+    private static void CancelAndDetachPriming(UploadRecord record)
+    {
+        var (task, cts) = DetachPrimingForAwaitLocked(record);
+        if (task is not null)
+        {
+            _ = task.ContinueWith(completed =>
+            {
+                if (completed.IsCompletedSuccessfully)
+                {
+                    completed.Result.Dispose();
+                }
+                else
+                {
+                    _ = completed.Exception;
+                }
+
+                cts?.Dispose();
+            }, TaskScheduler.Default);
+        }
+        else
+        {
+            cts?.Dispose();
+        }
+    }
+
     private static void CloseRuntimeResources(UploadRecord record)
     {
+        CancelAndDetachPriming(record);
         DisposeActiveStreamQuietly(record);
         record.RunningHash?.Dispose();
         record.RunningHash = null;
@@ -1440,5 +1821,14 @@ public sealed class UploadStore : IDisposable
 
         [System.Text.Json.Serialization.JsonIgnore]
         public bool IsBusy { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public Task<IncrementalHash>? PrimingHashTask { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public CancellationTokenSource? PrimingCts { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public long PrimingHashOffset { get; set; }
     }
 }

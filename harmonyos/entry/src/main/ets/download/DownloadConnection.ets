@@ -5,7 +5,7 @@
  * 错误映射，以及按偏移量分块拉取下载流。
  */
 import { http } from '@kit.NetworkKit';
-import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
+import { loadStoredPairing, loadStoredPairingByDevice, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import { isUploadIdentifier, maxUploadSize, validTransferChunkSize } from '../upload/UploadFile';
 
@@ -59,7 +59,10 @@ export function validDownloadOffer(offer: DownloadOffer | null): boolean {
  * 加载与设备匹配的配对信息，配对已变化时抛出错误。
  */
 export async function downloadPairing(deviceId: string): Promise<StoredPairing> {
-  const pairing = await loadStoredPairing();
+  let pairing = await loadStoredPairingByDevice(deviceId);
+  if (pairing === undefined) {
+    pairing = await loadStoredPairing();
+  }
   if (pairing === undefined || pairing.deviceId !== deviceId) {
     throw new Error('配对已变化，请从当前设备重新查找分享。');
   }

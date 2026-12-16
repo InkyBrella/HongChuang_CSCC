@@ -136,6 +136,8 @@ export struct DevicesTabView {
   @State private editingEndpointDeviceId: string = '';
   @State private editingEndpointInput: string = '';
   @State private savingEndpointDeviceId: string = '';
+  @State private confirmingCode: boolean = false;
+  private requestSeq: number = 0;
   private pollTimer: number = -1;
   private pollingInFlight: boolean = false;
   private actionStatusTimer: number = -1;
@@ -185,23 +187,33 @@ export struct DevicesTabView {
   }
 
   private prunePairedFromNearby(): void {
-    const pairedEndpoints: Set<string> = new Set<string>();
+    const pairedServerIds: Set<string> = new Set<string>();
+    const pairedEndpointsWithoutServerId: Set<string> = new Set<string>();
     for (let index = 0; index < this.pairedComputers.length; index++) {
-      if (!this.pairedComputers[index].needsRepairing) {
-        pairedEndpoints.add(this.pairedComputers[index].endpoint);
+      const pc = this.pairedComputers[index];
+      if (!pc.needsRepairing) {
+        if (pc.serverId !== undefined && pc.serverId.length > 0) {
+          pairedServerIds.add(pc.serverId);
+        } else {
+          pairedEndpointsWithoutServerId.add(pc.endpoint);
+        }
       }
     }
-    if (this.pairedEndpoint.length > 0) {
+    if (this.pairedEndpoint.length > 0 && pairedServerIds.size === 0) {
       const endpointNeedsRepairing = this.pairedComputers.some((c: PairedComputerItem) =>
         c.endpoint === this.pairedEndpoint && c.needsRepairing);
       if (!endpointNeedsRepairing) {
-        pairedEndpoints.add(this.pairedEndpoint);
+        pairedEndpointsWithoutServerId.add(this.pairedEndpoint);
       }
     }
     const filtered: NearbyComputerItem[] = [];
     for (let index = 0; index < this.nearbyComputers.length; index++) {
       const item = this.nearbyComputers[index];
-      if (!item.isPaired && !pairedEndpoints.has(item.address + ':' + String(item.port))) {
+      const itemServerId = item.serverId !== undefined ? item.serverId : '';
+      const matchedByIdentity =
+        (itemServerId.length > 0 && pairedServerIds.has(itemServerId)) ||
+        pairedEndpointsWithoutServerId.has(item.address + ':' + String(item.port));
+      if (!item.isPaired && !matchedByIdentity) {
         filtered.push(item);
       }
     }
@@ -297,7 +309,10 @@ export struct DevicesTabView {
   }
 
   private async tickOutgoing(): Promise<void> {
-    if (this.pollingInFlight) {
+    if (this.pollingInFlight || this.confirmingCode) {
+      if (this.confirmingCode && this.outgoing.active) {
+        this.scheduleNextPoll();
+      }
       return;
     }
     this.pollingInFlight = true;
@@ -309,10 +324,31 @@ export struct DevicesTabView {
         return;
       }
       const current = this.outgoing;
-      const next = await pollOutgoingRequest(context, current);
+      let next = await pollOutgoingRequest(context, current);
+      if (this.confirmingCode) {
+        return;
+      }
       if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
         continuePolling = false;
         return;
+      }
+      // 保留用户在轮询在途期间刚刚点击的确认态；且无论先确认还是后确认，统一在 confirmingCode 锁下执行最终 /ack 落盘，
+      // 确保 /ack 期间「取消」按钮与 cancelWaiting 被禁用，绝不与 HUKS 销毁竞态。
+      if (next.active && !current.userConfirmedCode && this.outgoing.userConfirmedCode && !next.userConfirmedCode) {
+        next.userConfirmedCode = true;
+      }
+      if (next.active && next.peerApproved && next.userConfirmedCode) {
+        this.confirmingCode = true;
+        this.stopPolling();
+        try {
+          next = await confirmOutgoingPairCode(context, next);
+        } finally {
+          this.confirmingCode = false;
+        }
+        if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
+          continuePolling = false;
+          return;
+        }
       }
       this.outgoing = next;
       if (!next.active) {
@@ -342,6 +378,8 @@ export struct DevicesTabView {
     if (context === undefined) {
       return;
     }
+    this.requestSeq += 1;
+    const seq = this.requestSeq;
     this.showNearbyActionStatus('', false, false);
     this.outgoing = {
       active: true,
@@ -359,7 +397,10 @@ export struct DevicesTabView {
       approvedCredential: ''
     };
     const next = await requestConnection(context, target);
-    if (this.outgoing.targetEndpoint !== next.targetEndpoint) {
+    if (this.requestSeq !== seq || !this.outgoing.active) {
+      if (next.active && next.requestId.length > 0) {
+        cancelOutgoingRequest(next);
+      }
       return;
     }
     if (next.active) {
@@ -373,6 +414,10 @@ export struct DevicesTabView {
   }
 
   private cancelWaiting(): void {
+    if (this.confirmingCode) {
+      return;
+    }
+    this.requestSeq += 1;
     this.stopPolling();
     const cancelled = cancelOutgoingRequest(this.outgoing);
     this.outgoing = cancelled;
@@ -380,17 +425,34 @@ export struct DevicesTabView {
   }
 
   private async confirmCodeMatch(): Promise<void> {
+    if (this.confirmingCode || !this.outgoing.active || this.outgoing.userConfirmedCode) {
+      return;
+    }
     const context = this.hostContext();
     if (context === undefined) {
       return;
     }
-    const next = await confirmOutgoingPairCode(context, this.outgoing);
-    this.outgoing = next;
-    if (!next.active) {
+    const requestId = this.outgoing.requestId;
+    this.confirmingCode = true;
+    if (this.outgoing.peerApproved) {
       this.stopPolling();
-      this.showNearbyActionStatus(next.statusText, next.isError, true);
-      await this.reloadPaired();
-      this.onRefreshPairing();
+    }
+    try {
+      const next = await confirmOutgoingPairCode(context, this.outgoing);
+      if (!this.outgoing.active || this.outgoing.requestId !== requestId) {
+        return;
+      }
+      this.outgoing = next;
+      if (!next.active) {
+        this.stopPolling();
+        this.showNearbyActionStatus(next.statusText, next.isError, !next.isError);
+        await this.reloadPaired();
+        this.onRefreshPairing();
+      } else if (this.pollTimer < 0 && !this.pollingInFlight) {
+        this.scheduleNextPoll();
+      }
+    } finally {
+      this.confirmingCode = false;
     }
   }
 
@@ -679,12 +741,14 @@ export struct DevicesTabView {
           .fontColor('#0A59F7')
           .width('100%')
         Row({ space: 8 }) {
-          Button(this.outgoing.userConfirmedCode ? '已确认号码一致（等待电脑端）' : '号码一致，确认连接')
+          Button(this.confirmingCode
+            ? '正在确认并建立连接…'
+            : (this.outgoing.userConfirmedCode ? '已确认号码一致（等待电脑端）' : '号码一致，确认连接'))
             .id('outgoing-confirm-code')
             .fontSize(12)
             .height(32)
             .layoutWeight(1)
-            .enabled(!this.outgoing.userConfirmedCode)
+            .enabled(!this.outgoing.userConfirmedCode && !this.confirmingCode)
             .onClick(() => { this.confirmCodeMatch(); })
           Button('号码不符，取消')
             .id('outgoing-cancel-code')
@@ -692,6 +756,7 @@ export struct DevicesTabView {
             .height(32)
             .backgroundColor('#E6E8EB')
             .fontColor('#182431')
+            .enabled(!this.confirmingCode)
             .onClick(() => { this.cancelWaiting(); })
         }
         .width('100%')

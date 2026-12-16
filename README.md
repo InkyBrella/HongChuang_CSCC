@@ -46,12 +46,12 @@
 ```
 
 ### 已落地的核心系统机制
-- **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（连续 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
+- **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
 - **信任域隔离会话复用**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），彻底阻断系统 `http` 模块跨自定义 CA 连接复用漏洞。
 - **零冗余 I/O 账本与可枚举验证的断电崩溃恢复**：
   - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录隐藏 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**，受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
-  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个崩溃状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`3.06 GiB/s`**）。
-- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 受限链路单机等效模型上，接收端 `screen.ack` 驱动的在途窗口将 P95 排队延迟从无流控的 `2411.27 ms` 压降至 **`103.03 ms`**（**削减 95.7%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
+  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个崩溃状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`2.99 GiB/s`**，即 **`3057.9 MiB/s`**）。
+- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理三组消融实验中，接收端 `screen.ack` 驱动的在途窗口将在途峰值从 40–41 帧锁定在 **4 帧**，并将 P95 确认延迟从无流控的 `2207.2 ms`（仅队列丢帧 `2211.5 ms`）压降至 **`194.6 ms`**（**削减 91.2%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
 
 ---
 
@@ -65,7 +65,7 @@
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
 | `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
 | `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
-| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**23 项独立 `[Fact]` 测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、锁序并发压力、崩溃状态枚举、流式硬编解码与虚拟手机全链路推流） |
+| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**26 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃状态枚举、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
 | `protocol/` | 跨操作系统线级通信协议规范分册与跨端共享密码学测试向量（`protocol/test-vectors/auth-and-sas-v1.json`） |
 | `docs/` | **14 章系统设计文档**、**E1–E11 全量实测基准报告与原始 JSON**、**3 份操作系统教学实验指导书**、真机预研与参赛合规披露 |
 
@@ -81,7 +81,7 @@
 # 1. 全解决方案 Release 零警告构建（0 warnings, 0 errors）
 dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 
-# 2. 运行全套 23 项标准 xUnit 集成与跨端测试向量套件
+# 2. 运行全套 26 项标准 xUnit 集成与跨端测试向量套件
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
 # 3. 一键复现 5 轮 E1–E11 性能、崩溃状态枚举与 2 Mbps 弱网流控基准

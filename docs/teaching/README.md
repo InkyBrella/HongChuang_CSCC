@@ -13,7 +13,7 @@
 | --- | --- | --- | :---: | :---: |
 | **[实验一：页缓存、持久化屏障与断点续传崩溃状态枚举](lab1-durability-and-crash-consistency.md)** | 文件系统实现、内核页缓存（Page Cache）、崩溃一致性（Crash Consistency）、日志与原子重命名 | 区分“进程强杀”与“断电崩溃”；使用受 ALICE 启发的状态枚举器复现省去 `Flush(true)`、顺序反转与非原子覆写导致的数据损坏反例；量化刷盘间隔与吞吐率权衡 | 3 学时 | **是（100% 单机）** |
 | **[实验二：跨系统信任建立、非对称持有证明与连接池隔离](lab2-trust-and-connection-pool.md)** | 操作系统安全机制、可信执行环境（TEE / TPM）、TLS 信道绑定、用户态网络栈连接池状态隔离 | 验证无公网 CA 下的 Commit-Reveal 6 位 SAS 与双向随机数挑战签名；通过服务端底层 TCP 计数器对比短连接与信任域会话池开销，剖析系统 HTTP 栈跨 CA 复用缺陷 | 3 学时 | **是（含真机选做）** |
-| **[实验三：零冗余 I/O 账本、排队缓冲膨胀与接收端确认流控](lab3-bufferbloat-and-ack-flow-control.md)** | I/O 子系统与零冗余拷贝、无锁随机文件访问（`pread`）、缓冲膨胀等效模型（Bufferbloat）、跨流令牌桶调度 | 对比沙箱中转双写与同目录 `.part` 原子保存的磁盘读写放大倍数；在 2 Mbps 受限链路等效模型上复现无流控延迟雪崩，验证接收端 ACK 在途窗口与跨平面令牌桶对尾延迟与突发吞吐的约束 | 4 学时 | **是（含真机选做）** |
+| **[实验三：零冗余 I/O 账本、排队缓冲膨胀与接收端确认流控](lab3-bufferbloat-and-ack-flow-control.md)** | I/O 子系统与零冗余拷贝、无锁随机文件访问（`pread`）、缓冲膨胀（Bufferbloat）三组因果消融、跨流令牌桶调度 | 对比沙箱中转双写与同目录 `.part` 原子保存的磁盘读写放大倍数；在 2 Mbps 独立 TCP 瓶颈代理上完成“无流控 vs 仅队列丢帧 vs ACK 窗口 + TSVC”三组消融并验证跨平面令牌桶精准限速 | 4 学时 | **是（含真机选做）** |
 
 ### 1.1 与主流《操作系统》教材章节对照表
 
@@ -33,10 +33,10 @@
 
 ### 2.2 编译与基线自检
 
-在仓库根目录执行以下命令，确认工程零警告构建且 23 项自动化测试全部通过：
+在仓库根目录执行以下命令，确认工程零警告构建且 26 项自动化测试全部通过：
 
 ```powershell
-# Windows PowerShell（编译全解决方案并运行全部 23 项 xUnit 测试）
+# Windows PowerShell（编译全解决方案并运行全部 26 项 xUnit 测试）
 dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 ```

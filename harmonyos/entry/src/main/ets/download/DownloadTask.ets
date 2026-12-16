@@ -11,15 +11,27 @@ import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
-import { beginTransferKeepAlive, endTransferKeepAlive, isAbilityInBackground, updateTransferKeepAliveProgress } from '../services/BackgroundTransferService';
+import {
+  beginTransferKeepAlive,
+  endTransferKeepAlive,
+  isAbilityInBackground,
+  registerContinuousTaskCancelHandler,
+  updateTransferKeepAliveProgress
+} from '../services/BackgroundTransferService';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
-import { downloadBlock, DownloadOffer, downloadPairing, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
+import { downloadBlock, DownloadOffer, downloadPairing, OfferChangedError, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
 const preferenceName = 'hongchuang-link-download';
-const draftKey = 'active-download-v1';
+const legacyDraftKey = 'active-download-v1';
 const streamSliceSize = 1024 * 1024;
 const flushChunkInterval = 4;
+const noSpaceLeftCode = 13900025;
+
+function draftKeyForDevice(deviceId: string): string {
+  return 'active-download-v2-' + deviceId;
+}
 
 export interface DownloadDraft {
   deviceId: string;
@@ -32,44 +44,385 @@ export interface DownloadDraft {
 
 export interface DownloadControl {
   cancelled: boolean;
+  pauseOnly?: boolean;
+}
+
+export type DownloadStatusKind = 'info' | 'warning' | 'success';
+export type DownloadOutcomeKind = 'running' | 'saved_direct' | 'verified' | 'cancelled' | 'error';
+
+export interface ActiveDownloadSnapshot {
+  deviceId: string;
+  draft: DownloadDraft;
+  savedBytes: number;
+  cancelling: boolean;
+  status: string;
+  statusKind: DownloadStatusKind;
+  active: boolean;
+  outcome: DownloadOutcomeKind;
+  savedFileName: string;
+  shouldResetDraft: boolean;
+  toastWarning: boolean;
+}
+
+export type ActiveDownloadListener = (snapshot: ActiveDownloadSnapshot) => void;
+
+interface ActiveDownloadEntry {
+  deviceId: string;
+  draft: DownloadDraft;
+  control: DownloadControl;
+  partPath: string;
+  savedBytes: number;
+  cancelling: boolean;
+  status: string;
+  statusKind: DownloadStatusKind;
+  listeners: Set<ActiveDownloadListener>;
+}
+
+const activeDownloadsByDevice: Map<string, ActiveDownloadEntry> = new Map<string, ActiveDownloadEntry>();
+const activePartPaths: Set<string> = new Set<string>();
+const lastDownloadNoticeByDevice: Map<string, ActiveDownloadSnapshot> = new Map<string, ActiveDownloadSnapshot>();
+
+export function consumeLastDownloadNotice(deviceId: string): ActiveDownloadSnapshot | undefined {
+  const notice = lastDownloadNoticeByDevice.get(deviceId);
+  if (notice !== undefined) {
+    lastDownloadNoticeByDevice.delete(deviceId);
+  }
+  return notice;
+}
+
+function buildDownloadSnapshot(entry: ActiveDownloadEntry, active: boolean, outcome: DownloadOutcomeKind,
+  savedFileName: string, shouldResetDraft: boolean, toastWarning: boolean): ActiveDownloadSnapshot {
+  return {
+    deviceId: entry.deviceId,
+    draft: entry.draft,
+    savedBytes: entry.savedBytes,
+    cancelling: entry.cancelling,
+    status: entry.status,
+    statusKind: entry.statusKind,
+    active: active,
+    outcome: outcome,
+    savedFileName: savedFileName,
+    shouldResetDraft: shouldResetDraft,
+    toastWarning: toastWarning
+  };
+}
+
+function emitDownloadSnapshot(entry: ActiveDownloadEntry, snapshot: ActiveDownloadSnapshot): void {
+  const callbacks: ActiveDownloadListener[] = [];
+  entry.listeners.forEach((cb: ActiveDownloadListener) => {
+    callbacks.push(cb);
+  });
+  for (let i = 0; i < callbacks.length; i++) {
+    try {
+      callbacks[i](snapshot);
+    } catch (_) {
+    }
+  }
+}
+
+export function getActiveDownloadSnapshot(deviceId: string): ActiveDownloadSnapshot | undefined {
+  const entry = activeDownloadsByDevice.get(deviceId);
+  if (entry === undefined) {
+    return undefined;
+  }
+  return buildDownloadSnapshot(entry, true, 'running', '', false, false);
+}
+
+export function hasActiveDownload(deviceId?: string): boolean {
+  if (deviceId !== undefined && deviceId.length > 0) {
+    return activeDownloadsByDevice.has(deviceId);
+  }
+  return activeDownloadsByDevice.size > 0;
+}
+
+export function subscribeActiveDownload(deviceId: string, listener: ActiveDownloadListener): () => void {
+  const entry = activeDownloadsByDevice.get(deviceId);
+  if (entry === undefined) {
+    return () => {};
+  }
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
+}
+
+export function requestCancelActiveDownload(deviceId: string): boolean {
+  const entry = activeDownloadsByDevice.get(deviceId);
+  if (entry === undefined) {
+    return false;
+  }
+  if (!entry.control.cancelled || entry.control.pauseOnly === true) {
+    entry.control.pauseOnly = false;
+    entry.control.cancelled = true;
+    entry.cancelling = true;
+    entry.status = '正在取消下载…';
+    entry.statusKind = 'info';
+    emitDownloadSnapshot(entry, buildDownloadSnapshot(entry, true, 'running', '', false, false));
+  }
+  return true;
+}
+
+export function cancelAllActiveDownloads(): void {
+  const ids: string[] = [];
+  activeDownloadsByDevice.forEach((_entry: ActiveDownloadEntry, key: string) => {
+    ids.push(key);
+  });
+  for (let i = 0; i < ids.length; i++) {
+    requestCancelActiveDownload(ids[i]);
+  }
+}
+
+/** 系统终止后台长时任务时安全暂停活动下载，保留已落盘的 .part 与草稿供回前台续传。 */
+export function pauseAllActiveDownloadsForSystemCancel(): void {
+  activeDownloadsByDevice.forEach((entry: ActiveDownloadEntry) => {
+    if (!entry.control.cancelled) {
+      entry.control.pauseOnly = true;
+      entry.control.cancelled = true;
+      entry.status = '系统已终止后台保活，下载已安全暂停，回前台点击「继续下载」即可续传。';
+      entry.statusKind = 'warning';
+      emitDownloadSnapshot(entry, buildDownloadSnapshot(entry, true, 'running', '', false, false));
+    }
+  });
+}
+
+let downloadBgCancelHookRegistered: boolean = false;
+function ensureDownloadBgCancelHookRegistered(): void {
+  if (!downloadBgCancelHookRegistered) {
+    downloadBgCancelHookRegistered = true;
+    registerContinuousTaskCancelHandler(() => {
+      pauseAllActiveDownloadsForSystemCancel();
+    });
+  }
 }
 
 /**
- * 从首选项加载下载草稿，并严格校验其与分享元数据的一致性。
+ * 启动单写入者后台下载任务，或直接附着到同一设备正在运行的下载实例，
+ * 避免页面切换重建组件后并发打开同一 .part 文件造成截断损坏。
+ */
+export function startOrAttachDownload(context: common.Context, draft: DownloadDraft): ActiveDownloadSnapshot {
+  const existing = activeDownloadsByDevice.get(draft.deviceId);
+  if (existing !== undefined) {
+    return buildDownloadSnapshot(existing, true, 'running', '', false, false);
+  }
+  const partPath = resolvePartPath(context, draft);
+  if (activePartPaths.has(partPath)) {
+    return {
+      deviceId: draft.deviceId,
+      draft: draft,
+      savedBytes: draft.offset,
+      cancelling: false,
+      status: '当前已有下载任务正在写入该临时文件，请等待其完成或先取消。',
+      statusKind: 'warning',
+      active: false,
+      outcome: 'error',
+      savedFileName: '',
+      shouldResetDraft: false,
+      toastWarning: true
+    };
+  }
+  draft.partFilePath = partPath;
+  ensureDownloadBgCancelHookRegistered();
+  lastDownloadNoticeByDevice.delete(draft.deviceId);
+  const entry: ActiveDownloadEntry = {
+    deviceId: draft.deviceId,
+    draft: draft,
+    control: { cancelled: false },
+    partPath: partPath,
+    savedBytes: draft.offset,
+    cancelling: false,
+    status: '正在下载…',
+    statusKind: 'info',
+    listeners: new Set<ActiveDownloadListener>()
+  };
+  activeDownloadsByDevice.set(draft.deviceId, entry);
+  activePartPaths.add(partPath);
+  runActiveDownloadEntry(context, entry);
+  return buildDownloadSnapshot(entry, true, 'running', '', false, false);
+}
+
+async function runActiveDownloadEntry(context: common.Context, entry: ActiveDownloadEntry): Promise<void> {
+  let finalSnapshot: ActiveDownloadSnapshot | undefined = undefined;
+  try {
+    const directSavedName = await receiveDownload(context, entry.draft, entry.control, (offset: number) => {
+      entry.savedBytes = offset;
+      emitDownloadSnapshot(entry, buildDownloadSnapshot(entry, true, 'running', '', false, false));
+    });
+    if (directSavedName !== undefined && directSavedName.length > 0) {
+      // 文件已通过原子重命名真实落盘至下载目录，如实回报成功而非误报「已取消」。
+      entry.status = entry.control.cancelled
+        ? 'SHA-256 校验通过，取消前已保存至下载目录：' + directSavedName
+        : 'SHA-256 校验通过，已直接保存至下载目录：' + directSavedName;
+      entry.statusKind = 'success';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'saved_direct', directSavedName, true, false);
+    } else if (entry.control.cancelled && entry.control.pauseOnly === true) {
+      entry.status = '系统已终止后台保活，下载已安全暂停，点击「继续下载」可从断点续传。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+    } else if (entry.control.cancelled) {
+      try {
+        await clearDownloadInternal(context, entry.draft, entry.partPath);
+        entry.status = '已取消下载。';
+        entry.statusKind = 'info';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'cancelled', '', true, false);
+      } catch (_) {
+        entry.status = '暂时无法清理下载任务，请重试取消。';
+        entry.statusKind = 'warning';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+      }
+    } else {
+      entry.status = 'SHA-256 校验通过。请选择保存位置。';
+      entry.statusKind = 'success';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'verified', '', false, false);
+    }
+  } catch (error) {
+    hilog.warn(0x0000, 'HclDownload', 'download_failed device=%{public}s err=%{public}s',
+      entry.deviceId, String(error));
+    if (!entry.control.cancelled && error instanceof OfferChangedError) {
+      try {
+        await clearDownloadInternal(context, entry.draft, entry.partPath);
+        entry.status = `分享已失效：「${entry.draft.offer.fileName}」已被电脑端取消或更换，请重新查找分享。`;
+        entry.statusKind = 'warning';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', true, true);
+      } catch (_) {
+        entry.status = '暂时无法清理下载任务，请重试取消。';
+        entry.statusKind = 'warning';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+      }
+    } else if (entry.control.cancelled && entry.control.pauseOnly === true) {
+      entry.status = '系统已终止后台保活，下载已安全暂停，点击「继续下载」可从断点续传。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+    } else if (entry.control.cancelled) {
+      try {
+        await clearDownloadInternal(context, entry.draft, entry.partPath);
+        entry.status = '已取消下载。';
+        entry.statusKind = 'info';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'cancelled', '', true, false);
+      } catch (_) {
+        entry.status = '暂时无法清理下载任务，请重试取消。';
+        entry.statusKind = 'warning';
+        finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+      }
+    } else if ((error as BusinessError).code === noSpaceLeftCode) {
+      entry.status = '手机存储空间不足。释放空间后可继续下载。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+    } else {
+      entry.status = (error as Error).message || '下载中断，可继续下载。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+    }
+  } finally {
+    if (activeDownloadsByDevice.get(entry.deviceId) === entry) {
+      activeDownloadsByDevice.delete(entry.deviceId);
+    }
+    activePartPaths.delete(entry.partPath);
+    entry.cancelling = false;
+    if (finalSnapshot === undefined) {
+      entry.status = '下载任务异常终止，请重试。';
+      entry.statusKind = 'warning';
+      finalSnapshot = buildDownloadSnapshot(entry, false, 'error', '', false, false);
+    }
+    if (entry.listeners.size === 0) {
+      lastDownloadNoticeByDevice.set(entry.deviceId, finalSnapshot);
+    } else {
+      emitDownloadSnapshot(entry, finalSnapshot);
+    }
+    entry.listeners.clear();
+  }
+}
+
+function parseDownloadDraftPayload(saved: string): DownloadDraft | undefined {
+  if (typeof saved !== 'string' || saved === '' || saved.length > 524288) {
+    return undefined;
+  }
+  const draft = JSON.parse(saved) as DownloadDraft | null;
+  if (draft === null || !isUploadIdentifier(draft.deviceId) || !draft.offer || !validDownloadOffer(draft.offer) ||
+    typeof draft.verified !== 'boolean' || !Number.isSafeInteger(draft.offset) || draft.offset < 0 ||
+    draft.offset > draft.offer.size || (draft.offset !== draft.offer.size && (draft.verified || draft.offset % draft.offer.chunkSize !== 0))) {
+    return undefined;
+  }
+  if (draft.targetDirPath !== undefined && typeof draft.targetDirPath !== 'string') {
+    return undefined;
+  }
+  if (draft.partFilePath !== undefined && typeof draft.partFilePath !== 'string') {
+    return undefined;
+  }
+  return draft;
+}
+
+/**
+ * 从首选项按设备分槽加载下载草稿（支持从旧全局键平滑迁移），并严格校验元数据一致性。
  */
 export async function loadDownloadDraft(context: common.Context, deviceId: string): Promise<DownloadDraft | undefined> {
+  if (!isUploadIdentifier(deviceId)) {
+    return undefined;
+  }
   const storage = await preferences.getPreferences(context, { name: preferenceName });
-  const saved = await storage.get(draftKey, '');
+  const key = draftKeyForDevice(deviceId);
+  let saved = await storage.get(key, '');
+  if (saved === '') {
+    const legacySaved = await storage.get(legacyDraftKey, '');
+    if (legacySaved !== '' && typeof legacySaved === 'string') {
+      let legacyDraft: DownloadDraft | undefined = undefined;
+      try {
+        legacyDraft = parseDownloadDraftPayload(legacySaved);
+      } catch (_) {
+        legacyDraft = undefined;
+      }
+      if (legacyDraft !== undefined && legacyDraft.deviceId === deviceId) {
+        await storage.put(key, legacySaved);
+        await storage.delete(legacyDraftKey);
+        await storage.flush();
+        saved = legacySaved;
+      }
+    }
+  }
   if (saved === '') {
     return undefined;
   }
   if (typeof saved !== 'string' || saved.length > 524288) {
     throw new Error('Invalid download draft preference');
   }
-  const draft = JSON.parse(saved) as DownloadDraft | null;
-  if (draft === null || !isUploadIdentifier(draft.deviceId) || !draft.offer || !validDownloadOffer(draft.offer) ||
-    typeof draft.verified !== 'boolean' || !Number.isSafeInteger(draft.offset) || draft.offset < 0 ||
-    draft.offset > draft.offer.size || (draft.offset !== draft.offer.size && (draft.verified || draft.offset % draft.offer.chunkSize !== 0))) {
-    throw new Error('Invalid download draft preference');
-  }
-  if (draft.targetDirPath !== undefined && typeof draft.targetDirPath !== 'string') {
-    throw new Error('Invalid download draft preference');
-  }
-  if (draft.partFilePath !== undefined && typeof draft.partFilePath !== 'string') {
+  const draft = parseDownloadDraftPayload(saved);
+  if (draft === undefined) {
     throw new Error('Invalid download draft preference');
   }
   return draft.deviceId === deviceId ? draft : undefined;
 }
 
 /**
- * 持久化或清除下载草稿。
+ * 按设备分槽持久化或清除下载草稿。
  */
-export async function saveDownloadDraft(context: common.Context, draft: DownloadDraft | undefined): Promise<void> {
+export async function saveDownloadDraft(context: common.Context, draft: DownloadDraft | undefined,
+  deviceId?: string): Promise<void> {
   const storage = await preferences.getPreferences(context, { name: preferenceName });
-  if (draft === undefined) {
-    await storage.delete(draftKey);
+  if (draft !== undefined) {
+    await storage.put(draftKeyForDevice(draft.deviceId), JSON.stringify(draft));
+    const legacySaved = await storage.get(legacyDraftKey, '');
+    if (legacySaved !== '' && typeof legacySaved === 'string') {
+      try {
+        const legacyDraft = parseDownloadDraftPayload(legacySaved);
+        if (legacyDraft !== undefined && legacyDraft.deviceId === draft.deviceId) {
+          await storage.delete(legacyDraftKey);
+        }
+      } catch (_) {
+      }
+    }
+  } else if (deviceId !== undefined && deviceId.length > 0) {
+    await storage.delete(draftKeyForDevice(deviceId));
+    const legacySaved = await storage.get(legacyDraftKey, '');
+    if (legacySaved !== '' && typeof legacySaved === 'string') {
+      try {
+        const legacyDraft = parseDownloadDraftPayload(legacySaved);
+        if (legacyDraft !== undefined && legacyDraft.deviceId === deviceId) {
+          await storage.delete(legacyDraftKey);
+        }
+      } catch (_) {
+      }
+    }
   } else {
-    await storage.put(draftKey, JSON.stringify(draft));
+    await storage.delete(legacyDraftKey);
   }
   await storage.flush();
 }
@@ -98,7 +451,7 @@ function resolvePartPath(context: common.Context, draft: DownloadDraft): string 
   if (draft.targetDirPath !== undefined && draft.targetDirPath.length > 0) {
     return `${draft.targetDirPath}/.${draft.offer.fileName}.${draft.offer.offerId.substring(0, 8)}.part`;
   }
-  return `${context.filesDir}/download.part`;
+  return `${context.filesDir}/download-${draft.deviceId}-${draft.offer.offerId.substring(0, 8)}.part`;
 }
 
 function chooseUniqueFinalPath(dirPath: string, fileName: string): string {
@@ -163,14 +516,21 @@ async function verifyDownloadedFile(file: fileIo.File, offer: DownloadOffer): Pr
   }
 }
 
-async function feedWholeDigest(md: cryptoFramework.Md, file: fileIo.File, endOffset: number): Promise<void> {
+async function feedWholeDigest(md: cryptoFramework.Md, file: fileIo.File, endOffset: number,
+  control: DownloadControl): Promise<void> {
   let fed = 0;
   while (fed < endOffset) {
+    if (control.cancelled) {
+      return;
+    }
     const sliceLength = Math.min(streamSliceSize, endOffset - fed);
     const slice = new ArrayBuffer(sliceLength);
     fileIo.lseek(file.fd, fed, fileIo.WhenceType.SEEK_SET);
     let read = await fileIo.read(file.fd, slice);
     while (read < sliceLength) {
+      if (control.cancelled) {
+        return;
+      }
       const remaining = new ArrayBuffer(sliceLength - read);
       const count = await fileIo.read(file.fd, remaining);
       if (count <= 0) {
@@ -203,7 +563,13 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
     const file = await fileIo.open(partFilePath, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
     let closed = false;
     try {
+      if (control.cancelled) {
+        return undefined;
+      }
       const info = await fileIo.stat(file.fd);
+      if (control.cancelled) {
+        return undefined;
+      }
       if (info.size < draft.offset) {
         await recordDownload(context, draft, 0, false);
       }
@@ -214,7 +580,10 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
       progress(draft.offset);
       const wholeMd = cryptoFramework.createMd('SHA256');
       if (draft.offset > 0) {
-        await feedWholeDigest(wholeMd, file, draft.offset);
+        await feedWholeDigest(wholeMd, file, draft.offset, control);
+        if (control.cancelled) {
+          return undefined;
+        }
       }
       let chunksSinceFlush = 0;
       while (draft.offset < draft.offer.size && !control.cancelled) {
@@ -245,7 +614,8 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
         progress(draft.offset);
         if (draft.offer.size > 0) {
           const pct = Math.min(100, Math.floor((draft.offset * 100) / draft.offer.size));
-          updateTransferKeepAliveProgress('正在接收电脑分享文件', draft.offer.fileName + ' · ' + String(pct) + '%')
+          updateTransferKeepAliveProgress('正在接收电脑分享文件', draft.offer.fileName + ' · ' + String(pct) + '%',
+            false, pct, draft.offer.fileName)
             .catch(() => {
             });
         }
@@ -259,7 +629,7 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
           try {
             await fileIo.unlink(partFilePath);
           } catch (_) {}
-          await saveDownloadDraft(context, undefined);
+          await saveDownloadDraft(context, undefined, draft.deviceId);
           draft.offset = 0;
           draft.verified = false;
           throw new Error('下载文件的长度或 SHA-256 校验失败，请取消后重新下载。');
@@ -267,10 +637,13 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
         await fileIo.fsync(file.fd);
         await fileIo.close(file);
         closed = true;
+        if (control.cancelled) {
+          return undefined;
+        }
         if (draft.targetDirPath !== undefined && draft.targetDirPath.length > 0) {
           const finalPath = chooseUniqueFinalPath(draft.targetDirPath, draft.offer.fileName);
           await fileIo.rename(partFilePath, finalPath);
-          await saveDownloadDraft(context, undefined);
+          await saveDownloadDraft(context, undefined, draft.deviceId);
           return basenameOf(finalPath);
         }
         await recordDownload(context, draft, draft.offset, true);
@@ -278,7 +651,10 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
       return undefined;
     } finally {
       if (!closed) {
-        await fileIo.close(file);
+        try {
+          await fileIo.close(file);
+        } catch (_) {
+        }
       }
     }
   } finally {
@@ -326,16 +702,20 @@ export async function saveDownloadedFile(context: common.Context, draft: Downloa
  * 清理 .part 临时文件并清除下载草稿。
  */
 export async function clearDownload(context: common.Context, draft?: DownloadDraft): Promise<void> {
+  await clearDownloadInternal(context, draft, '');
+}
+
+async function clearDownloadInternal(context: common.Context, draft: DownloadDraft | undefined,
+  ownedActivePath: string): Promise<void> {
   const paths: string[] = [];
+  const legacySandboxPath = `${context.filesDir}/download.part`;
   if (draft !== undefined) {
     const resolved = resolvePartPath(context, draft);
-    if (resolved.length > 0) {
+    if (resolved.length > 0 && (!activePartPaths.has(resolved) || resolved === ownedActivePath)) {
       paths.push(resolved);
     }
-  }
-  const sandboxPath = `${context.filesDir}/download.part`;
-  if (paths.length === 0 || paths[0] !== sandboxPath) {
-    paths.push(sandboxPath);
+  } else if (!activePartPaths.has(legacySandboxPath) || legacySandboxPath === ownedActivePath) {
+    paths.push(legacySandboxPath);
   }
   for (let i = 0; i < paths.length; i++) {
     try {
@@ -346,5 +726,5 @@ export async function clearDownload(context: common.Context, draft?: DownloadDra
       }
     }
   }
-  await saveDownloadDraft(context, undefined);
+  await saveDownloadDraft(context, undefined, draft !== undefined ? draft.deviceId : undefined);
 }

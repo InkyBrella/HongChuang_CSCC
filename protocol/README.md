@@ -32,12 +32,12 @@
 
 ## 4. M0 基础连接诊断端点
 
-开发诊断宿主与持久宿主均保留以下两个无副作用的基础连通性自检路由（不携带业务凭据）：
+健康检查端点 `GET /v1/health` 在开发诊断宿主与持久宿主中均启用；回显探针 `WSS /m0/control-probe` **仅在诊断探针/测试宿主（`enableControlProbe = true`）中启用，生产持久宿主（`BuildForPersistent`）默认显式禁用并返回 `404`**，以消除未认证回显暴露面：
 
 | 端点 | 成功行为与协议约束 |
 | --- | --- |
 | `GET /v1/health` | 返回 `200 OK` JSON：`{"status":"ok","protocolVersion":1}`。用于验证 TLS 1.3 证书链、IP SAN 与公钥钉扎。 |
-| `WSS /m0/control-probe` | 诊断回显 WebSocket，最重存活 15 秒。回显 UTF-8 文本消息（支持分片重组，单条上限 4096 字节）；普通 HTTP 请求返回 `400`，二进制帧以 `1003 (InvalidMessageType)` 关闭，超长消息以 `1009 (MessageTooBig)` 关闭。 |
+| `WSS /m0/control-probe` | 仅限诊断探针与测试宿主（持久宿主默认返回 `404`）。诊断回显 WebSocket，最长存活 15 秒，回显 UTF-8 文本消息（支持分片重组，单条上限 4096 字节）；普通 HTTP 请求返回 `400`，二进制帧以 `1003 (InvalidMessageType)` 关闭，超长消息以 `1009 (MessageTooBig)` 关闭。 |
 
 命令行探针验证示例（在 `windows/` 目录执行）：
 

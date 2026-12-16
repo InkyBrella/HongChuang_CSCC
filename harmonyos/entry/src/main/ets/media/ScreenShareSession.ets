@@ -18,15 +18,23 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
-import { hiTraceMeter } from '@kit.PerformanceAnalysisKit';
+import { hilog, hiTraceMeter } from '@kit.PerformanceAnalysisKit';
 import { display } from '@kit.ArkUI';
 import { ControlChannelManager } from '../discovery/ControlChannelManager';
 import { StoredPairing, loadStoredPairing } from '../pairing/PairingAsset';
-import { beginScreenKeepAlive, endScreenKeepAlive } from '../services/BackgroundTransferService';
+import {
+  beginScreenKeepAlive,
+  endScreenKeepAlive,
+  registerContinuousTaskCancelHandler
+} from '../services/BackgroundTransferService';
 import { issueSingleUseWsTicket } from '../pairing/PairingConnection';
 import {
   CongestionSnapshot,
   DegradationAction,
+  FLAG_DROPPABLE,
+  FLAG_PRIVACY_MASK,
+  MEDIA_HEADER_BYTES,
+  parseMediaHeader,
   ScreenAckPayload,
   ScreenCongestionController
 } from './ScreenCongestionController';
@@ -143,6 +151,54 @@ function errorText(error: BusinessError): string {
   return message.length > 0 ? message : '未知错误';
 }
 
+function describeScreenStopReason(reason: string): string {
+  switch (reason) {
+    case 'CANCELED':
+      return '用户取消了屏幕共享授权';
+    case 'STOPPED_BY_USER':
+      return '已通过系统状态栏停止共享';
+    case 'STOPPED_BY_CALL':
+      return '来电或通话中断了屏幕共享';
+    case 'INTERRUPTED_BY_OTHER':
+      return '被其他录屏或投屏应用中断';
+    case 'STOPPED_BY_USER_SWITCHES':
+      return '系统用户切换导致屏幕共享停止';
+    case 'pc_operator_stop':
+    case 'pc_stop':
+      return '电脑端操作员主动结束了投屏';
+    case 'window_closed':
+      return '电脑端已关闭投屏窗口';
+    case 'host_stopped':
+      return '电脑端服务已停止';
+    case 'host_stopping':
+      return '电脑端服务正在停止';
+    case 'replaced_by_new_session':
+      return '已被新的投屏会话接管';
+    case 'idle_timeout':
+    case 'network_timeout':
+      return '长时间无画面或心跳已超时断开';
+    case 'device_revoked':
+    case 'revoked':
+      return '电脑端已撤销设备配对';
+    case 'message_too_big':
+      return '单帧数据超出媒体通道上限';
+    case 'network_error':
+      return '媒体网络连接中断';
+    case 'phone_user_stop':
+      return '手机端主动结束了屏幕共享';
+    case 'system_stop':
+      return '系统停止了屏幕采集';
+    default:
+      if (reason.startsWith('capture_error_')) {
+        return '原生屏幕采集异常（' + reason.substring('capture_error_'.length) + '）';
+      }
+      if (reason.startsWith('encoder_error_')) {
+        return '视频硬件编码异常（' + reason.substring('encoder_error_'.length) + '）';
+      }
+      return reason;
+  }
+}
+
 export class ScreenShareSessionManager {
   private static instance: ScreenShareSessionManager | undefined = undefined;
   private readonly listeners: ScreenStateListener[] = [];
@@ -169,6 +225,8 @@ export class ScreenShareSessionManager {
   private traceTaskId: number = 0;
   private activeWidth: number = 720;
   private activeHeight: number = 1280;
+  private pendingStartFrame: ScreenStartFrame | undefined = undefined;
+  private startSent: boolean = false;
   private displayListenerRegistered: boolean = false;
   private readonly onDisplayChanged: (displayId: number) => void = (_displayId: number): void => {
     this.syncDisplayRotation();
@@ -182,6 +240,14 @@ export class ScreenShareSessionManager {
       }
       if (this.isSessionActive()) {
         this.stopInternal('电脑端已撤销配对，屏幕共享已停止。', 'stopped', false).catch(() => {
+        });
+      }
+    });
+    // 系统通知栏终止后台长时任务时优雅停止采集并通知电脑端。
+    registerContinuousTaskCancelHandler(() => {
+      if (this.isSessionActive()) {
+        hilog.warn(0x0000, 'HclScreenSession', 'continuous_task_cancelled_stop_screen');
+        this.stopInternal('系统已终止后台保活任务，屏幕共享已安全停止。', 'stopped', true).catch(() => {
         });
       }
     });
@@ -258,6 +324,8 @@ export class ScreenShareSessionManager {
     this.lastStatsPollMs = 0;
     this.privacyMaskedKnown = false;
     this.lastPrivacyMasked = false;
+    this.pendingStartFrame = undefined;
+    this.startSent = false;
     this.traceTaskId = 0;
     // 标记进行中传输：退回桌面或后台时控制连接不得被挂起断开。
     ControlChannelManager.shared().beginActiveTransfer();
@@ -422,7 +490,9 @@ export class ScreenShareSessionManager {
       }
     } catch (_) {
     }
-    const startFrame: ScreenStartFrame = {
+    // H13：仅暂存 screen.start，待用户在系统弹窗中点击允许（STARTED/streaming）或首帧到达前再发送，
+    // 防止用户尚未授权或点击取消时 Windows 提前弹出黑屏投屏窗。
+    this.pendingStartFrame = {
       type: 'screen.start',
       width: actualWidth,
       height: actualHeight,
@@ -432,11 +502,23 @@ export class ScreenShareSessionManager {
       displayWidth: displaySnap.width,
       displayHeight: displaySnap.height
     };
-    this.sendText(JSON.stringify(startFrame));
+    this.startSent = false;
+    this.lastMediaSendMs = Date.now();
     this.pumpTimer = setInterval(() => {
       this.pumpOnce();
     }, pumpIntervalMs);
     this.notifyState();
+  }
+
+  private emitPendingStartFrameIfNeeded(): void {
+    if (this.startSent || this.pendingStartFrame === undefined) {
+      return;
+    }
+    this.startSent = true;
+    const payload = JSON.stringify(this.pendingStartFrame);
+    this.pendingStartFrame = undefined;
+    this.lastMediaSendMs = Date.now();
+    this.sendText(payload);
   }
 
   private async stopInternal(statusText: string, phase: ScreenSessionPhase,
@@ -462,7 +544,7 @@ export class ScreenShareSessionManager {
       const ws: webSocket.WebSocket | undefined = this.ws;
       this.ws = undefined;
       if (ws !== undefined) {
-        if (notifyServer) {
+        if (notifyServer && this.startSent) {
           const frame: ScreenStopFrame = { type: 'screen.stop', reason: 'phone_user_stop' };
           ws.send(JSON.stringify(frame)).catch(() => {
           });
@@ -470,6 +552,8 @@ export class ScreenShareSessionManager {
         ws.close({ code: 1000, reason: 'screen session stopped' }).catch(() => {
         });
       }
+      this.pendingStartFrame = undefined;
+      this.startSent = false;
       try {
         hclScreen.stopCapture();
       } catch (_) {
@@ -522,8 +606,8 @@ export class ScreenShareSessionManager {
       this.applyDegradation(action);
     }
     this.flushSendableFrames(nowMs);
-    // 流式阶段长时间无媒体帧发送时补发保活消息，防止画面静止时被服务端空闲超时误断开。
-    if (this.phase === 'streaming' && nowMs - this.lastMediaSendMs >= 10000) {
+    // 等待用户阅读授权弹窗及流式画面静止期间每 10 秒补发保活消息，避免触发服务端 30 秒空闲超时。
+    if ((this.phase === 'streaming' || this.phase === 'awaitingConsent') && nowMs - this.lastMediaSendMs >= 10000) {
       this.lastMediaSendMs = nowMs;
       this.sendText('{"type":"screen.keepalive"}');
     }
@@ -540,12 +624,49 @@ export class ScreenShareSessionManager {
       return;
     }
     const frames: ArrayBuffer[] = congestion.popSendableFrames(nowMs);
-    for (let index = 0; index < frames.length; index++) {
-      ws.send(frames[index]).catch(() => {
-      });
-      this.sentFrames++;
+    if (frames.length > 0 && !this.startSent) {
+      // 首帧在 250ms 统计轮询前即已产出时，立即补发 screen.start 并切入 streaming，保证首帧前控制帧严格先到。
+      this.emitPendingStartFrameIfNeeded();
+      if (this.phase === 'awaitingConsent') {
+        this.setPhase('streaming', '正在向电脑投屏…');
+      }
     }
-    if (frames.length > 0) {
+    const sendGen: number = this.sessionGeneration;
+    let sentAny: boolean = false;
+    for (let index = 0; index < frames.length; index++) {
+      const frame: ArrayBuffer = frames[index];
+      const hdr = parseMediaHeader(frame);
+      const seq: number = hdr.valid ? hdr.seq : 0;
+      const isPurePrivacy: boolean = hdr.valid && hdr.flags === FLAG_PRIVACY_MASK &&
+        frame.byteLength === MEDIA_HEADER_BYTES;
+      const wasReferenceFrame: boolean = hdr.valid && !isPurePrivacy && (hdr.flags & FLAG_DROPPABLE) === 0;
+      const onFailure = (detail: string): void => {
+        if (this.sessionGeneration === sendGen && this.congestion === congestion) {
+          hilog.warn(0x0000, 'HclScreenSession', 'media_ws_send_failed seq=%{public}d ref=%{public}d err=%{public}s',
+            seq, wasReferenceFrame ? 1 : 0, detail);
+          const action = congestion.onSendFailed(seq, wasReferenceFrame, Date.now());
+          this.applyDegradation(action);
+        }
+      };
+      try {
+        ws.send(frame).then((ok: boolean) => {
+          if (this.sessionGeneration !== sendGen || this.congestion !== congestion) {
+            return;
+          }
+          if (ok) {
+            this.sentFrames++;
+          } else {
+            onFailure('returned_false');
+          }
+        }).catch((err: BusinessError) => {
+          onFailure(errorText(err));
+        });
+        sentAny = true;
+      } catch (syncErr) {
+        onFailure(errorText(syncErr as BusinessError));
+      }
+    }
+    if (sentAny) {
       this.lastMediaSendMs = nowMs;
     }
   }
@@ -575,6 +696,7 @@ export class ScreenShareSessionManager {
     }
     const captureState: string = typeof stats.captureState === 'string' ? stats.captureState : '';
     if ((captureState === 'STARTED' || captureState === 'streaming') && this.phase === 'awaitingConsent') {
+      this.emitPendingStartFrameIfNeeded();
       this.setPhase('streaming', '正在向电脑投屏…');
     }
     if (typeof stats.privacyMasked === 'boolean') {
@@ -583,19 +705,25 @@ export class ScreenShareSessionManager {
         this.lastPrivacyMasked = stats.privacyMasked;
       } else if (stats.privacyMasked !== this.lastPrivacyMasked) {
         this.lastPrivacyMasked = stats.privacyMasked;
-        const frame: ScreenPrivacyFrame = { type: 'screen.privacy', masked: stats.privacyMasked };
-        this.sendText(JSON.stringify(frame));
+        if (this.startSent) {
+          const frame: ScreenPrivacyFrame = { type: 'screen.privacy', masked: stats.privacyMasked };
+          this.sendText(JSON.stringify(frame));
+        }
       }
     }
     const running: boolean = stats.running === true;
     const stopReason: string = typeof stats.stopReason === 'string' ? stats.stopReason : '';
     if (!running && (this.phase !== 'awaitingConsent' || stopReason.length > 0)) {
-      const frame: ScreenStopFrame = {
-        type: 'screen.stop',
-        reason: stopReason.length > 0 ? stopReason : 'system_stop'
-      };
-      this.sendText(JSON.stringify(frame));
-      const describe: string = stopReason.length > 0 ? '屏幕共享已结束（' + stopReason + '）' : '屏幕共享已结束。';
+      if (this.startSent) {
+        const frame: ScreenStopFrame = {
+          type: 'screen.stop',
+          reason: stopReason.length > 0 ? stopReason : 'system_stop'
+        };
+        this.sendText(JSON.stringify(frame));
+      }
+      const describe: string = stopReason.length > 0
+        ? '屏幕共享已结束：' + describeScreenStopReason(stopReason)
+        : '屏幕共享已结束。';
       this.stopInternal(describe, 'stopped', false).catch(() => {
       });
       return;
@@ -626,7 +754,7 @@ export class ScreenShareSessionManager {
     if (frame.type === 'screen.stop') {
       const reason: string = typeof frame.reason === 'string' && frame.reason.length > 0 ?
         frame.reason : 'pc_stop';
-      this.stopInternal('电脑端已结束屏幕共享（' + reason + '）', 'stopped', false).catch(() => {
+      this.stopInternal('屏幕共享已结束：' + describeScreenStopReason(reason), 'stopped', false).catch(() => {
       });
     }
   }
@@ -681,8 +809,11 @@ export class ScreenShareSessionManager {
     if (ws === undefined) {
       return;
     }
-    ws.send(text).catch(() => {
-    });
+    try {
+      ws.send(text).catch(() => {
+      });
+    } catch (_) {
+    }
   }
 
   /** 按 SHA-256(caDer) 前 12 位十六进制指纹写出的媒体通道专属根 CA PEM 文件路径。 */

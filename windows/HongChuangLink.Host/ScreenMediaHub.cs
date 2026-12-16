@@ -62,6 +62,10 @@ public sealed class ScreenMediaHub
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly object _gate = new();
+    // Strict one-way lock hierarchy: _eventOrderGate -> _gate (never _gate -> _eventOrderGate).
+    // Serializes SessionStarted / SessionStopped callbacks so a replaced session can never emit
+    // SessionStopped after the replacement session's SessionStarted, nor emit an orphaned Start after Stop.
+    private readonly object _eventOrderGate = new();
     private ActiveConnection? _active;
 
     /// <summary>Raised when a mirroring session starts, either via a <c>screen.start</c> text frame or via the first binary header frame.</summary>
@@ -125,22 +129,46 @@ public sealed class ScreenMediaHub
 
         var connection = new ActiveConnection(deviceId, deviceName, socket);
         ActiveConnection? replaced;
-        lock (_gate)
+        lock (_eventOrderGate)
         {
-            replaced = _active;
-            _active = connection;
+            var shouldEmitReplacedStop = false;
+            lock (_gate)
+            {
+                replaced = _active;
+                _active = connection;
+                if (replaced is not null)
+                {
+                    replaced.StopReason = "replaced_by_new_session";
+                    if (!replaced.StoppedRaised)
+                    {
+                        replaced.StoppedRaised = true;
+                        shouldEmitReplacedStop = replaced.StartedRaised;
+                    }
+                }
+            }
+
+            // Emit SessionStopped atomically inside _eventOrderGate right after swapping _active
+            // so no concurrent third connection can emit START before this STOP.
+            if (replaced is not null && shouldEmitReplacedStop)
+            {
+                RaiseSessionStopped(replaced.DeviceId, "replaced_by_new_session");
+            }
         }
 
         if (replaced is not null)
         {
-            await ReplaceSessionAsync(replaced);
+            // Deliver screen.stop text frame and close the replaced socket asynchronously without blocking
+            // the new session (CancelReceive runs inside ReplaceSessionSocketCleanupAsync after SendJsonAsync).
+            _ = ReplaceSessionSocketCleanupAsync(replaced);
         }
 
         var stopReason = "peer_closed";
         var closeStatus = WebSocketCloseStatus.NormalClosure;
+        var limiterEntered = false;
         try
         {
             limiter.BeginScreenSession();
+            limiterEntered = true;
             var receiveBuffer = new byte[64 * 1024];
             while (true)
             {
@@ -237,11 +265,15 @@ public sealed class ScreenMediaHub
             }
             finally
             {
+                if (limiterEntered)
+                {
+                    limiter.EndScreenSession();
+                }
+
                 connection.Dispose();
             }
 
-            limiter.EndScreenSession();
-            RaiseSessionStopped(deviceId, stopReason);
+            EmitStoppedOnceIfStarted(connection, stopReason);
         }
     }
 
@@ -278,6 +310,9 @@ public sealed class ScreenMediaHub
         await SendJsonAsync(connection, new { type = "screen.stop", reason }, TimeSpan.FromSeconds(1));
         await connection.TryCloseOutputOnceAsync(WebSocketCloseStatus.NormalClosure, reason, TimeSpan.FromSeconds(1));
         connection.CancelReceive();
+        // Deliver SessionStopped deterministically before returning so callers (such as host shutdown)
+        // never unsubscribe before the window receives the stop notification and clears the last frame.
+        EmitStoppedOnceIfStarted(connection, reason);
     }
 
     private static void DescribeAssemblyFailure(AssemblyResult assembly, ActiveConnection connection,
@@ -308,6 +343,12 @@ public sealed class ScreenMediaHub
 
     private async Task ProcessBinaryFrameAsync(ActiveConnection connection, byte[] frameBuffer, int frameLength)
     {
+        if (!IsActiveConnection(connection))
+        {
+            ArrayPool<byte>.Shared.Return(frameBuffer);
+            return;
+        }
+
         // A phone that never sent a screen.start text frame can still be detected from its first binary frame:
         // a media header of at least 32 bytes starting with the ASCII magic 'H','L', with big-endian width at
         // offsets [24..25] and height at [26..27]. Synthesize a default session description and announce it once.
@@ -318,8 +359,13 @@ public sealed class ScreenMediaHub
                 BinaryPrimitives.ReadUInt16BigEndian(frameBuffer.AsSpan(24, 2)),
                 BinaryPrimitives.ReadUInt16BigEndian(frameBuffer.AsSpan(26, 2)),
                 DefaultFps, DefaultBitrate, false, DateTimeOffset.UtcNow);
-            connection.Metadata = synthesized;
-            RaiseSessionStarted(synthesized);
+            EmitStartedIfActive(connection, synthesized);
+        }
+
+        if (!IsActiveConnection(connection))
+        {
+            ArrayPool<byte>.Shared.Return(frameBuffer);
+            return;
         }
 
         long recvUnixUs = (DateTimeOffset.UtcNow.UtcTicks - DateTimeOffset.UnixEpoch.Ticks) / 10;
@@ -384,11 +430,10 @@ public sealed class ScreenMediaHub
                         DateTimeOffset.UtcNow,
                         ReadInt32(root, "displayWidth", 0),
                         ReadInt32(root, "displayHeight", 0));
-                    connection.Metadata = metadata;
-                    RaiseSessionStarted(metadata);
+                    EmitStartedIfActive(connection, metadata);
                     break;
                 case "screen.privacy":
-                    if (TryReadBoolean(root, "masked", out var masked))
+                    if (IsActiveConnection(connection) && TryReadBoolean(root, "masked", out var masked))
                     {
                         RaisePrivacyMaskChanged(connection.DeviceId, masked);
                     }
@@ -407,14 +452,69 @@ public sealed class ScreenMediaHub
         }
     }
 
-    private async Task ReplaceSessionAsync(ActiveConnection replaced)
+    private static async Task ReplaceSessionSocketCleanupAsync(ActiveConnection replaced)
     {
-        replaced.StopReason = "replaced_by_new_session";
-        await SendJsonAsync(replaced, new { type = "screen.stop", reason = "replaced_by_new_session" },
-            TimeSpan.FromSeconds(2));
-        await replaced.TryCloseOutputOnceAsync(WebSocketCloseStatus.NormalClosure, "replaced_by_new_session",
-            TimeSpan.FromSeconds(2));
-        replaced.CancelReceive();
+        try
+        {
+            await SendJsonAsync(replaced, new { type = "screen.stop", reason = "replaced_by_new_session" },
+                TimeSpan.FromSeconds(2));
+            await replaced.TryCloseOutputOnceAsync(WebSocketCloseStatus.NormalClosure, "replaced_by_new_session",
+                TimeSpan.FromSeconds(2));
+            replaced.CancelReceive();
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private bool IsActiveConnection(ActiveConnection connection)
+    {
+        lock (_gate)
+        {
+            return ReferenceEquals(_active, connection) && !connection.StoppedRaised;
+        }
+    }
+
+    private void EmitStartedIfActive(ActiveConnection connection, ScreenSessionMetadata metadata)
+    {
+        lock (_eventOrderGate)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_active, connection) || connection.StoppedRaised)
+                {
+                    return;
+                }
+
+                connection.Metadata = metadata;
+                connection.StartedRaised = true;
+            }
+
+            RaiseSessionStarted(metadata);
+        }
+    }
+
+    private void EmitStoppedOnceIfStarted(ActiveConnection connection, string reason)
+    {
+        lock (_eventOrderGate)
+        {
+            bool shouldEmit;
+            lock (_gate)
+            {
+                if (connection.StoppedRaised)
+                {
+                    return;
+                }
+
+                connection.StoppedRaised = true;
+                shouldEmit = connection.StartedRaised;
+            }
+
+            if (shouldEmit)
+            {
+                RaiseSessionStopped(connection.DeviceId, reason);
+            }
+        }
     }
 
     private Task<bool> SendAckAsync(ActiveConnection connection, uint seq, long recvTsUs, long decodeUs,
@@ -700,6 +800,10 @@ public sealed class ScreenMediaHub
 
         public WebSocket Socket { get; }
 
+        public bool StartedRaised { get; set; }
+
+        public bool StoppedRaised { get; set; }
+
         public SemaphoreSlim SendLock { get; } = new(1, 1);
 
         public CancellationTokenSource ReceiveCts { get; } = new();
@@ -753,11 +857,11 @@ public sealed class ScreenMediaHub
                 lockTaken = true;
                 if (Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
                 {
-                    await Socket.CloseOutputAsync(status, description, timeoutCts.Token);
+                    await Socket.CloseOutputAsync(status, SanitizeCloseDescription(description), timeoutCts.Token);
                 }
             }
             catch (Exception error) when (error is WebSocketException or OperationCanceledException or
-                ObjectDisposedException or InvalidOperationException)
+                ObjectDisposedException or InvalidOperationException or ArgumentException)
             {
             }
             finally
@@ -775,6 +879,37 @@ public sealed class ScreenMediaHub
 
                 owner.TrySetResult();
             }
+        }
+
+        private static string SanitizeCloseDescription(string? description)
+        {
+            if (string.IsNullOrEmpty(description))
+            {
+                return string.Empty;
+            }
+
+            // RFC 6455 limits WebSocket close reason payload to 123 UTF-8 bytes (125 total minus 2-byte status code).
+            const int maxUtf8Bytes = 120;
+            if (System.Text.Encoding.UTF8.GetByteCount(description) <= maxUtf8Bytes)
+            {
+                return description;
+            }
+
+            var sb = new System.Text.StringBuilder(description.Length);
+            var byteCount = 0;
+            foreach (var rune in description.EnumerateRunes())
+            {
+                var runeBytes = rune.Utf8SequenceLength;
+                if (byteCount + runeBytes > maxUtf8Bytes)
+                {
+                    break;
+                }
+
+                sb.Append(rune.ToString());
+                byteCount += runeBytes;
+            }
+
+            return sb.ToString();
         }
 
         public void Dispose()

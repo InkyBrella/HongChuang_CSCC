@@ -9,7 +9,8 @@
 | 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
 | --- | --- | --- | --- |
 | **环境 A（实体手机 ↔ 物理电脑）** | 手机：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）及 USB `hdc rport` 控制变量信道 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活）、E9（真机 8 步连接复用矩阵）、硬件信任根（HUKS / TPM 2.0）** |
-| **环境 B（Windows 11 物理主机 + G7 参考客户端）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与可控带宽整形信道（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E4、E5、E7、E8、E10、E11** |
+| **环境 B1（Windows 11 物理主机 · 基线批次）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与真实 NVMe 磁盘（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E5、E7、E10** |
+| **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈三组消融）、E11（真实子进程强杀恢复）** |
 
 ### 一键复现命令（环境 B 全自动 5 轮采集）
 
@@ -66,18 +67,18 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 5. 实验 E4：传输与控制通道故障注入及自动自愈耗时
+## 5. 实验 E4：模拟客户端针对真实宿主的故障注入及协议自愈耗时
 
-- **原始数据**：[p5-e4-fault-recovery-5rounds.json](data/p5-e4-fault-recovery-5rounds.json)（5 轮端到端故障注入，自愈成功率 **100%**）
+- **原始数据**：[p5-e4-fault-recovery-5rounds.json](data/p5-e4-fault-recovery-5rounds.json)（环境 B2，5 轮 × 4 项 = `20/20` 动态实测通过率 **100%**；*口径说明：`scope = simulated_client_fault_injection_against_real_kestrel_host`，由基准脚本模拟故障触发真实本地 Kestrel 宿主协议自愈，区别于真实无线空口丢包*）
 
-| 故障注入场景 | 协议拦截状态码与自愈动作 | 5 轮均值 ± 标准差 | P50 耗时 | P95 耗时 | 自愈成功率 |
+| 故障注入场景 | 协议拦截状态码与自愈动作 | 5 轮均值 ± 标准差 | P50 耗时 | P95 耗时 | 实测通过数 |
 | --- | --- | :---: | :---: | :---: | :---: |
-| 分块传输单字节比特翻转 | `HTTP 422 chunk_integrity_check_failed`，偏移零前移，重传正确块完成整文件校验 | `35.964 ± 10.333 ms` | `33.735 ms` | `49.927 ms` | **100% (5/5)** |
-| 反向分享期间源文件被外部篡改 | `HTTP 410 offer_gone` 即时退役句柄并拒绝脏读 | `1.305 ± 2.037 ms` | `0.396 ms` | `4.047 ms` | **100% (5/5)** |
-| 同设备遗留孤儿上传冲突 | `HTTP 409` 返回 `activeUploadId`，客户端自动 `DELETE` 并重试建单 | `9.168 ± 3.896 ms` | `7.444 ms` | `14.539 ms` | **100% (5/5)** |
-| 宿主进程重启轮换 `serverEpoch`（内存纪元补拉查询*） | `ListUndeliveredOutbound()` 重挂未达消息后，核验新 `EventLogStore.QueryAfter` 纪元错配检测与零丢失补拉 | `0.176 ± 0.385 ms` | `0.004 ms` | `0.693 ms` | **100% (5/5)** |
+| 分块传输单字节比特翻转 | `HTTP 422 chunk_integrity_check_failed`，偏移零前移，重传正确块完成整文件校验 | `68.542 ± 16.609 ms` | `58.055 ms` | `90.682 ms` | **5/5 (100%)** |
+| 反向分享期间源文件被外部篡改 | `HTTP 410 offer_gone` 即时退役句柄并拒绝脏读 | `2.116 ± 2.525 ms` | `1.090 ms` | `5.566 ms` | **5/5 (100%)** |
+| 同设备遗留孤儿上传冲突 | `HTTP 409` 返回 `activeUploadId`，客户端自动 `DELETE` 并重试建单 | `38.113 ± 3.208 ms` | `38.909 ms` | `41.425 ms` | **5/5 (100%)** |
+| 宿主重启轮换 `serverEpoch`（内存纪元补拉查询*） | `ListUndeliveredOutbound()` 重挂未达消息后，核验新 `EventLogStore.QueryAfter` 纪元错配检测与零丢失补拉 | `0.257 ± 0.562 ms` | `0.007 ms` | `1.012 ms` | **5/5 (100%)** |
 
-> *测量口径说明*：第 4 行 `0.176 ms`（P50 `0.004 ms`）在 `BenchmarkSuiteRunner.cs` 中仅计时新实例 `EventLogStore.QueryAfter` 两次内存事件队列查询耗时（验证纪元变更检出与全量补拉逻辑本身开销），不包含 Kestrel 进程冷重启与 HTTPS 往返时间；前三行均包含完整本地 TLS 1.3 HTTPS 往返与恢复动作。
+> *测量口径说明*：第 4 行 `0.257 ms`（P50 `0.007 ms`）在 `BenchmarkSuiteRunner.cs` 中仅计时新实例 `EventLogStore.QueryAfter` 两次内存事件队列查询耗时（验证纪元变更检出与全量补拉逻辑本身开销），不包含 Kestrel 进程冷重启与 HTTPS 往返时间；前三行均包含完整本地 TLS 1.3 HTTPS 往返与恢复动作。
 
 ---
 
@@ -87,7 +88,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ### 6.1 `ShareStore` 引用计数租约 + `RandomAccess.ReadAsync` 并发吞吐（32 MiB 载荷，5 轮）
 - **单路顺序分块读取**：均值 **`993.093 ± 79.689 MiB/s`**（P50 `992.956 MiB/s`）；
-- **4 路并发无锁分块读取**：聚合均值 **`3057.862 ± 1020.748 MiB/s`**（P50 **`3334.983 MiB/s`**，峰值 `4076.978 MiB/s`，并发吞吐加速比达 **3.08× ~ 3.36×**），证实消除了共享文件偏移锁竞争。
+- **4 路并发无锁分块读取**：聚合均值 **`3057.862 ± 1020.748 MiB/s`**（P50 **`3334.983 MiB/s`**，峰值 `4076.978 MiB/s`，相对单路取得 **3.08× ~ 3.36×** 多核聚合加速；*口径注：32 MiB 载荷高频重读命中操作系统页缓存，该数据反映页缓存叠加无共享偏移互斥的 `RandomAccess.ReadAsync` 多核并行读能力*）。
 
 ### 6.2 下载保存路径物理读写字节账本实测（16 MiB 文件 = `16,777,216` 字节）
 
@@ -122,19 +123,20 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 8. 实验 E8：2 Mbps 受限带宽等效排队模型下 Bufferbloat 延迟雪崩 vs 接收端 ACK 在途帧流控
+## 8. 实验 E8：2 Mbps 独立 TCP 瓶颈代理下三组消融（Bufferbloat 雪崩 vs 仅队列丢帧 vs 接收端 ACK 窗口）
 
-- **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)
-- **方法与测量口径说明**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（源码率 `~3.32 Mbps`），在本机 `127.0.0.1` 环回上通过用户态 `Task.Delay(bits / 2000kbps)` 速率整形模拟 **`2000 kbps`（2.0 Mbps）** 瓶颈信道，接收端为无头 `ScreenMediaHub`（收到二进制帧后立即回传 `screen.ack(decodeUs=0)`），连续重复 5 轮对比 `ackWindow = false` 与 `ackWindow = true`。该实验为**无需 root `tc` 的单机确定性等效排队模型**（用于复现超额发包在有界/无界队列下的延迟发散规律，不同于真实打满内核 `SO_SNDBUF` 的无线空口压测）。
+- **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)（环境 B2）
+- **方法与三组因果消融说明**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（由实际线级平均帧长 `14,568.267 B` 动态实测源码率 **`3.496 Mbps`**），经由独立于发送协程的全双工环回 TCP 瓶颈代理 [`LoopbackBottleneckProxy.cs`](../../windows/HongChuangLink.Probe/LoopbackBottleneckProxy.cs) 施加 **`2000 kbps`（2.0 Mbps）虚拟线路序列化时钟 + `15 ms` 单向传播延迟**（发送端自身不做任何人工睡眠），接收端为无头 `ScreenMediaHub`（收到二进制帧即回传 `screen.ack(decodeUs=0)`）。连续重复 5 轮对比三组配置：① **`withoutAckWindow`**（无应用层流控）、② **`queueDropOnly`**（关闭 ACK 窗口，仅开启本地 `queue.Count > 2` 丢非关键帧策略）、③ **`withAckWindow`**（开启 `maxInFlight = 4` 接收端 ACK 窗口 + TSVC 非参考层卸载），从而严格剥离并验证“接收端 ACK 窗口背压”的独立因果作用。
 
-| 流控配置 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大排队延迟均值 | 平均主动卸载非关键帧 |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **关闭 ACK 窗口（无应用层流控）** | `1243.474 ± 14.184 ms` | **`2411.268 ± 12.922 ms`** | `2504.782 ms` | `2518.567 ms` | `0` 帧（全数积压入队） |
-| **开启接收端 ACK 窗口（窗口上限 4）** | **`58.801 ± 6.151 ms`** | **`103.033 ± 13.152 ms`** | **`116.670 ms`** | **`124.827 ms`** | `39.2` 帧 / 90 帧 |
+| 消融对照组 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大延迟均值 | 峰值在途帧数（峰值 / 均值） | 平均主动卸载帧数 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **无流控基线（`withoutAckWindow`）** | `1210.756 ± 2.370 ms` | **`2207.187 ± 4.371 ms`** | `2306.918 ms` | `2322.189 ms` | **`41` / `40.2`** | `0` 帧（全数积压入下游） |
+| **仅本地队列丢帧（`queueDropOnly`，无 ACK 窗口）** | `1209.554 ± 5.755 ms` | **`2211.495 ± 5.202 ms`** | `2308.000 ms` | `2325.396 ms` | **`40` / `40.0`** | **`0` 帧**（本地队列瞬间排空） |
+| **开启接收端 ACK 窗口 + TSVC（`withAckWindow`, `W = 4`）** | **`165.033 ± 2.583 ms`** (-86.4%) | **`194.642 ± 6.354 ms`** (**-91.2%**) | **`200.289 ms`** | **`200.241 ms`** | **`4` / `4.0`** | **`37.0` 帧**（全部为 TSVC L1，`queueDropped = 0`） |
 
-![实验 E8：2 Mbps 受限链路等效模型下逐帧确认延迟轨迹（全量第 1 轮原始样本）](e8-bufferbloat-curve.svg)
+![实验 E8：2 Mbps 独立 TCP 瓶颈代理下三组消融逐帧确认延迟轨迹（第 1 轮原始样本）](e8-bufferbloat-curve.svg)
 
-- **结论**：当源码率（`3.32 Mbps`）超出瓶颈带宽（`2.0 Mbps`）时，关闭在途窗口会导致短短 3 秒内排队延迟呈线性斜坡飙升至 **`2.53 秒`**（第 90 帧 `2531.6 ms`）；开启接收端 `screen.ack` 驱动的在途窗口后，超出链路容量的非参考/非关键帧在进入发送队列前即被主动卸载（第 1 轮共确认 52 帧、主动卸载 38 帧，含第 51 帧 `155.8 ms` 与第 52 帧 `187.5 ms` 尾峰），5 轮平均 P95 延迟从 `2411.27 ms` 骤降至 **`103.03 ms`**（**削减 95.7% 尾延迟**）。
+- **结论**：当实测源码率（`3.496 Mbps`）超出瓶颈带宽（`2.0 Mbps`）时，无流控组在 3 秒内发生线性排队雪崩（第 1 轮 #90 末帧 `2318.2 ms`，峰值在途 `41` 帧）；尤为关键的是，**仅开启本地队列截断的 `queueDropOnly` 对照组与无流控组几乎完全重合**（P95 `2211.5 ms` vs `2207.2 ms`，第 1 轮 #90 末帧 `2316.2 ms`，峰值在途 `40` 帧，主动丢弃 **`0` 帧**），直接证明在缺少接收端 ACK 背压时，编码帧会瞬间被写入下游套接字/TCP 缓冲，本地队列根本无法积压因而无帧可丢；只有开启 `maxInFlight = 4` 的接收端 ACK 窗口，才能把下游链路拥塞背压真实反传至应用层，将峰值在途严格锁死在 **`4` 帧**，在入网前无损卸载 `37.0` 帧 TSVC 非参考层帧（5 轮均确认 `53` 帧，L0 参考链 100% 完整，第 1 轮 #53 末帧 `159.9 ms`、峰值 `199.8 ms`），将 5 轮平均 P95 确认延迟压降至 **`194.642 ms`**（**削减 91.2%**）。
 
 ---
 
@@ -159,15 +161,15 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 11. 实验 E11：上传中途断电/崩溃恢复耗时与检查点续传对账
+## 11. 实验 E11：上传中途真实操作系统子进程强杀（`Process.Kill`）恢复耗时与检查点续传对账
 
-- **原始数据**：[p5-e11-powerloss-resume-5rounds.json](data/p5-e11-powerloss-resume-5rounds.json)
-- **方法**：配置 `commitIntervalChunks = 4`，上传 `12 MiB` 文件至第 7 个 `1 MiB` 分块（第 4 块已落盘提交 `4,194,304` 字节检查点，第 5..7 块尚未到达第 8 块检查点）时直接销毁实例模拟意外崩溃，重启新 `UploadStore` 测量 `Recover()` 耗时并从恢复偏移续传完剩余 8 块，重复 5 轮。
+- **原始数据**：[p5-e11-powerloss-resume-5rounds.json](data/p5-e11-powerloss-resume-5rounds.json)（环境 B2，`crashInjectionMethod = os_process_kill_terminate_process_without_dispose`）
+- **方法**：每轮派生真实独立子进程（`HongChuangLink.Probe --e11-crash-worker`），配置 `commitIntervalChunks = 4`，向 `12 MiB` 文件上传至第 7 个 `1 MiB` 分块（第 4 块已提交 `4,194,304 B` 检查点，第 5..7 块已写入 `data.part` 使其达到 `7,340,032 B` = `7 MiB` 但尚未到达第 8 块检查点）并在保持句柄打开、绝不执行 `Dispose()` 的状态下，由父进程直接调用操作系统 **`Process.Kill(entireProcessTree: true)`** 强杀子进程（5 轮被强杀子进程 PID 均记录入库）。父进程断言 `Recover()` 前 `data.part` 确为 `7,340,032 B`，随后启动新 `UploadStore` 测量 `Recover()` 耗时、验证 `data.part` 被精确截断回 `4,194,304 B`，并从 `4 MiB` 续传剩余 `8 MiB` 完成收件箱交付，重复 5 轮。*（方法学区分：E11 实测操作系统级进程强杀与未提交尾部截断恢复；整机突然断电导致的页缓存重排与写入撕裂由实验 E3 崩溃枚举器独立覆盖。）*
 
 | 测量指标 | 5 轮均值 ± 标准差 | P50 | P95 | 一致性校验结果 |
 | --- | :---: | :---: | :---: | --- |
-| 新宿主启动 `UploadStore.Recover()` 耗时 | **`2.057 ± 0.354 ms`** | `1.967 ms` | `2.525 ms` | 5/5 轮精确回退至 `4,194,304 B`（4 MiB 持久检查点） |
-| 续传剩余 `8 MiB` + 锁外前缀哈希重建 + 收件箱交付 | `60.887 ± 5.910 ms` | `62.844 ms` | `65.102 ms` | **5/5 轮收件箱整文件 SHA-256 与源文件 100% 字节级一致** |
+| 新宿主启动 `UploadStore.Recover()` 耗时 | **`5.171 ± 2.111 ms`** | `4.177 ms` | `8.085 ms` | 5/5 轮 `data.part` 由 `7,340,032 B`（7 MiB）精确截断回退至 `4,194,304 B`（4 MiB） |
+| 续传剩余 `8 MiB` + 锁外前缀哈希重建 + 收件箱交付 | `59.702 ± 6.607 ms` | `55.885 ms` | `68.741 ms` | **5/5 轮收件箱整文件 SHA-256 与源文件 100% 字节级一致** |
 
 ---
 

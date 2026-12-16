@@ -20,7 +20,19 @@ public static class PairingQrDialogBuilder
     public static ContentDialog Create(XamlRoot xamlRoot, string pcDisplayName, DiagnosticsHostService host,
         PairingSession pairing)
     {
-        var qr = new Image { Width = 340, Height = 340 };
+        // WinUI 3 ContentDialog already wraps Content inside its own built-in ContentScrollViewer.
+        // Size the QR image from available XamlRoot DIP height (leaving headroom for dialog chrome,
+        // warning text, endpoint, status, and buttons) so 150%/175% DPI on 1080p fits without clipping
+        // AND avoids nested vertical scrollbars.
+        var availableHeight = xamlRoot.Size.Height > 0 ? xamlRoot.Size.Height : 760;
+        var qrSide = Math.Clamp(Math.Floor((availableHeight - 310) * 0.72), 180, 280);
+        var qr = new Image
+        {
+            Width = qrSide,
+            Height = qrSide,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform
+        };
         var status = new TextBlock { TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
         var refresh = new Button { Content = "刷新二维码", HorizontalAlignment = HorizontalAlignment.Center };
         var securityReminder = new TextBlock
@@ -139,24 +151,26 @@ public static class PairingQrDialogBuilder
             }
         }
 
+        var contentPanel = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                securityReminder,
+                new TextBlock { Text = $"{pcDisplayName}\n{host.EndpointText}", TextWrapping = TextWrapping.Wrap },
+                qr,
+                approvalPanel,
+                status,
+                refresh
+            }
+        };
+
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = "配对二维码",
             CloseButtonText = "关闭",
-            Content = new StackPanel
-            {
-                Spacing = 10,
-                Children =
-                {
-                    securityReminder,
-                    new TextBlock { Text = $"{pcDisplayName}\n{host.EndpointText}", TextWrapping = TextWrapping.Wrap },
-                    qr,
-                    approvalPanel,
-                    status,
-                    refresh
-                }
-            }
+            Content = contentPanel
         };
 
         timer.Tick += (_, _) => UpdateStatus();
@@ -175,6 +189,10 @@ public static class PairingQrDialogBuilder
             try
             {
                 approved = await host.ApproveQrPairingAsync(currentPendingId);
+            }
+            catch (Exception)
+            {
+                approved = false;
             }
             finally
             {
