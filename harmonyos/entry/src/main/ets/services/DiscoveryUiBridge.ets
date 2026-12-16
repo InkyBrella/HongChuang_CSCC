@@ -928,23 +928,23 @@ export async function checkForegroundClipboardRelay(context: common.Context,
   if (!awaitingOnlineForForegroundClipboard || isAbilityInBackground() || checkingForegroundClipboard) {
     return;
   }
-  let autoSendEnabled: boolean = false;
-  try {
-    autoSendEnabled = await loadAutoSendClipboardOnForeground(context);
-  } catch (_) {
-    autoSendEnabled = false;
-  }
-  if (!autoSendEnabled) {
-    awaitingOnlineForForegroundClipboard = false;
-    dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-    return;
-  }
-  const target: PairedComputerRecord | undefined = await resolveOnlineTargetComputer(context);
-  if (target === undefined) {
-    return;
-  }
   checkingForegroundClipboard = true;
   try {
+    let autoSendEnabled: boolean = false;
+    try {
+      autoSendEnabled = await loadAutoSendClipboardOnForeground(context);
+    } catch (_) {
+      autoSendEnabled = false;
+    }
+    if (!autoSendEnabled) {
+      awaitingOnlineForForegroundClipboard = false;
+      dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+      return;
+    }
+    const target: PairedComputerRecord | undefined = await resolveOnlineTargetComputer(context);
+    if (target === undefined) {
+      return;
+    }
     const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
     let currentCount: number = 0;
     try {
@@ -967,33 +967,18 @@ export async function checkForegroundClipboardRelay(context: common.Context,
       awaitingOnlineForForegroundClipboard = false;
       return;
     }
-    let hasData: boolean = true;
-    try {
-      hasData = await sysBoard.hasData();
-    } catch (_) {
-      try {
-        hasData = sysBoard.hasDataSync();
-      } catch (_) {
-        hasData = true;
-      }
-    }
-    if (!hasData) {
-      await saveLastPasteboardChangeCount(context, currentCount);
-      awaitingOnlineForForegroundClipboard = false;
-      dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-      return;
-    }
     let directText: string = '';
-    let dataFetched: boolean = false;
     try {
       const pasteData: pasteboard.PasteData = await sysBoard.getData();
       directText = pasteData.getPrimaryText() ?? '';
-      dataFetched = true;
+      if (directText.trim().length === 0) {
+        directText = pasteData.getPrimaryUri() ?? '';
+      }
     } catch (_) {
-      dataFetched = false;
+      directText = '';
     }
-    if (!dataFetched) {
-      hilog.info(0x0227, 'HclClipboard', 'show quick-send banner count=%{public}d', currentCount);
+    if (directText.trim().length === 0) {
+      hilog.info(0x0227, 'HclClipboard', 'direct read blocked or empty, show quick-send banner count=%{public}d', currentCount);
       awaitingOnlineForForegroundClipboard = false;
       dispatchClipboardPrompt({
         visible: true,
@@ -1006,13 +991,14 @@ export async function checkForegroundClipboardRelay(context: common.Context,
     await saveLastPasteboardChangeCount(context, currentCount);
     awaitingOnlineForForegroundClipboard = false;
     dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-    if (directText.trim().length > 0 && directText !== peekLastSelfWrittenPasteboardText() &&
+    if (directText !== peekLastSelfWrittenPasteboardText() &&
       utf8ByteLength(directText) <= maxMessageUtf8Bytes) {
       const kind = classifyTextOrLink(directText);
       const targetName: string = target.deviceName;
       const pairing = await loadStoredPairingByDevice(target.deviceId);
       if (pairing !== undefined) {
         const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
+        hilog.info(0x0227, 'HclClipboard', 'auto sent len=%{public}d status=%{public}s', directText.length, outcome.status);
         if (outcome.status === 'sent') {
           dispatchConnectionNotice('online_manual',
             '已自动将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetName);
@@ -1039,6 +1025,9 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
   try {
     const pasteData: pasteboard.PasteData = await sysBoard.getData();
     directText = pasteData.getPrimaryText() ?? '';
+    if (directText.trim().length === 0) {
+      directText = pasteData.getPrimaryUri() ?? '';
+    }
   } catch (_) {
     dispatchConnectionNotice('revoked', '未能读取剪贴板内容，请重试。');
     return;
@@ -1062,6 +1051,7 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
     return;
   }
   const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
+  hilog.info(0x0227, 'HclClipboard', 'quick sent len=%{public}d status=%{public}s', directText.length, outcome.status);
   if (outcome.status === 'sent') {
     dispatchConnectionNotice('online_manual',
       '已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
