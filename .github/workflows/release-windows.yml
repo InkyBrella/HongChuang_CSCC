@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号（例如 1.0.0，仅手动触发构建验证时使用）'
+        description: '版本号（例如 0.1.0-beta.1，仅手动触发构建验证时使用）'
         required: false
-        default: '1.0.0'
+        default: '0.1.0-beta.1'
 
 permissions:
   contents: write
@@ -49,7 +49,7 @@ jobs:
             "version=$cleanVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
             $inputVer = "${{ inputs.version }}".Trim()
-            if ([string]::IsNullOrWhiteSpace($inputVer)) { $inputVer = "1.0.0" }
+            if ([string]::IsNullOrWhiteSpace($inputVer)) { $inputVer = "0.1.0-beta.1" }
             $cleanVer = $inputVer.TrimStart('v', 'V')
             "is_tag=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             "tag_name=v$cleanVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -85,11 +85,23 @@ jobs:
           TAG_NAME: ${{ steps.meta.outputs.tag_name }}
           CLEAN_VER: ${{ steps.meta.outputs.version }}
         run: |
+          $isPrerelease = ($env:CLEAN_VER -match '^0\.' -or $env:CLEAN_VER.Contains('-'))
+          $releaseTitle = if ($isPrerelease) {
+            "鸿窗互联 Windows 客户端 $env:TAG_NAME（测试版）"
+          } else {
+            "鸿窗互联 Windows 客户端 $env:TAG_NAME"
+          }
+          $prereleaseNotice = if ($isPrerelease) {
+            "`n> **测试版说明**：当前版本为早期公开测试版（Pre-release），欢迎在 [Issues](https://github.com/InkyBrella/HongChuang_CSCC/issues) 反馈使用体验与问题。`n"
+          } else {
+            ""
+          }
+
           $notesPath = "artifacts/release-notes.md"
           $checksums = (Get-Content "artifacts/release/SHA256SUMS.txt" -Raw).Trim()
           $template = @'
           ## 鸿窗互联（HongChuang-Link）Windows 客户端 __TAG_NAME__
-
+          __PRERELEASE_NOTICE__
           ### 下载说明
           - **标准安装版（推荐）**：`HongChuangLink-Setup-__CLEAN_VER__-win-x64.exe`
             - 已全量内置 .NET 10、ASP.NET Core 与 Windows App SDK 运行时，**裸机零依赖，无需额外安装任何环境**。
@@ -110,6 +122,7 @@ jobs:
           $lines = ($template -split "`r?`n" | ForEach-Object { $_ -replace '^          ', '' }) -join "`n"
           $rendered = $lines.
             Replace('__TAG_NAME__', $env:TAG_NAME).
+            Replace('__PRERELEASE_NOTICE__', $prereleaseNotice).
             Replace('__CLEAN_VER__', $env:CLEAN_VER).
             Replace('__CHECKSUMS__', $checksums)
           [System.IO.File]::WriteAllText($notesPath, $rendered, [System.Text.UTF8Encoding]::new($false))
@@ -122,16 +135,17 @@ jobs:
           $ErrorActionPreference = $prevEap
 
           if ($releaseExists) {
-            Write-Host "Updating existing draft release $env:TAG_NAME..."
-            & gh release edit $env:TAG_NAME --draft --title "鸿窗互联 Windows 客户端 $env:TAG_NAME" --notes-file $notesPath
+            Write-Host "Updating existing draft release $env:TAG_NAME (prerelease=$isPrerelease)..."
+            $editArgs = @($env:TAG_NAME, "--draft", "--title", $releaseTitle, "--notes-file", $notesPath)
+            if ($isPrerelease) { $editArgs += "--prerelease=true" } else { $editArgs += "--prerelease=false" }
+            & gh release edit @editArgs
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed." }
             & gh release upload $env:TAG_NAME @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed." }
           } else {
-            Write-Host "Creating new draft release $env:TAG_NAME..."
-            & gh release create $env:TAG_NAME @assets `
-              --draft `
-              --title "鸿窗互联 Windows 客户端 $env:TAG_NAME" `
-              --notes-file $notesPath
+            Write-Host "Creating new draft release $env:TAG_NAME (prerelease=$isPrerelease)..."
+            $createArgs = @($env:TAG_NAME) + $assets + @("--draft", "--title", $releaseTitle, "--notes-file", $notesPath)
+            if ($isPrerelease) { $createArgs += "--prerelease" }
+            & gh release create @createArgs
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
           }
