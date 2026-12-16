@@ -46,7 +46,8 @@ public sealed record PendingPairRequestSnapshot(
 public sealed record ConnectionPreferencesSnapshot(
     bool HasAuthorizedPairedDevice,
     bool AutoScanEnabled,
-    string AutoConnectMode);
+    string AutoConnectMode,
+    bool AutoCopyInboundText = false);
 
 /// <summary>
 /// 桥接宿主服务（<see cref="DiagnosticsHostService"/>）与 WinUI 3 设备管理界面的轻量无状态门面，
@@ -70,7 +71,8 @@ public static class DiscoveryControlBridge
         return new ConnectionPreferencesSnapshot(
             host.HasSavedPairedDevice,
             host.AutoScanEnabled,
-            mode);
+            mode,
+            host.AutoCopyInboundText);
     }
 
     public static bool TrySubscribeStateChanged(DiagnosticsHostService host, Action callback)
@@ -193,6 +195,16 @@ public static class DiscoveryControlBridge
     {
         ArgumentNullException.ThrowIfNull(host);
         await host.UpdateConnectionPreferencesAsync(autoScanEnabled, autoConnectMode, cancellationToken);
+        return true;
+    }
+
+    public static async Task<bool> UpdateAutoCopyInboundTextAsync(
+        DiagnosticsHostService host,
+        bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        await host.UpdateAutoCopyInboundTextAsync(enabled, cancellationToken);
         return true;
     }
 

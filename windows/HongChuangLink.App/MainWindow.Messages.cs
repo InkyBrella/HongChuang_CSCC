@@ -423,11 +423,22 @@ public sealed partial class MainWindow
 
             RefreshMessagesUi();
             var isLink = string.Equals(record.Kind, MessageStore.KindLink, StringComparison.Ordinal);
+            var kindText = isLink ? "链接" : "文本";
+            var copied = _diagnostics.AutoCopyInboundText &&
+                         !string.IsNullOrEmpty(record.Content) &&
+                         TryCopyTextToClipboard(record.Content, out _);
+            if (copied)
+            {
+                OutboundMessageStatusText.Text = $"已自动复制来自 {record.DeviceName} 的{kindText}到电脑剪贴板。";
+            }
+
             var preview = CompactMessagePreview(record.Content, 72);
             ShowConnectionNotice(
                 isLink ? "新链接" : "新文本",
                 BrushOf(0x0A, 0x59, 0xF7),
-                $"收到来自 {record.DeviceName} 的{(isLink ? "链接" : "文本")}",
+                copied
+                    ? $"收到来自 {record.DeviceName} 的{kindText}（已复制到剪贴板）"
+                    : $"收到来自 {record.DeviceName} 的{kindText}",
                 preview);
         });
     }

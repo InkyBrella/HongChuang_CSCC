@@ -1524,6 +1524,7 @@ public sealed partial class MainWindow : Window
         try
         {
             AutoScanToggleSwitch.IsOn = _connectionPreferences.AutoScanEnabled;
+            AutoCopyInboundTextToggleSwitch.IsOn = _connectionPreferences.AutoCopyInboundText;
             AutoConnectModeComboBox.SelectedIndex = _connectionPreferences.AutoConnectMode switch
             {
                 "never" => 0,
@@ -1537,6 +1538,7 @@ public sealed partial class MainWindow : Window
         }
 
         AutoScanToggleSwitch.IsEnabled = true;
+        AutoCopyInboundTextToggleSwitch.IsEnabled = true;
         AutoConnectModeComboBox.IsEnabled = true;
         DiscoverySettingsHintText.Text = "已启用局域网自动发现与自动连接设置，改动会立即保存。";
         DiscoverySettingsHintText.Visibility = Visibility.Visible;
@@ -1550,6 +1552,32 @@ public sealed partial class MainWindow : Window
         }
 
         await SaveDiscoveryPreferencesAsync(AutoScanToggleSwitch.IsOn, CurrentAutoConnectMode());
+    }
+
+    private async void OnAutoCopyInboundTextToggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressDiscoverySettingsEvents || _discoveryBusy)
+        {
+            return;
+        }
+
+        var enabled = AutoCopyInboundTextToggleSwitch.IsOn;
+        _discoveryBusy = true;
+        try
+        {
+            await DiscoveryControlBridge.UpdateAutoCopyInboundTextAsync(_diagnostics, enabled);
+        }
+        finally
+        {
+            _discoveryBusy = false;
+        }
+
+        _connectionPreferences = _connectionPreferences with { AutoCopyInboundText = enabled };
+        RefreshDiscoverySettingsUi();
+        DiscoverySettingsHintText.Text = enabled
+            ? "已开启：收到手机发来的文本与链接时将自动复制到电脑剪贴板。"
+            : "已关闭：收到手机发来的文本与链接时不自动写入电脑剪贴板。";
+        DiscoverySettingsHintText.Visibility = Visibility.Visible;
     }
 
     private async void OnAutoConnectModeSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1591,7 +1619,8 @@ public sealed partial class MainWindow : Window
         _connectionPreferences = new ConnectionPreferencesSnapshot(
             _connectionPreferences.HasAuthorizedPairedDevice,
             autoScanEnabled,
-            mode);
+            mode,
+            _connectionPreferences.AutoCopyInboundText);
         RefreshDiscoverySettingsUi();
         RefreshDiscoveryUi();
     }

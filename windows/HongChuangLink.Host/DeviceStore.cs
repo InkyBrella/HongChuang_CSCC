@@ -94,6 +94,11 @@ public sealed class DeviceStore : IDisposable
         get { lock (_gate) return _state.AutoConnectMode; }
     }
 
+    public bool AutoCopyInboundText
+    {
+        get { lock (_gate) return _state.AutoCopyInboundText; }
+    }
+
     public static bool IsValidMode(string? mode) =>
         mode is ModeNever or ModeDefaultOnly or ModeAllPaired;
 
@@ -496,6 +501,32 @@ public sealed class DeviceStore : IDisposable
         return true;
     }
 
+    public bool UpdateAutoCopyInboundText(bool enabled)
+    {
+        lock (_gate)
+        {
+            if (_state.AutoCopyInboundText == enabled)
+            {
+                return false;
+            }
+
+            var previous = _state.AutoCopyInboundText;
+            _state.AutoCopyInboundText = enabled;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AutoCopyInboundText = previous;
+                throw;
+            }
+        }
+
+        NotifyChanged();
+        return true;
+    }
+
     /// <summary>
     /// Records activity for a device. Every authorized request lands here, so the timestamp stays in memory
     /// and reaches disk with the next save; only a changed address is written at once, because discovery
@@ -819,7 +850,8 @@ public sealed class DeviceStore : IDisposable
                     var state = new DeviceState
                     {
                         AutoScanEnabled = parsed.AutoScanEnabled,
-                        AutoConnectMode = NormalizeMode(parsed.AutoConnectMode)
+                        AutoConnectMode = NormalizeMode(parsed.AutoConnectMode),
+                        AutoCopyInboundText = parsed.AutoCopyInboundText
                     };
                     foreach (var device in parsed.Devices ?? [])
                     {
@@ -881,6 +913,7 @@ public sealed class DeviceStore : IDisposable
     {
         AutoScanEnabled = true,
         AutoConnectMode = ModeDefaultOnly,
+        AutoCopyInboundText = false,
         Devices = []
     };
 
@@ -1015,6 +1048,7 @@ public sealed class DeviceStore : IDisposable
     {
         public bool AutoScanEnabled { get; set; } = true;
         public string AutoConnectMode { get; set; } = ModeDefaultOnly;
+        public bool AutoCopyInboundText { get; set; }
         public List<DeviceEntry> Devices { get; set; } = [];
     }
 

@@ -405,6 +405,18 @@ public sealed class P45CDesktopResilienceTests
             Assert(store.Revoke(deviceId), "撤销配对设备应成功。");
             Assert(!store.MatchesDiscoveredDevice("hm-8a7b6c5d4e3f2a1b", "100.68.8.61", "HUAWEI Mate 60 Pro", "harmonyos"),
                 "撤销配对后该设备应重新作为未配对设备显示。");
+
+            // 6. 收到手机文本自动复制到剪贴板偏好默认关闭且持久化跨重启保留
+            Assert(!store.AutoCopyInboundText, "AutoCopyInboundText 默认应为关闭状态。");
+            Assert(store.UpdateAutoCopyInboundText(true), "首次开启 AutoCopyInboundText 应返回 true。");
+            Assert(!store.UpdateAutoCopyInboundText(true), "重复设置相同 AutoCopyInboundText 值应返回 false。");
+            store.UpdatePreferences(false, DeviceStore.ModeAllPaired);
+            store.Dispose();
+
+            using var reloadedStore = new DeviceStore(tempDir);
+            Assert(reloadedStore.AutoCopyInboundText, "AutoCopyInboundText 开启状态应跨宿主重启持久化保留。");
+            Assert(!reloadedStore.AutoScanEnabled && reloadedStore.AutoConnectMode == DeviceStore.ModeAllPaired,
+                "更新其他连接偏好时不应覆盖 AutoCopyInboundText。");
         }
         finally
         {

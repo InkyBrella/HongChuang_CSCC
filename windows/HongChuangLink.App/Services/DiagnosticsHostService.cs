@@ -114,6 +114,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public string AutoConnectMode => ReadDeviceStore(store => store.AutoConnectMode, DeviceStore.ModeDefaultOnly);
 
+    public bool AutoCopyInboundText => ReadDeviceStore(store => store.AutoCopyInboundText, false);
+
     public event Action? DevicesStateChanged;
 
     /// <summary>
@@ -1008,6 +1010,29 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 autoScanEnabled,
                 autoConnectMode = normalizedMode
             }, cancellationToken);
+        }
+
+        RaiseDevicesStateChanged();
+    }
+
+    public async Task UpdateAutoCopyInboundTextAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_deviceStore is not null)
+            {
+                _deviceStore.UpdateAutoCopyInboundText(enabled);
+            }
+            else
+            {
+                using var store = new DeviceStore(_stateDirectory);
+                store.UpdateAutoCopyInboundText(enabled);
+            }
+        }
+        finally
+        {
+            _gate.Release();
         }
 
         RaiseDevicesStateChanged();
