@@ -30,6 +30,7 @@ const PARAM_CONTENT_TITLE: string = 'ohos.extra.param.key.contentTitle';
 let pendingShare: IncomingSharePayload | undefined = undefined;
 const shareListeners: IncomingShareListener[] = [];
 const foregroundListeners: ForegroundLifecycleListener[] = [];
+const windowFocusListeners: ForegroundLifecycleListener[] = [];
 
 /** 订阅新的分享内容（含 Ability 存活期间经 onNewWant 进入的分享）。 */
 export function subscribeIncomingShare(cb: IncomingShareListener): void {
@@ -64,6 +65,23 @@ export function unsubscribeAbilityForeground(cb: ForegroundLifecycleListener): v
 export function notifyAbilityForeground(): void {
   for (let index = 0; index < foregroundListeners.length; index++) {
     foregroundListeners[index]();
+  }
+}
+
+export function subscribeWindowFocusActive(cb: ForegroundLifecycleListener): void {
+  windowFocusListeners.push(cb);
+}
+
+export function unsubscribeWindowFocusActive(cb: ForegroundLifecycleListener): void {
+  const index: number = windowFocusListeners.indexOf(cb);
+  if (index >= 0) {
+    windowFocusListeners.splice(index, 1);
+  }
+}
+
+export function notifyWindowFocusActive(): void {
+  for (let index = 0; index < windowFocusListeners.length; index++) {
+    windowFocusListeners[index]();
   }
 }
 
