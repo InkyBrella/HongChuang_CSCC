@@ -34,3 +34,4 @@ pairing-*.png
 /protocol/frontend-handoff.md
 **/.clangd
 **/.clang-tidy
+/artifacts/
