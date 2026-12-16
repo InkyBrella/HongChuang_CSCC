@@ -38,6 +38,7 @@ import {
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
 import {
+  ClipboardToastCallback,
   confirmForegroundClipboardQuickSend,
   ConnectionNoticeKind,
   dismissForegroundClipboardPrompt,
@@ -47,11 +48,13 @@ import {
   resumeControlOnForeground,
   scheduleForegroundClipboardCheck,
   stopDiscoveryResponder,
+  subscribeClipboardToast,
   subscribeConnectionNotices,
   subscribeControlEvents,
   subscribeForegroundClipboardPrompt,
   syncDiscoveryResponder,
   suspendControlForBackground,
+  unsubscribeClipboardToast,
   unsubscribeConnectionNotices,
   unsubscribeControlEvents,
   unsubscribeForegroundClipboardPrompt
@@ -108,6 +111,9 @@ struct Index {
   };
   private clipboardPromptHandler: (prompt: ForegroundClipboardPrompt) => void =
     (prompt: ForegroundClipboardPrompt) => {};
+  @State private clipboardCountdownSec: number = 5;
+  private clipboardCountdownTimer: number = -1;
+  private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
 
   aboutToAppear(): void {
@@ -139,6 +145,14 @@ struct Index {
     };
     this.clipboardPromptHandler = (prompt: ForegroundClipboardPrompt) => {
       this.clipboardPrompt = prompt;
+      if (prompt.visible) {
+        this.startClipboardCountdown();
+      } else {
+        this.clearClipboardCountdownTimer();
+      }
+    };
+    this.clipboardToastHandler = (message: string) => {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2500 });
     };
     this.windowFocusHandler = () => {
       const focusCtx = this.hostContext();
@@ -161,6 +175,7 @@ struct Index {
     subscribeIncomingShare(this.incomingShareHandler);
     subscribeAbilityForeground(this.abilityForegroundHandler);
     subscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
+    subscribeClipboardToast(this.clipboardToastHandler);
     subscribeWindowFocusActive(this.windowFocusHandler);
     this.triggerAutoConnect();
     this.refreshMessageState();
@@ -178,6 +193,7 @@ struct Index {
   onPageHide(): void {
     stopDiscoveryResponder();
     suspendControlForBackground();
+    this.clearClipboardCountdownTimer();
   }
 
   aboutToDisappear(): void {
@@ -188,12 +204,47 @@ struct Index {
     unsubscribeIncomingShare(this.incomingShareHandler);
     unsubscribeAbilityForeground(this.abilityForegroundHandler);
     unsubscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
+    unsubscribeClipboardToast(this.clipboardToastHandler);
+    this.clearClipboardCountdownTimer();
     unsubscribeWindowFocusActive(this.windowFocusHandler);
     stopDiscoveryResponder();
     if (this.noticeHideTimer >= 0) {
       clearTimeout(this.noticeHideTimer);
       this.noticeHideTimer = -1;
     }
+  }
+
+  private clearClipboardCountdownTimer(): void {
+    if (this.clipboardCountdownTimer >= 0) {
+      clearInterval(this.clipboardCountdownTimer);
+      this.clipboardCountdownTimer = -1;
+    }
+  }
+
+  private cancelClipboardModal(): void {
+    const count: number = this.clipboardPrompt.changeCount;
+    this.clearClipboardCountdownTimer();
+    this.clipboardPrompt = { visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 };
+    const ctx = this.hostContext();
+    if (ctx !== undefined) {
+      dismissForegroundClipboardPrompt(ctx, count).catch(() => {});
+    }
+  }
+
+  private startClipboardCountdown(): void {
+    this.clearClipboardCountdownTimer();
+    this.clipboardCountdownSec = 5;
+    this.clipboardCountdownTimer = setInterval(() => {
+      if (!this.clipboardPrompt.visible) {
+        this.clearClipboardCountdownTimer();
+        return;
+      }
+      if (this.clipboardCountdownSec <= 1) {
+        this.cancelClipboardModal();
+        return;
+      }
+      this.clipboardCountdownSec -= 1;
+    }, 1000);
   }
 
   private showConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
@@ -808,51 +859,73 @@ struct Index {
     .navDestination(this.PageRouter)
 
       if (this.clipboardPrompt.visible) {
-        Column() {
-          Row({ space: 8 }) {
-            Text('检测到新复制文本 · 点「粘贴」即直发 ' + this.clipboardPrompt.targetDeviceName)
-              .fontSize(12)
-              .fontColor('#0A59F7')
-              .fontWeight(FontWeight.Medium)
-              .layoutWeight(1)
-            PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-              .id('foreground-clipboard-quick-send')
-              .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-                if (result === PasteButtonOnClickResult.SUCCESS) {
-                  const ctx = this.hostContext();
-                  if (ctx !== undefined) {
-                    confirmForegroundClipboardQuickSend(ctx, this.clipboardPrompt.targetDeviceId,
-                      this.clipboardPrompt.targetDeviceName, this.clipboardPrompt.changeCount).catch(() => {});
-                  }
-                } else {
-                  this.getUIContext().getPromptAction().showToast({ message: '未获剪贴板临时授权', duration: 2000 });
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('#66000000')
+            .onClick(() => {})
+
+          Column() {
+            Column({ space: 18 }) {
+              Text('检测到新复制文本，是否发送到您的默认电脑 ' + this.clipboardPrompt.targetDeviceName)
+                .id('foreground-clipboard-modal-title')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#182431')
+                .lineHeight(22)
+                .width('100%')
+
+              Row({ space: 12 }) {
+                Button('取消 (' + String(this.clipboardCountdownSec) + 's)')
+                  .id('foreground-clipboard-dismiss')
+                  .layoutWeight(1)
+                  .height(40)
+                  .fontSize(15)
+                  .backgroundColor('#F0F2F5')
+                  .fontColor('#182431')
+                  .onClick(() => {
+                    this.cancelClipboardModal();
+                  })
+
+                Column() {
+                  PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+                    .id('foreground-clipboard-quick-send')
+                    .width('100%')
+                    .height(40)
+                    .fontSize(15)
+                    .backgroundColor('#0A59F7')
+                    .fontColor('#FFFFFF')
+                    .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                      if (result === PasteButtonOnClickResult.SUCCESS) {
+                        const targetId = this.clipboardPrompt.targetDeviceId;
+                        const targetName = this.clipboardPrompt.targetDeviceName;
+                        const count = this.clipboardPrompt.changeCount;
+                        this.clearClipboardCountdownTimer();
+                        const ctx = this.hostContext();
+                        if (ctx !== undefined) {
+                          confirmForegroundClipboardQuickSend(ctx, targetId, targetName, count).catch(() => {});
+                        }
+                      } else {
+                        this.getUIContext().getPromptAction().showToast({ message: '未获剪贴板临时授权', duration: 2000 });
+                      }
+                    })
                 }
-              })
-            Button('忽略')
-              .id('foreground-clipboard-dismiss')
-              .fontSize(12)
-              .height(28)
-              .backgroundColor('#FFFFFF')
-              .fontColor('#5B6B82')
-              .onClick(() => {
-                const ctx = this.hostContext();
-                if (ctx !== undefined) {
-                  dismissForegroundClipboardPrompt(ctx, this.clipboardPrompt.changeCount).catch(() => {});
-                } else {
-                  this.clipboardPrompt = { visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 };
-                }
-              })
+                .layoutWeight(1)
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(20)
+            .borderRadius(20)
+            .backgroundColor('#FFFFFF')
+            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
           }
           .width('100%')
-          .padding({ left: 12, right: 10, top: 8, bottom: 8 })
-          .borderRadius(10)
-          .backgroundColor('#EEF4FF')
-          .border({ width: 1.5, color: '#0A59F7' })
-          .shadow({ radius: 12, color: '#220A59F7', offsetX: 0, offsetY: 4 })
+          .padding({ left: 16, right: 16, bottom: 24 })
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 10 })
+        .height('100%')
         .zIndex(100)
       }
     }
