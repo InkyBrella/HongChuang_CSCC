@@ -131,6 +131,8 @@ export interface ForegroundClipboardPrompt {
 
 export type ForegroundClipboardPromptCallback = (prompt: ForegroundClipboardPrompt) => void;
 
+export type ClipboardToastCallback = (message: string) => void;
+
 type ControlEventCallback = () => void;
 
 const discoveredHosts: Map<string, DiscoverHostInfo> = new Map<string, DiscoverHostInfo>();
@@ -190,6 +192,27 @@ export function unsubscribeForegroundClipboardPrompt(cb: ForegroundClipboardProm
   const index: number = clipboardPromptListeners.indexOf(cb);
   if (index >= 0) {
     clipboardPromptListeners.splice(index, 1);
+  }
+}
+
+const clipboardToastListeners: ClipboardToastCallback[] = [];
+
+function dispatchClipboardToast(message: string): void {
+  for (let i = 0; i < clipboardToastListeners.length; i++) {
+    clipboardToastListeners[i](message);
+  }
+}
+
+export function subscribeClipboardToast(cb: ClipboardToastCallback): void {
+  if (clipboardToastListeners.indexOf(cb) < 0) {
+    clipboardToastListeners.push(cb);
+  }
+}
+
+export function unsubscribeClipboardToast(cb: ClipboardToastCallback): void {
+  const index: number = clipboardToastListeners.indexOf(cb);
+  if (index >= 0) {
+    clipboardToastListeners.splice(index, 1);
   }
 }
 
@@ -899,7 +922,6 @@ export function markAppPasteboardWrite(context: common.Context | undefined, cont
 
 async function resolveOnlineTargetComputer(context: common.Context): Promise<PairedComputerRecord | undefined> {
   const records: PairedComputerRecord[] = await loadPairedComputerRecords(context);
-  let fallback: PairedComputerRecord | undefined = undefined;
   for (let i = 0; i < records.length; i++) {
     const record: PairedComputerRecord = records[i];
     if (record.needsRepairing === true) {
@@ -908,14 +930,11 @@ async function resolveOnlineTargetComputer(context: common.Context): Promise<Pai
     if (!controlChannelManager().isComputerOnline(record.deviceId)) {
       continue;
     }
-    if (record.isDefault) {
+    if (record.isDefault || records.length === 1) {
       return record;
     }
-    if (fallback === undefined) {
-      fallback = record;
-    }
   }
-  return fallback;
+  return undefined;
 }
 
 export async function checkForegroundClipboardRelay(context: common.Context,
@@ -1000,8 +1019,7 @@ export async function checkForegroundClipboardRelay(context: common.Context,
         const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
         hilog.info(0x0227, 'HclClipboard', 'auto sent len=%{public}d status=%{public}s', directText.length, outcome.status);
         if (outcome.status === 'sent') {
-          dispatchConnectionNotice('online_manual',
-            '已自动将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetName);
+          dispatchClipboardToast('已自动将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetName);
           notifyControlEvents();
         }
       }
@@ -1029,7 +1047,8 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
       directText = pasteData.getPrimaryUri() ?? '';
     }
   } catch (_) {
-    dispatchConnectionNotice('revoked', '未能读取剪贴板内容，请重试。');
+    dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+    dispatchClipboardToast('未能读取剪贴板内容，请重试。');
     return;
   }
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
@@ -1038,11 +1057,11 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
     return;
   }
   if (directText.trim().length === 0) {
-    dispatchConnectionNotice('offline', '当前剪贴板内容不是文本，无法作为文字发送。');
+    dispatchClipboardToast('当前剪贴板内容不是文本，无法作为文字发送。');
     return;
   }
   if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {
-    dispatchConnectionNotice('revoked', '剪贴板文本超过 64 KiB 上限，请改用文件分享。');
+    dispatchClipboardToast('剪贴板文本超过 64 KiB 上限，请改用文件分享。');
     return;
   }
   const kind = classifyTextOrLink(directText);
@@ -1053,10 +1072,9 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
   const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
   hilog.info(0x0227, 'HclClipboard', 'quick sent len=%{public}d status=%{public}s', directText.length, outcome.status);
   if (outcome.status === 'sent') {
-    dispatchConnectionNotice('online_manual',
-      '已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
+    dispatchClipboardToast('已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
   } else {
-    dispatchConnectionNotice(outcome.status === 'failed' ? 'revoked' : 'offline', outcome.statusMessage);
+    dispatchClipboardToast(outcome.statusMessage);
   }
   notifyControlEvents();
 }
