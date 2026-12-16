@@ -8,6 +8,7 @@
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   isAutoCopyForegroundTextLoaded,
   loadAutoConnectMode,
@@ -147,6 +148,27 @@ const clipboardPromptListeners: ForegroundClipboardPromptCallback[] = [];
 let currentClipboardPrompt: ForegroundClipboardPrompt = { visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 };
 let awaitingOnlineForForegroundClipboard: boolean = false;
 let checkingForegroundClipboard: boolean = false;
+let clipboardOnlineHookBound: boolean = false;
+let focusRetryTimer: number = -1;
+
+function clearFocusRetryTimer(): void {
+  if (focusRetryTimer >= 0) {
+    clearTimeout(focusRetryTimer);
+    focusRetryTimer = -1;
+  }
+}
+
+function ensureClipboardOnlineHookBound(): void {
+  if (clipboardOnlineHookBound) {
+    return;
+  }
+  clipboardOnlineHookBound = true;
+  controlChannelManager().onOnlineChanged((_deviceId: string, online: boolean) => {
+    if (online && cachedAppContext !== undefined && !isAbilityInBackground()) {
+      checkForegroundClipboardRelay(cachedAppContext, false).catch(() => {});
+    }
+  });
+}
 
 function dispatchClipboardPrompt(prompt: ForegroundClipboardPrompt): void {
   currentClipboardPrompt = prompt;
@@ -799,6 +821,7 @@ export async function syncAutoConnect(context: common.Context): Promise<void> {
 }
 
 export function suspendControlForBackground(): void {
+  clearFocusRetryTimer();
   awaitingOnlineForForegroundClipboard = false;
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
   controlChannelManager().suspendForBackground();
@@ -809,9 +832,25 @@ export async function resumeControlOnForeground(context: common.Context): Promis
   awaitingOnlineForForegroundClipboard = true;
   loadAutoCopyForegroundText(context).catch(() => {
   });
+  ensureClipboardOnlineHookBound();
   await controlChannelManager().resumeOnForeground(context);
-  checkForegroundClipboardRelay(context, false).catch(() => {
+  scheduleForegroundClipboardCheck(context);
+}
+
+export function scheduleForegroundClipboardCheck(context: common.Context): void {
+  cachedAppContext = context;
+  ensureClipboardOnlineHookBound();
+  awaitingOnlineForForegroundClipboard = true;
+  checkForegroundClipboardRelay(context, true).catch(() => {
   });
+  clearFocusRetryTimer();
+  focusRetryTimer = setTimeout(() => {
+    focusRetryTimer = -1;
+    if (!isAbilityInBackground() && awaitingOnlineForForegroundClipboard) {
+      checkForegroundClipboardRelay(context, false).catch(() => {
+      });
+    }
+  }, 320);
 }
 
 export async function loadForegroundAutoCopySetting(context: common.Context): Promise<boolean> {
@@ -882,6 +921,7 @@ async function resolveOnlineTargetComputer(context: common.Context): Promise<Pai
 export async function checkForegroundClipboardRelay(context: common.Context,
   fromForegroundEntry: boolean): Promise<void> {
   cachedAppContext = context;
+  ensureClipboardOnlineHookBound();
   if (fromForegroundEntry) {
     awaitingOnlineForForegroundClipboard = true;
   }
@@ -906,8 +946,18 @@ export async function checkForegroundClipboardRelay(context: common.Context,
   checkingForegroundClipboard = true;
   try {
     const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
-    const currentCount: number = sysBoard.getChangeCount();
+    let currentCount: number = 0;
+    try {
+      currentCount = sysBoard.getChangeCount();
+    } catch (_) {
+      currentCount = 0;
+    }
     const lastCount: number = await loadLastPasteboardChangeCount(context);
+    hilog.info(0x0227, 'HclClipboard', 'check target=%{public}s current=%{public}d last=%{public}d',
+      target.deviceName, currentCount, lastCount);
+    if (currentCount <= 0) {
+      return;
+    }
     if (lastCount < 0) {
       await saveLastPasteboardChangeCount(context, currentCount);
       awaitingOnlineForForegroundClipboard = false;
@@ -917,34 +967,17 @@ export async function checkForegroundClipboardRelay(context: common.Context,
       awaitingOnlineForForegroundClipboard = false;
       return;
     }
-    if (currentCount < lastCount && currentCount === 0) {
-      await saveLastPasteboardChangeCount(context, 0);
-      awaitingOnlineForForegroundClipboard = false;
-      return;
-    }
-    let hasPlainText: boolean = false;
-    let mimeCheckFailed: boolean = false;
-    let mimeTypes: Array<string> = [];
+    let hasData: boolean = true;
     try {
-      mimeTypes = await sysBoard.getMimeTypes();
+      hasData = await sysBoard.hasData();
     } catch (_) {
-      mimeCheckFailed = true;
-    }
-    if (mimeCheckFailed) {
       try {
-        hasPlainText = sysBoard.hasDataSync();
+        hasData = sysBoard.hasDataSync();
       } catch (_) {
-        hasPlainText = false;
-      }
-    } else {
-      for (let i = 0; i < mimeTypes.length; i++) {
-        if (mimeTypes[i] === pasteboard.MIMETYPE_TEXT_PLAIN || mimeTypes[i] === 'text/plain') {
-          hasPlainText = true;
-          break;
-        }
+        hasData = true;
       }
     }
-    if (!hasPlainText) {
+    if (!hasData) {
       await saveLastPasteboardChangeCount(context, currentCount);
       awaitingOnlineForForegroundClipboard = false;
       dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
@@ -960,11 +993,12 @@ export async function checkForegroundClipboardRelay(context: common.Context,
       dataFetched = false;
     }
     if (!dataFetched) {
+      hilog.info(0x0227, 'HclClipboard', 'show quick-send banner count=%{public}d', currentCount);
       awaitingOnlineForForegroundClipboard = false;
       dispatchClipboardPrompt({
         visible: true,
         targetDeviceId: target.deviceId,
-        targetDeviceName: target.deviceName,
+        targetDeviceName: target.deviceName.length > 0 ? target.deviceName : 'Windows 电脑',
         changeCount: currentCount
       });
       return;
@@ -1011,7 +1045,11 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
   }
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
   await saveLastPasteboardChangeCount(context, latestCount);
-  if (directText.trim().length === 0 || directText === peekLastSelfWrittenPasteboardText()) {
+  if (directText === peekLastSelfWrittenPasteboardText()) {
+    return;
+  }
+  if (directText.trim().length === 0) {
+    dispatchConnectionNotice('offline', '当前剪贴板内容不是文本，无法作为文字发送。');
     return;
   }
   if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {
@@ -1072,6 +1110,7 @@ async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealti
 
 export function subscribeControlEvents(onStateChanged: () => void): void {
   ensureWakeHandlerBound();
+  ensureClipboardOnlineHookBound();
   if (controlEventListeners.indexOf(onStateChanged) < 0) {
     controlEventListeners.push(onStateChanged);
   }
@@ -1085,11 +1124,7 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
     });
   });
   const manager = controlChannelManager();
-  manager.onOnlineChanged((_deviceId: string, online: boolean) => {
-    if (online && cachedAppContext !== undefined && !isAbilityInBackground()) {
-      checkForegroundClipboardRelay(cachedAppContext, false).catch(() => {
-      });
-    }
+  manager.onOnlineChanged((_deviceId: string, _online: boolean) => {
     notifyControlEvents();
   });
   manager.onOfferChanged((notice: ControlOfferNotice) => {

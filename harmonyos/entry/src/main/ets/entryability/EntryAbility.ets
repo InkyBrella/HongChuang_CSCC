@@ -9,7 +9,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { setPairingFilesDir } from '../pairing/PairingAsset';
 import { setAbilityInBackground } from '../services/BackgroundTransferService';
 import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
-import { captureIncomingShareWant, notifyAbilityForeground } from '../services/SystemShareBridge';
+import { captureIncomingShareWant, notifyAbilityForeground, notifyWindowFocusActive } from '../services/SystemShareBridge';
 
 export default class EntryAbility extends UIAbility {
   /** 冷启动：初始化配对资产目录、清除后台标记，并拦截启动 Want 中的系统分享内容。 */
@@ -41,6 +41,15 @@ export default class EntryAbility extends UIAbility {
 
   /** 创建主窗口并加载首页。 */
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    try {
+      windowStage.on('windowStageEvent', (stageEvent: window.WindowStageEventType) => {
+        if (stageEvent === window.WindowStageEventType.ACTIVE) {
+          setAbilityInBackground(false);
+          notifyWindowFocusActive();
+        }
+      });
+    } catch (_) {
+    }
     windowStage.loadContent('pages/Index', (error) => {
       if (error.code) {
         hilog.error(0x0000, 'HongChuangLink', 'Failed to load the home page: %{public}d', error.code);
