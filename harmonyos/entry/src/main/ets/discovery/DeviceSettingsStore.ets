@@ -44,6 +44,13 @@ const pairedComputersKey = 'paired-computers-json-v1';
 const maxRecordsJsonLength = 60000;
 const clientInstanceIdKey = 'local-client-instance-id-v1';
 const autoCopyForegroundTextKey = 'auto-copy-foreground-text-v1';
+const autoSendClipboardKey = 'auto-send-clipboard-on-foreground-v1';
+const lastPasteboardChangeCountKey = 'last-pasteboard-change-count-v1';
+let cachedAutoSendClipboard: boolean = false;
+let cachedAutoSendClipboardLoaded: boolean = false;
+let cachedLastPasteboardChangeCount: number = -1;
+let cachedLastPasteboardCountLoaded: boolean = false;
+let lastSelfWrittenPasteboardText: string = '';
 let cachedClientInstanceId: string = '';
 let cachedAutoCopyForegroundText: boolean = false;
 let cachedAutoCopyLoaded: boolean = false;
@@ -175,6 +182,66 @@ export function peekAutoCopyForegroundText(): boolean {
 
 export function isAutoCopyForegroundTextLoaded(): boolean {
   return cachedAutoCopyLoaded;
+}
+
+export async function loadAutoSendClipboardOnForeground(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(autoSendClipboardKey, false);
+  const enabled: boolean = value === true;
+  cachedAutoSendClipboard = enabled;
+  cachedAutoSendClipboardLoaded = true;
+  return enabled;
+}
+
+export async function saveAutoSendClipboardOnForeground(context: common.Context, enabled: boolean,
+  baselineChangeCount: number = -1): Promise<void> {
+  const store = await openStore(context);
+  await store.put(autoSendClipboardKey, enabled);
+  if (enabled && baselineChangeCount >= 0) {
+    await store.put(lastPasteboardChangeCountKey, baselineChangeCount);
+    cachedLastPasteboardChangeCount = baselineChangeCount;
+    cachedLastPasteboardCountLoaded = true;
+  }
+  await store.flush();
+  cachedAutoSendClipboard = enabled;
+  cachedAutoSendClipboardLoaded = true;
+}
+
+export async function loadLastPasteboardChangeCount(context: common.Context): Promise<number> {
+  if (cachedLastPasteboardCountLoaded) {
+    return cachedLastPasteboardChangeCount;
+  }
+  const store = await openStore(context);
+  const value = await store.get(lastPasteboardChangeCountKey, -1);
+  const changeCount: number = typeof value === 'number' ? value : -1;
+  cachedLastPasteboardChangeCount = changeCount;
+  cachedLastPasteboardCountLoaded = true;
+  return changeCount;
+}
+
+export async function saveLastPasteboardChangeCount(context: common.Context, changeCount: number): Promise<void> {
+  cachedLastPasteboardChangeCount = changeCount;
+  cachedLastPasteboardCountLoaded = true;
+  const store = await openStore(context);
+  await store.put(lastPasteboardChangeCountKey, changeCount);
+  await store.flush();
+}
+
+export function recordSelfWrittenPasteboard(context: common.Context | undefined, changeCount: number,
+  content: string): void {
+  lastSelfWrittenPasteboardText = content;
+  if (changeCount >= 0) {
+    cachedLastPasteboardChangeCount = changeCount;
+    cachedLastPasteboardCountLoaded = true;
+    if (context !== undefined) {
+      saveLastPasteboardChangeCount(context, changeCount).catch((): void => {
+      });
+    }
+  }
+}
+
+export function peekLastSelfWrittenPasteboardText(): string {
+  return lastSelfWrittenPasteboardText;
 }
 
 function randomHex32(): string {

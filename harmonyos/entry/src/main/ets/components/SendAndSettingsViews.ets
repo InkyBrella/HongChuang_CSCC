@@ -8,8 +8,10 @@ import {
   AutoConnectMode,
   loadDiscoveryPreferences,
   loadForegroundAutoCopySetting,
+  loadForegroundAutoSendClipboardSetting,
   saveDiscoveryPreferences,
-  saveForegroundAutoCopySetting
+  saveForegroundAutoCopySetting,
+  saveForegroundAutoSendClipboardSetting
 } from '../services/DiscoveryUiBridge';
 
 function formatInboundTime(ms: number): string {
@@ -220,6 +222,7 @@ export struct SettingsPrivacyView {
   @State private savingPreferences: boolean = false;
   @State private devSectionExpanded: boolean = false;
   @State private autoCopyForegroundText: boolean = false;
+  @State private autoSendForegroundClipboard: boolean = false;
   @State private autoCopyStatus: string = '';
   @State private autoCopyFailed: boolean = false;
   private discoveryStatusTimer: number = -1;
@@ -262,6 +265,7 @@ export struct SettingsPrivacyView {
     this.autoScanEnabled = prefs.autoScanEnabled;
     this.autoConnectMode = prefs.autoConnectMode;
     this.autoCopyForegroundText = await loadForegroundAutoCopySetting(context);
+    this.autoSendForegroundClipboard = await loadForegroundAutoSendClipboardSetting(context);
   }
 
   private async persistAutoCopy(enabled: boolean): Promise<void> {
@@ -272,6 +276,26 @@ export struct SettingsPrivacyView {
     try {
       await saveForegroundAutoCopySetting(context, enabled);
       this.autoCopyStatus = enabled ? '已开启前台收到电脑文本自动复制到剪贴板。' : '已关闭前台收到电脑文本自动复制到剪贴板。';
+      this.autoCopyFailed = false;
+    } catch (_) {
+      this.autoCopyStatus = '保存剪贴板设置失败，请稍后重试。';
+      this.autoCopyFailed = true;
+    }
+    this.clearAutoCopyStatusTimer();
+    this.autoCopyStatusTimer = setTimeout(() => {
+      this.autoCopyStatus = '';
+      this.autoCopyStatusTimer = -1;
+    }, 3500);
+  }
+
+  private async persistAutoSendClipboard(enabled: boolean): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await saveForegroundAutoSendClipboardSetting(context, enabled);
+      this.autoCopyStatus = enabled ? '已开启剪贴板更新后进入前台自动发往在线电脑。' : '已关闭剪贴板更新后进入前台自动发送。';
       this.autoCopyFailed = false;
     } catch (_) {
       this.autoCopyStatus = '保存剪贴板设置失败，请稍后重试。';
@@ -426,6 +450,27 @@ export struct SettingsPrivacyView {
             })
         }
         .width('100%')
+        Row() {
+          Column({ space: 2 }) {
+            Text('剪贴板更新后进入前台自动发送至电脑').fontSize(14).fontColor('#333333').width('100%')
+            Text('在外部复制新文本再进入本应用前台时，若电脑在线或自动连接成功将自动发送（受系统权限保护时顶部弹出一键发送条）。')
+              .fontSize(11)
+              .fontColor('#999999')
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.autoSendForegroundClipboard })
+            .id('auto-send-foreground-clipboard-toggle')
+            .onChange((isOn: boolean) => {
+              if (this.autoSendForegroundClipboard === isOn) {
+                return;
+              }
+              this.autoSendForegroundClipboard = isOn;
+              this.persistAutoSendClipboard(isOn);
+            })
+        }
+        .width('100%')
         if (this.autoCopyStatus.length > 0) {
           Text(this.autoCopyStatus)
             .id('auto-copy-settings-status')
@@ -441,7 +486,7 @@ export struct SettingsPrivacyView {
       .alignItems(HorizontalAlign.Start)
 
       Text('隐私说明').fontSize(14).fontColor('#666666').width('100%')
-      Text('本应用仅在局域网内传输数据；剪贴板读取需你主动点击粘贴按钮触发，自动写入剪贴板默认关闭且仅在你开启开关并处于前台时生效；不收集、不上传任何内容。')
+      Text('本应用仅在局域网内传输数据；剪贴板双向自动同步默认均关闭，仅在你主动开启对应开关且应用处于前台时生效；不收集、不上传任何内容。')
         .fontSize(12)
         .fontColor('#999999')
         .width('100%')

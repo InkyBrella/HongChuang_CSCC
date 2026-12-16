@@ -672,6 +672,29 @@
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
+                            <StackPanel Spacing="14">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="消息与剪贴板协同" FontWeight="SemiBold" />
+                                    <TextBlock Text="控制收到鸿蒙手机发来的文本与链接消息时是否自动写入电脑系统剪贴板；改动会立即保存。"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <ToggleSwitch x:Name="AutoCopyInboundTextToggleSwitch"
+                                              AutomationProperties.Name="收到手机发来的文字信息时自动复制到剪贴板"
+                                              Header="收到手机发来的文字信息时自动复制到剪贴板"
+                                              OffContent="已关闭自动复制"
+                                              OnContent="已开启自动复制"
+                                              Toggled="OnAutoCopyInboundTextToggled" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="10"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
                             <StackPanel Spacing="10">
                                 <TextBlock Text="文件接收保存路径" FontWeight="SemiBold" />
                                 <Grid ColumnSpacing="10">

@@ -36,16 +36,23 @@ import {
   unsubscribeIncomingShare
 } from '../services/SystemShareBridge';
 import {
+  checkForegroundClipboardRelay,
+  confirmForegroundClipboardQuickSend,
   ConnectionNoticeKind,
+  dismissForegroundClipboardPrompt,
+  ForegroundClipboardPrompt,
   getComputerClockSync,
+  markAppPasteboardWrite,
   resumeControlOnForeground,
   stopDiscoveryResponder,
   subscribeConnectionNotices,
   subscribeControlEvents,
+  subscribeForegroundClipboardPrompt,
   syncDiscoveryResponder,
   suspendControlForBackground,
   unsubscribeConnectionNotices,
-  unsubscribeControlEvents
+  unsubscribeControlEvents,
+  unsubscribeForegroundClipboardPrompt
 } from '../services/DiscoveryUiBridge';
 import { prepareUpload } from '../upload/UploadFile';
 import { loadUploadDraft, saveUploadDraft } from '../upload/UploadDraftStore';
@@ -91,6 +98,14 @@ struct Index {
     (payload: IncomingSharePayload) => {};
   private abilityForegroundHandler: () => void = () => {};
   private screenStateListener: ScreenStateListener = (state: ScreenSessionUiState) => {};
+  @State private clipboardPrompt: ForegroundClipboardPrompt = {
+    visible: false,
+    targetDeviceId: '',
+    targetDeviceName: '',
+    changeCount: 0
+  };
+  private clipboardPromptHandler: (prompt: ForegroundClipboardPrompt) => void =
+    (prompt: ForegroundClipboardPrompt) => {};
 
   aboutToAppear(): void {
     this.controlEventHandler = () => {
@@ -114,6 +129,13 @@ struct Index {
       if (pendingShare !== undefined) {
         this.handleIncomingShare(pendingShare);
       }
+      const fgCtx = this.hostContext();
+      if (fgCtx !== undefined) {
+        checkForegroundClipboardRelay(fgCtx, true).catch(() => {});
+      }
+    };
+    this.clipboardPromptHandler = (prompt: ForegroundClipboardPrompt) => {
+      this.clipboardPrompt = prompt;
     };
     this.refreshSavedPairing();
     this.screenStateListener = (state: ScreenSessionUiState) => {
@@ -129,6 +151,7 @@ struct Index {
     subscribeMessageQueueChanged(this.messageQueueHandler);
     subscribeIncomingShare(this.incomingShareHandler);
     subscribeAbilityForeground(this.abilityForegroundHandler);
+    subscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     this.triggerAutoConnect();
     this.refreshMessageState();
     const initialShare = consumePendingIncomingShare();
@@ -154,6 +177,7 @@ struct Index {
     unsubscribeMessageQueueChanged(this.messageQueueHandler);
     unsubscribeIncomingShare(this.incomingShareHandler);
     unsubscribeAbilityForeground(this.abilityForegroundHandler);
+    unsubscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     stopDiscoveryResponder();
     if (this.noticeHideTimer >= 0) {
       clearTimeout(this.noticeHideTimer);
@@ -328,6 +352,7 @@ struct Index {
     try {
       const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
       await pasteboard.getSystemPasteboard().setData(pasteData);
+      markAppPasteboardWrite(this.hostContext(), content);
       this.getUIContext().getPromptAction().showToast({ message: '已复制到手机剪贴板', duration: 2000 });
     } catch (_) {
       this.getUIContext().getPromptAction().showToast({ message: '复制失败，请重试', duration: 2000 });
@@ -693,6 +718,53 @@ struct Index {
         }
         .width('100%')
         .padding({ left: 16, right: 16, top: 12 })
+
+        if (this.clipboardPrompt.visible) {
+          Column() {
+            Row({ space: 8 }) {
+              Text('检测到新复制文本 · 点「粘贴」即直发 ' + this.clipboardPrompt.targetDeviceName)
+                .fontSize(12)
+                .fontColor('#0A59F7')
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
+              PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+                .id('foreground-clipboard-quick-send')
+                .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+                .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                  if (result === PasteButtonOnClickResult.SUCCESS) {
+                    const ctx = this.hostContext();
+                    if (ctx !== undefined) {
+                      confirmForegroundClipboardQuickSend(ctx, this.clipboardPrompt.targetDeviceId,
+                        this.clipboardPrompt.targetDeviceName, this.clipboardPrompt.changeCount).catch(() => {});
+                    }
+                  } else {
+                    this.getUIContext().getPromptAction().showToast({ message: '未获剪贴板临时授权', duration: 2000 });
+                  }
+                })
+              Button('忽略')
+                .id('foreground-clipboard-dismiss')
+                .fontSize(12)
+                .height(28)
+                .backgroundColor('#FFFFFF')
+                .fontColor('#5B6B82')
+                .onClick(() => {
+                  const ctx = this.hostContext();
+                  if (ctx !== undefined) {
+                    dismissForegroundClipboardPrompt(ctx, this.clipboardPrompt.changeCount).catch(() => {});
+                  } else {
+                    this.clipboardPrompt = { visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 };
+                  }
+                })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 10, top: 8, bottom: 8 })
+            .borderRadius(10)
+            .backgroundColor('#EEF4FF')
+            .border({ width: 1, color: '#0A59F7' })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 6 })
+        }
 
         if (this.noticeVisible) {
           Column() {
