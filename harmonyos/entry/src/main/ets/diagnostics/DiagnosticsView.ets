@@ -50,8 +50,15 @@ export struct DiagnosticsView {
   @State private scanStatus: string = '';
   @State private wssStatus: string = '';
   @State private isCheckingWss: boolean = false;
+  @State private isDebug: boolean = false;
 
   async aboutToAppear(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext();
+      this.isDebug = context !== undefined && context.applicationInfo.debug === true;
+    } catch (_) {
+      this.isDebug = false;
+    }
     try {
       const stored = await loadPairingSummary();
       if (this.savedPairing === undefined) {
@@ -442,7 +449,9 @@ export struct DiagnosticsView {
         if (!this.pairingOnly) {
           this.ProbeFields()
           P2DiagnosticsPanel()
-          P1SpikePanel()
+          if (this.isDebug) {
+            P1SpikePanel()
+          }
         }
       }
       .width('100%')

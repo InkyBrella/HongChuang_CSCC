@@ -13,6 +13,13 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repoRoot "artifacts"
 }
+$resolvedOutputRoot = [System.IO.Path]::GetFullPath($OutputRoot, (Get-Location).ProviderPath)
+$pathRoot = [System.IO.Path]::GetPathRoot($resolvedOutputRoot)
+if ($resolvedOutputRoot.TrimEnd('\', '/') -eq $pathRoot.TrimEnd('\', '/') -or
+    $resolvedOutputRoot.TrimEnd('\', '/') -eq $repoRoot.TrimEnd('\', '/')) {
+    throw "Refusing to use unsafe OutputRoot '$resolvedOutputRoot'."
+}
+$OutputRoot = $resolvedOutputRoot
 
 $cleanVersion = $Version.Trim()
 if ($cleanVersion.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) {

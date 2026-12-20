@@ -43,7 +43,7 @@ sequenceDiagram
 
 ### 2.2 网络栈连接池键与 TLS 信任锚生命周期失配
 
-在许多应用层网络库（例如基于 `libcurl` `curl_multi` 构建的共享 HTTP 客户端）中，连接缓存键默认仅包含 `(host, port, scheme)`，而开发者传入的自定义根证书 `caData` 仅在首次新建 TLS 连接触发 `SSL_CTX` 回调时才被读取。一旦针对 `https://192.168.1.10:8443` 的 Keep-Alive 连接建立并留在全局池中，后续传入**完全不同根证书 `CA_B`** 的请求会直接命中池中空闲连接发送业务数据，导致自定义 CA 校验被静默绕过（详见真机实证报告 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)）。
+当应用层共享 HTTP 连接池的复用键未将自定义信任锚（如 `caData`）纳入区分维度时，后续指向同一 `(host, port, scheme)` 端点、却更换了完全不同根证书 `CA_B` 的请求可能命中既有空闲 Keep-Alive 连接，从而绕过对新证书的完整 TLS 校验（现象摘要与负责任披露状态见 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，脱敏受理编号 `HWSA26-06201****`；按披露约定，本公开指导书不提供未修复系统的利用命令）。
 
 正确的系统级工程解法是：**将连接池的作用域收敛至显式绑定的完整信任域 `(address, port, spkiPin, caDer)`**（如 `TrustedDeviceSession.ets` 维护容量上限 `MAX_POOLED_SESSIONS = 6` 的 LRU 池，并为每条池化会话维护在途请求引用计数 `inFlight`），任何信任锚变更、主动断开、`401/403` 认证失效或 TLS 异常均立即将其移出池，待在途并发请求归零后关闭底层 `rcp.Session`。
 
@@ -93,22 +93,15 @@ sequenceDiagram
 | 鸿蒙真机 WLAN V1（每次新建短连接，参考值） | 21 | 116.55 ms | 110.00 ms | 174.00 ms |
 | 鸿蒙真机 WLAN V2（`TrustedDeviceSession` 复用，参考值） | 0 | 38.50 ms | 33.00 ms | 62.00 ms |
 
-### 任务三（真机进阶选做，20 分）：HarmonyOS 真机 HUKS 硬件密钥与跨 CA 复用矩阵复现
+### 任务三（真机进阶选做，20 分）：HarmonyOS 真机 HUKS 硬件密钥与跨端向量验证
 
-若实验室配有 HarmonyOS NEXT 真机：
-1. 在 Windows 端启动双身份信任矩阵靶机：
-   ```powershell
-   dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --trust-matrix-host --host 127.0.0.1 --port 8444 --matrix-input-out ./p1-matrix-input.json
-   ```
-2. 建立端口反向转发并将 `./p1-matrix-input.json` 推入应用私有沙箱：
-   ```powershell
-   hdc rport tcp:8444 tcp:8444
-   hdc file send -b com.example.hongchuanglink ./p1-matrix-input.json data/storage/el2/base/haps/entry/files/p1-matrix-input.json
-   ```
-3. 在手机端进入「设置 → 开发者与实验诊断（展开） → 进入开发者与实验诊断」：
-   - 点击「运行协议向量自检」，核验鸿蒙端 `cryptoFramework` 与 Windows `.NET` 在 5 项共享向量上 5/5 一致；
-   - 点击「测试 HUKS P-256 硬件密钥签名」，验证 91 字节 SPKI 公钥与 TEE 内签名；
-   - 在阶段 P1 探针面板点击「**运行 8 步信任隔离矩阵**」，观察步骤 2（传入错误 `CA_B` 却因连接池复用以 `~12 ms`、`tcpConnections` 零增量返回 `200 OK`）与步骤 6（`rcp.Session` 严格拦截返回 `1007900035 SSL connect error`）的鲜明对比。
+若实验室配有 HarmonyOS NEXT 真机（以 Debug 调试签名安装）：
+1. 在手机端打开「设置 → 开发者与实验诊断（仅 Debug 构建可见）」，点击「运行协议向量自检」，核验鸿蒙端 `cryptoFramework` 与 Windows `.NET` 在 5 项共享密码学向量上 **5/5 一致**；
+2. 点击「测试 HUKS P-256 硬件密钥签名」，验证 91 字节 SPKI 公钥与 TEE 内不可导出密钥签名；
+3. 与 Windows 11 宿主完成一次正常配对后，抓包或查看宿主连接日志，验证连续 HTTPS 业务请求通过 `TrustedDeviceSession`（按 `(address, port, spkiPin, caDer)` 隔离的 `rcp.Session`）复用同一 TLS 1.3 连接，而在重新生成宿主根证书或切换不同设备身份后旧会话被立即销毁且绝不跨信任域复用。
+
+> [!NOTE]
+> **负责任披露提示**：关于系统 `http` 模块跨自定义 CA 连接复用问题的脱敏披露记录见 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（华为安全奖励计划受理编号 `HWSA26-06201****`，待厂商确认阶段）。本实验指导书已移除相关可利用复现命令与靶机参数。
 
 ---
 
