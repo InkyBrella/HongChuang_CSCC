@@ -67,8 +67,38 @@ Root: HKLM; Subkey: "Software\Classes\AppUserModelId\{#MyAppAumid}"; ValueType: 
 
 [Run]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink"""; Flags: runhidden
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HongChuangLink"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain description=""HongChuang-Link LAN HTTPS/WSS and Discovery"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink-TCP"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink-UDP"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HongChuangLink-TCP"" dir=in action=allow protocol=TCP localport=8443-8460 program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain description=""HongChuang-Link LAN HTTPS/WSS (8443-8460)"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HongChuangLink-UDP"" dir=in action=allow protocol=UDP localport=45876 program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain description=""HongChuang-Link LAN Discovery (UDP 45876)"""; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink"""; Flags: runhidden; RunOnceId: "RemoveHongChuangLinkFirewallRule"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink"""; Flags: runhidden; RunOnceId: "RemoveHongChuangLinkFirewallRuleLegacy"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink-TCP"""; Flags: runhidden; RunOnceId: "RemoveHongChuangLinkFirewallRuleTcp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HongChuangLink-UDP"""; Flags: runhidden; RunOnceId: "RemoveHongChuangLinkFirewallRuleUdp"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: string;
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    DataDir := ExpandConstant('{localappdata}\HongChuangLink');
+    { Note: under PrivilegesRequired=admin, {localappdata} refers to the elevated account running the uninstaller. }
+    if DirExists(DataDir) then
+    begin
+      if MsgBox('Remove local settings, pairing state, and logs in ' + DataDir + '?' + #13#10 +
+                '(Note: if upgrading, select No to keep paired devices and identity. Hardware TPM/CNG root keys must be removed explicitly if permanently retiring this PC.)',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      begin
+        if not DelTree(DataDir, True, True, True) then
+        begin
+          MsgBox('Some files in ' + DataDir + ' could not be removed (they may still be in use). Please delete them manually after closing the app.',
+                 mbInformation, MB_OK);
+        end;
+      end;
+    end;
+  end;
+end;

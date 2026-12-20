@@ -1,6 +1,6 @@
 # 实验 E1–E11 全量实测基准与可复现验证报告
 
-本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集：可单机复现实验（E1、E2、E3、E4、E5、E7、E8、E10、E11）及真机采样（`p2-e1`/`p2-huks-probe`/`p2-key-tier`/`p2-trust-tier`）原始 JSON 归档于 [docs/benchmarks/data/](data/)，真机 E9 8 步矩阵完整实录归档于 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，E6 为真机联调 HUD 瞬时采样读数（240fps 物理秒表读数待补拍归档），**严禁任何手工杜撰或估算数字**。
+本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集：可单机复现实验（E1、E2、E3、E4、E5、E7、E8、E10、E11）及真机采样（`p2-e1`/`p2-huks-probe`/`p2-key-tier`/`p2-trust-tier`）原始 JSON 归档于 [docs/benchmarks/data/](data/)，真机 E9 8 步矩阵脱敏对照摘要与负责任披露状态归档于 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，E6 为真机联调 HUD 瞬时采样读数（240fps 物理秒表读数待补拍归档），**严禁任何手工杜撰或估算数字**。
 
 ---
 
@@ -8,9 +8,9 @@
 
 | 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
 | --- | --- | --- | --- |
-| **环境 A（实体手机 ↔ 物理电脑）** | 手机：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）及 USB `hdc rport` 控制变量信道 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活）、E9（真机 8 步连接复用矩阵）、硬件信任根（HUKS / TPM 2.0）** |
+| **环境 A（实体手机 ↔ 物理电脑）** | 手机：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
 | **环境 B1（Windows 11 物理主机 · 基线批次）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与真实 NVMe 磁盘（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E5、E7、E10** |
-| **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈三组消融）、E11（真实子进程强杀恢复）** |
+| **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈四组消融）、E11（真实子进程强杀恢复）** |
 
 ### 一键复现命令（环境 B 全自动 5 轮采集）
 
@@ -123,27 +123,31 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 8. 实验 E8：2 Mbps 独立 TCP 瓶颈代理下三组消融（Bufferbloat 雪崩 vs 仅队列丢帧 vs 接收端 ACK 窗口）
+## 8. 实验 E8：2 Mbps 独立 TCP 瓶颈代理下四组消融（无流控 vs 仅队列丢帧 vs 纯 ACK 窗口无丢帧 vs ACK 窗口 + TSVC 卸载）
 
-- **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)（环境 B2）
-- **方法与三组因果消融说明**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（由实际线级平均帧长 `14,568.267 B` 动态实测源码率 **`3.496 Mbps`**），经由独立于发送协程的全双工环回 TCP 瓶颈代理 [`LoopbackBottleneckProxy.cs`](../../windows/HongChuangLink.Probe/LoopbackBottleneckProxy.cs) 施加 **`2000 kbps`（2.0 Mbps）虚拟线路序列化时钟 + `15 ms` 单向传播延迟**（发送端自身不做任何人工睡眠），接收端为无头 `ScreenMediaHub`（收到二进制帧即回传 `screen.ack(decodeUs=0)`）。连续重复 5 轮对比三组配置：① **`withoutAckWindow`**（无应用层流控）、② **`queueDropOnly`**（关闭 ACK 窗口，仅开启本地 `queue.Count > 2` 丢非关键帧策略）、③ **`withAckWindow`**（开启 `maxInFlight = 4` 接收端 ACK 窗口 + TSVC 非参考层卸载），从而严格剥离并验证“接收端 ACK 窗口背压”的独立因果作用。
+- **原始数据**：[p5-e8-ack-congestion-5rounds.json](data/p5-e8-ack-congestion-5rounds.json)（环境 B2，2026-12-20 复测）
+- **方法与四组消融说明**：驱动 G7 `VirtualPhoneClient` 以 `30 fps` 推送 `90` 帧高码率 H.264 视频流（由实际线级平均帧长 `14,568.267 B` 动态实测源码率 **`3.496 Mbps`**），经由独立于发送协程的全双工环回 TCP 瓶颈代理 [`LoopbackBottleneckProxy.cs`](../../windows/HongChuangLink.Probe/LoopbackBottleneckProxy.cs) 施加 **`2000 kbps`（2.0 Mbps）虚拟线路序列化时钟 + `15 ms` 单向传播延迟**（发送端自身不做任何人工睡眠），接收端为无头 `ScreenMediaHub`（收到二进制帧即回传 `screen.ack(decodeUs=0)`）。连续重复 5 轮对比四组配置：① **`withoutAckWindow`**（无应用层流控）、② **`queueDropOnly`**（无 ACK 窗口，仅开启本地 `queue.Count > 2` 丢非关键帧）、③ **`ackWindowOnly`**（开启 `W = 4` ACK 在途窗口，但关闭 TSVC 与队列主动丢帧，用于**分离“纯窗口背压”与“主动减载丢帧”各自贡献**）、④ **`withAckWindow`**（开启 `W = 4` ACK 窗口 + TSVC L1 非参考层与队列卸载）。
 
-| 消融对照组 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大延迟均值 | 峰值在途帧数（峰值 / 均值） | 平均主动卸载帧数 |
+| 消融对照组 | P50 延迟（5 轮均值 ± 标准差） | P95 延迟（5 轮均值 ± 标准差） | 汇总 P99 延迟 | 最大延迟均值 | 峰值在途帧数（峰值 / 均值） | 丢帧率 / 有效帧率 / 均丢帧 |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **无流控基线（`withoutAckWindow`）** | `1210.756 ± 2.370 ms` | **`2207.187 ± 4.371 ms`** | `2306.918 ms` | `2322.189 ms` | **`41` / `40.2`** | `0` 帧（全数积压入下游） |
-| **仅本地队列丢帧（`queueDropOnly`，无 ACK 窗口）** | `1209.554 ± 5.755 ms` | **`2211.495 ± 5.202 ms`** | `2308.000 ms` | `2325.396 ms` | **`40` / `40.0`** | **`0` 帧**（本地队列瞬间排空） |
-| **开启接收端 ACK 窗口 + TSVC（`withAckWindow`, `W = 4`）** | **`165.033 ± 2.583 ms`** (-86.4%) | **`194.642 ± 6.354 ms`** (**-91.2%**) | **`200.289 ms`** | **`200.241 ms`** | **`4` / `4.0`** | **`37.0` 帧**（全部为 TSVC L1，`queueDropped = 0`） |
+| **无流控基线（`withoutAckWindow`）** | `1205.022 ± 8.307 ms` | **`2208.424 ± 6.865 ms`** | `2308.249 ms` | `2323.669 ms` | **`40` / `40.0`** | `0%` / `30.0 fps` / `0` 帧 |
+| **仅本地队列丢帧（`queueDropOnly`，无 ACK 窗口）** | `1202.186 ± 2.927 ms` | **`2213.213 ± 4.895 ms`** | `2307.340 ms` | `2320.941 ms` | **`40` / `40.0`** | `0%` / `30.0 fps` / `0` 帧 |
+| **纯 ACK 窗口（`ackWindowOnly`, `W = 4`, 无丢帧）** | `1204.592 ± 4.611 ms` | **`2209.889 ± 4.943 ms`** | `2307.668 ms` | `2319.642 ms` | **`4` / `4.0`** | `0%` / `30.0 fps` / `0` 帧 |
+| **ACK 窗口 + TSVC 卸载（`withAckWindow`, `W = 4`）** | **`165.498 ± 7.147 ms`** (-86.3%) | **`189.259 ± 8.767 ms`** (**-91.4%**) | **`203.694 ms`** | **`199.216 ms`** | **`4` / `4.0`** | **`41.111%` / `17.667 fps` / `37.0` 帧**（全为 TSVC L1） |
 
-![实验 E8：2 Mbps 独立 TCP 瓶颈代理下三组消融逐帧确认延迟轨迹（第 1 轮原始样本）](e8-bufferbloat-curve.svg)
+![实验 E8：2 Mbps 独立 TCP 瓶颈代理下四组消融逐帧确认延迟轨迹（第 1 轮原始样本）](e8-bufferbloat-curve.svg)
 
-- **结论**：当实测源码率（`3.496 Mbps`）超出瓶颈带宽（`2.0 Mbps`）时，无流控组在 3 秒内发生线性排队雪崩（第 1 轮 #90 末帧 `2318.2 ms`，峰值在途 `41` 帧）；尤为关键的是，**仅开启本地队列截断的 `queueDropOnly` 对照组与无流控组几乎完全重合**（P95 `2211.5 ms` vs `2207.2 ms`，第 1 轮 #90 末帧 `2316.2 ms`，峰值在途 `40` 帧，主动丢弃 **`0` 帧**），直接证明在缺少接收端 ACK 背压时，编码帧会瞬间被写入下游套接字/TCP 缓冲，本地队列根本无法积压因而无帧可丢；只有开启 `maxInFlight = 4` 的接收端 ACK 窗口，才能把下游链路拥塞背压真实反传至应用层，将峰值在途严格锁死在 **`4` 帧**，在入网前无损卸载 `37.0` 帧 TSVC 非参考层帧（5 轮均确认 `53` 帧，L0 参考链 100% 完整，第 1 轮 #53 末帧 `159.9 ms`、峰值 `199.8 ms`），将 5 轮平均 P95 确认延迟压降至 **`194.642 ms`**（**削减 91.2%**）。
+- **诚实结论与代价剖析**：当源码率（`3.496 Mbps`）持续高于瓶颈带宽（`2.0 Mbps`）时，四组对照清晰揭示了两项独立机制缺一不可的物理规律：
+  1. **`queueDropOnly` 失效**：缺少接收端 ACK 背压时，帧会瞬间排入下游 TCP 缓冲，本地队列无积压可丢（峰值在途 `40` 帧，丢弃 `0` 帧，P95 `2213.213 ms`）；
+  2. **`ackWindowOnly` 仅搬移队列**：单纯限制网络在途 `W = 4` 成功将内核/代理侧在途帧压制在 **`4` 帧**，但不减载时多余帧只是从内核 TCP 缓冲区转移到用户态发送队列中排队，端到端确认延迟依然线性增长（P95 `2209.889 ms`）；
+  3. **只有 `ACK 窗口背压 + TSVC 非参考层主动减载` 协同**（`withAckWindow`），才能把下游拥塞真实反馈给应用层并在入网前合法卸载 **`37.0 / 90` 帧（`41.111%`）** TSVC L1 增强层帧（有效发送率从 `3.496 Mbps` 降至 `2.059 Mbps`、有效帧率 **`17.667 fps`**，L0 参考链 100% 完整），从而将 5 轮平均 P95 确认延迟压降至 **`189.259 ms`**（较无流控削减 **91.4%**，第 1 轮 #53 末帧 `170.624 ms`、峰值 `201.522 ms`）。
 
 ---
 
-## 9. 实验 E9：HarmonyOS 网络模块跨自定义 CA 连接复用实证
+## 9. 实验 E9：HarmonyOS 网络模块跨自定义 CA 连接复用防御与负责任披露
 
-- **原始数据与完整报告**：详见专项实证文档 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（采自 `MRT-AL10` 真机 `p1-trust-matrix.json`）。
-- **核心发现摘要**：真机实测证实 `@kit.NetworkKit` 的 `http` 模块在更换完全无关的错误根证书 `CA_B`（步骤 2）乃至附加 `Connection: close`（步骤 3）时，仍命中 `curl_multi` 空闲连接池以 `12 ms` / `7 ms`（服务端 `tcpConnections` 增量为 `0`）误返回 `200 OK`；而改用按信任域封装的 `@kit.RemoteCommunicationKit` `rcp.Session`（步骤 5–7）既实现了会话内 `tcpConnections` 零增量的连接复用，又在切换 `Session_B(CA_B)` 时 100% 触发 `1007900035 SSL connect error` 安全拦截。
+- **脱敏披露记录**：详见专项说明 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（已通过华为安全奖励计划负责任披露并获正式受理，脱敏编号 **`HWSA26-06201****`**，当前处于厂商确认阶段；按负责任披露原则已移除上游行号与可利用复现命令）。
+- **核心发现摘要**：真机对照证实 `@kit.NetworkKit` 的 `http` 模块在切换无关根证书 `CA_B` 乃至附加 `Connection: close` 时仍可能命中既有连接池跳过对新证书的完整校验；项目生产路径已全面改用按 `(address, port, pin, caDer)` 完整信任域隔离的 `@kit.RemoteCommunicationKit` `rcp.Session`（`TrustedDeviceSession`），会话内保持连接复用且跨信任域切换 100% 触发 `1007900035 SSL connect error` 拦截。
 
 ---
 

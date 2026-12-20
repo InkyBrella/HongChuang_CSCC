@@ -636,7 +636,7 @@ export struct DevicesTabView {
       } else {
         Text(item.isOnline ? '安全控制通道已连接' : item.lastSeenText)
           .fontSize(11)
-          .fontColor('#999999')
+          .fontColor('#666666')
           .width('100%')
       }
 

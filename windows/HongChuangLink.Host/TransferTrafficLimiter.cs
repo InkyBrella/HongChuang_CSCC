@@ -18,6 +18,9 @@ public sealed class TransferTrafficLimiter
     /// <summary>Lowest transfer rate accepted by <see cref="Configure"/> (256 KiB per second).</summary>
     public const long MinRateBytesPerSecond = 256L * 1024;
 
+    /// <summary>Highest transfer rate accepted by <see cref="Configure"/> (256 MiB per second).</summary>
+    public const long MaxRateBytesPerSecond = 256L * 1024 * 1024;
+
     private readonly object _gate = new();
     private bool _enabled = true;
     private long _rateBytesPerSecond = DefaultRateBytesPerSecond;
@@ -85,13 +88,10 @@ public sealed class TransferTrafficLimiter
     /// burst allowance while staying bounded between 64 KiB and 2 MiB.
     /// </summary>
     /// <param name="enabled"><see langword="true"/> to throttle transfers while screen sessions are active; otherwise <see langword="false"/>.</param>
-    /// <param name="rateBytesPerSecond">Sustainable transfer rate in bytes per second; values below <see cref="MinRateBytesPerSecond"/> are raised to it.</param>
+    /// <param name="rateBytesPerSecond">Sustainable transfer rate in bytes per second; clamped to [<see cref="MinRateBytesPerSecond"/>, <see cref="MaxRateBytesPerSecond"/>].</param>
     public void Configure(bool enabled, long rateBytesPerSecond)
     {
-        if (rateBytesPerSecond < MinRateBytesPerSecond)
-        {
-            rateBytesPerSecond = MinRateBytesPerSecond;
-        }
+        rateBytesPerSecond = Math.Clamp(rateBytesPerSecond, MinRateBytesPerSecond, MaxRateBytesPerSecond);
 
         lock (_gate)
         {

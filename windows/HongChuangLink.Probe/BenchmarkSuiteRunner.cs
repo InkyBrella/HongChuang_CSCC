@@ -45,13 +45,15 @@ public static class BenchmarkSuiteRunner
     /// <summary>
     /// 运行全套可单机复现的基准测试（E1、E2、E3、E4、E5、E7、E8、E10、E11），将结构化原始 JSON 写入指定目录。
     /// </summary>
-    public static async Task<int> RunAllAsync(string outputDirectory, int rounds = 5, CancellationToken ct = default, IReadOnlySet<string>? only = null)
+    public static async Task<int> RunAllAsync(string outputDirectory, int rounds = 5, CancellationToken ct = default,
+        IReadOnlySet<string>? only = null, int maxInFlightWindow = 4)
     {
         Directory.CreateDirectory(outputDirectory);
         rounds = Math.Clamp(rounds, 1, 20);
+        maxInFlightWindow = Math.Clamp(maxInFlightWindow, 1, 64);
         bool ShouldRun(string id) => only is null || only.Count == 0 || only.Contains(id);
 
-        Console.WriteLine($"[Benchmark] 开始执行 {rounds} 轮基准实测，输出目录: {Path.GetFullPath(outputDirectory)}");
+        Console.WriteLine($"[Benchmark] 开始执行 {rounds} 轮基准实测（E8 maxInFlight={maxInFlightWindow}），输出目录: {Path.GetFullPath(outputDirectory)}");
 
         if (ShouldRun("e1")) await RunE1SessionReuseAsync(outputDirectory, rounds, ct);
         if (ShouldRun("e2")) await RunE2CommitIntervalsAsync(outputDirectory, rounds, ct);
@@ -63,7 +65,7 @@ public static class BenchmarkSuiteRunner
             await RunE7DecodeAndSimdAsync(outputDirectory, rounds, ct);
         }
 
-        if (ShouldRun("e8")) await RunE8AckCongestionControlAsync(outputDirectory, rounds, ct);
+        if (ShouldRun("e8")) await RunE8AckCongestionControlAsync(outputDirectory, rounds, maxInFlightWindow, ct);
         if (ShouldRun("e10")) await RunE10CrossPlaneTrafficLimiterAsync(outputDirectory, rounds, ct);
         if (ShouldRun("e11")) await RunE11PowerLossResumeAsync(outputDirectory, rounds, ct);
 
@@ -722,11 +724,13 @@ public static class BenchmarkSuiteRunner
 
     /// <summary>
     /// 实验 E8：在独立回环 TCP 瓶颈代理（2000 kbps 上行虚拟线路序列化 + 15 ms 单向传播延迟，30 ms 基线 RTT）下连续运行多轮三组消融对照：
-    /// 1) withoutFlowControl（无 ACK 窗口、无队列丢帧 — 纯 TCP/链路缓冲膨胀基线）；
-    /// 2) queueDropOnly（无 ACK 窗口、仅保留本地队列 &gt;2 丢非关键帧 — 因果证明仅靠本地丢帧无法感知下游管道积压）；
-    /// 3) withAckWindow（开启接收端 screen.ack 在途 4 帧上限 + TSVC 非参考层与队列卸载 — 实测峰值在途帧数被钳位在 4 帧并坍缩排队延迟）。
+    /// 1) withoutAckWindow（无 ACK 窗口、无队列丢帧、无 TSVC 卸载 — 纯 TCP/链路缓冲膨胀基线）；
+    /// 2) queueDropOnly（无 ACK 窗口、仅保留本地队列 &gt;2 丢非关键帧 — 证明仅靠本地丢帧无法感知下游管道积压）；
+    /// 3) ackWindowOnly（开启接收端 screen.ack 在途上限 W，但关闭 TSVC 与队列主动丢帧 — 分离纯窗口背压本身效果与代价）；
+    /// 4) withAckWindow（开启接收端 screen.ack 在途上限 W + TSVC 非参考层与队列卸载 — 完整生产策略，报告丢帧率与有效帧率）。
+    /// 所有实验数据均先落盘保存再输出诊断告警，绝不因不符预期而抛异常隐瞒原始数据。
     /// </summary>
-    private static async Task RunE8AckCongestionControlAsync(string outDir, int rounds, CancellationToken ct)
+    private static async Task RunE8AckCongestionControlAsync(string outDir, int rounds, int maxInFlightWindow, CancellationToken ct)
     {
         // 构造 90 帧（3 秒 @ 30fps）测试流：每帧约 14.5 KiB，第 0/30/60 帧为 IDR 关键帧，
         // 其余偶数帧为基准层参考 P 帧（nal_ref_idc = 2），奇数帧为 TSVC L1 无参考增强层帧（nal_ref_idc = 0，合法可丢弃）。
@@ -734,12 +738,12 @@ public static class BenchmarkSuiteRunner
         const int inputFrames = 90;
         const int bottleneckKbps = 2000;
         const int oneWayPropagationMs = 15;
-        const int maxInFlightWindow = 4;
+        double durationSec = (double)inputFrames / fps;
 
         var highBitrateStream = BuildSyntheticStreamAnnexB(frameCount: inputFrames, fillerBytesPerFrame: 14500);
         var actualUnits = MediaFoundationH264.SplitAccessUnits(highBitrateStream);
         var totalWireBytes = actualUnits.Sum(u => (long)u.Length + MediaFrameHeader.Size);
-        var computedSourceBitrateMbps = Round3(totalWireBytes * 8.0 / ((double)actualUnits.Count / fps) / 1_000_000.0);
+        var computedSourceBitrateMbps = Round3(totalWireBytes * 8.0 / durationSec / 1_000_000.0);
         var avgFrameWireBytes = Round3((double)totalWireBytes / actualUnits.Count);
 
         var root = CreateTempDirectory("hcl-bench-e8-");
@@ -749,6 +753,7 @@ public static class BenchmarkSuiteRunner
 
             var noFlowReports = new List<StreamReplayReport>(rounds);
             var queueOnlyReports = new List<StreamReplayReport>(rounds);
+            var windowOnlyReports = new List<StreamReplayReport>(rounds);
             var withAckReports = new List<StreamReplayReport>(rounds);
 
             for (var r = 1; r <= rounds; r++)
@@ -756,49 +761,59 @@ public static class BenchmarkSuiteRunner
                 var unthrottled = await env.VirtualPhone.StreamH264Async(
                     highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
                     ackWindowEnabled: false, maxFrames: inputFrames, ct: ct,
-                    queueDropEnabled: false, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
+                    queueDropEnabled: false, maxInFlight: maxInFlightWindow,
+                    oneWayPropagationMs: oneWayPropagationMs, tsvcDropEnabled: false);
                 await WaitScreenIdleAsync(env.Context, ct);
 
                 var queueOnly = await env.VirtualPhone.StreamH264Async(
                     highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
                     ackWindowEnabled: false, maxFrames: inputFrames, ct: ct,
-                    queueDropEnabled: true, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
+                    queueDropEnabled: true, maxInFlight: maxInFlightWindow,
+                    oneWayPropagationMs: oneWayPropagationMs, tsvcDropEnabled: false);
+                await WaitScreenIdleAsync(env.Context, ct);
+
+                var windowOnly = await env.VirtualPhone.StreamH264Async(
+                    highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
+                    ackWindowEnabled: true, maxFrames: inputFrames, ct: ct,
+                    queueDropEnabled: false, maxInFlight: maxInFlightWindow,
+                    oneWayPropagationMs: oneWayPropagationMs, tsvcDropEnabled: false);
                 await WaitScreenIdleAsync(env.Context, ct);
 
                 var controlled = await env.VirtualPhone.StreamH264Async(
                     highBitrateStream, fps: fps, bandwidthLimitKbps: bottleneckKbps,
                     ackWindowEnabled: true, maxFrames: inputFrames, ct: ct,
-                    queueDropEnabled: true, maxInFlight: maxInFlightWindow, oneWayPropagationMs: oneWayPropagationMs);
+                    queueDropEnabled: true, maxInFlight: maxInFlightWindow,
+                    oneWayPropagationMs: oneWayPropagationMs, tsvcDropEnabled: true);
                 await WaitScreenIdleAsync(env.Context, ct);
-
-                if (controlled.MaxInFlightObserved is < 3 or > maxInFlightWindow)
-                {
-                    throw new InvalidOperationException(
-                        $"E8 round {r}: withAckWindow expected MaxInFlightObserved in [3,{maxInFlightWindow}], got {controlled.MaxInFlightObserved}");
-                }
-
-                if (queueOnly.MaxInFlightObserved <= maxInFlightWindow)
-                {
-                    throw new InvalidOperationException(
-                        $"E8 round {r}: queueDropOnly expected MaxInFlightObserved > {maxInFlightWindow} under decoupled bottleneck, got {queueOnly.MaxInFlightObserved}");
-                }
 
                 noFlowReports.Add(unthrottled);
                 queueOnlyReports.Add(queueOnly);
+                windowOnlyReports.Add(windowOnly);
                 withAckReports.Add(controlled);
             }
 
-            static object SummarizeE8Group(List<StreamReplayReport> list)
+            object SummarizeE8Group(List<StreamReplayReport> list)
             {
                 var p50s = list.Select(x => x.LatencyMsP50).ToList();
                 var p95s = list.Select(x => x.LatencyMsP95).ToList();
                 var maxes = list.Select(x => x.MaxLatencyMs).ToList();
                 var all = list.SelectMany(x => x.PerFrameLatencyMs).ToList();
+                var sentMean = list.Average(x => x.SentFrames);
+                var ackedMean = list.Average(x => x.AckedFrames);
+                var droppedMean = list.Average(x => x.DroppedFrames);
+                var droppedPercent = inputFrames > 0 ? Round3(droppedMean * 100.0 / inputFrames) : 0.0;
+                var effectiveFps = durationSec > 0 ? Round3(ackedMean / durationSec) : 0.0;
+                var effectiveOfferedMbps = durationSec > 0
+                    ? Round3(sentMean * avgFrameWireBytes * 8.0 / durationSec / 1_000_000.0)
+                    : 0.0;
                 return new
                 {
-                    sentFramesMean = Round3(list.Average(x => x.SentFrames)),
-                    ackedFramesMean = Round3(list.Average(x => x.AckedFrames)),
-                    droppedFramesMean = Round3(list.Average(x => x.DroppedFrames)),
+                    sentFramesMean = Round3(sentMean),
+                    ackedFramesMean = Round3(ackedMean),
+                    droppedFramesMean = Round3(droppedMean),
+                    droppedPercent,
+                    effectiveFps,
+                    effectiveOfferedMbps,
                     tsvcDroppedFramesMean = Round3(list.Average(x => x.TsvcDroppedFrames)),
                     queueDroppedFramesMean = Round3(list.Average(x => x.QueueDroppedFrames)),
                     maxInFlightObservedMean = Round3(list.Average(x => x.MaxInFlightObserved)),
@@ -819,7 +834,7 @@ public static class BenchmarkSuiteRunner
             {
                 experiment = "E8-ReceiverAckFlowControlUnder2MbpsDecoupledBottleneck",
                 bottleneckSimulation = "decoupled_loopback_tcp_proxy_virtual_wire_clock",
-                ablationDesign = "3-way: withoutFlowControl vs queueDropOnly vs withAckWindow(maxInFlight=4) with TSVC",
+                ablationDesign = $"4-way: withoutAckWindow vs queueDropOnly vs ackWindowOnly(W={maxInFlightWindow}, no drop) vs withAckWindow(W={maxInFlightWindow}) + TSVC/queue drop",
                 environment = DescribeHostEnvironment(),
                 rounds,
                 fps,
@@ -831,15 +846,37 @@ public static class BenchmarkSuiteRunner
                 maxInFlightWindow,
                 withoutAckWindow = SummarizeE8Group(noFlowReports),
                 queueDropOnly = SummarizeE8Group(queueOnlyReports),
+                ackWindowOnly = SummarizeE8Group(windowOnlyReports),
                 withAckWindow = SummarizeE8Group(withAckReports)
             };
 
             await WriteJsonAsync(Path.Combine(outDir, "p5-e8-ack-congestion-5rounds.json"), report, ct);
+
+            // 数据先行落盘后再做断言提示，确保任何实验观测（含不符合预期的窗口配置）都完整保留在 JSON 中。
+            if (withAckReports.Any(x => x.MaxInFlightObserved is < 1 || x.MaxInFlightObserved > maxInFlightWindow))
+            {
+                Console.Error.WriteLine(
+                    $"[E8][WARN] withAckWindow observed MaxInFlightObserved outside [1,{maxInFlightWindow}] (max={withAckReports.Max(x => x.MaxInFlightObserved)}).");
+            }
+
+            if (windowOnlyReports.Any(x => x.MaxInFlightObserved is < 1 || x.MaxInFlightObserved > maxInFlightWindow))
+            {
+                Console.Error.WriteLine(
+                    $"[E8][WARN] ackWindowOnly observed MaxInFlightObserved outside [1,{maxInFlightWindow}] (max={windowOnlyReports.Max(x => x.MaxInFlightObserved)}).");
+            }
+
+            if (maxInFlightWindow <= 4 && queueOnlyReports.Any(x => x.MaxInFlightObserved <= maxInFlightWindow))
+            {
+                Console.Error.WriteLine(
+                    $"[E8][WARN] queueDropOnly expected MaxInFlightObserved > {maxInFlightWindow}, got min={queueOnlyReports.Min(x => x.MaxInFlightObserved)}.");
+            }
+
             Console.WriteLine(
-                $"[E8] 完成（源码率 {computedSourceBitrateMbps} Mbps -> {bottleneckKbps} kbps 独立瓶颈代理）: " +
-                $"无流控 P95={Round3(noFlowReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {noFlowReports.Max(x => x.MaxInFlightObserved)}) | " +
-                $"仅队列丢帧 P95={Round3(queueOnlyReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {queueOnlyReports.Max(x => x.MaxInFlightObserved)}) | " +
-                $"ACK 窗口 P95={Round3(withAckReports.Average(x => x.LatencyMsP95))}ms (峰值在途 {withAckReports.Max(x => x.MaxInFlightObserved)}，均丢弃 {Round3(withAckReports.Average(x => x.DroppedFrames))} 帧)");
+                $"[E8] 完成（源码率 {computedSourceBitrateMbps} Mbps -> {bottleneckKbps} kbps 独立瓶颈代理, W={maxInFlightWindow}）: " +
+                $"无流控 P95={Round3(noFlowReports.Average(x => x.LatencyMsP95))}ms (在途 {noFlowReports.Max(x => x.MaxInFlightObserved)}) | " +
+                $"仅队列丢帧 P95={Round3(queueOnlyReports.Average(x => x.LatencyMsP95))}ms (在途 {queueOnlyReports.Max(x => x.MaxInFlightObserved)}) | " +
+                $"纯ACK窗口 P95={Round3(windowOnlyReports.Average(x => x.LatencyMsP95))}ms (在途 {windowOnlyReports.Max(x => x.MaxInFlightObserved)}, 丢帧 {Round3(windowOnlyReports.Average(x => x.DroppedFrames))}) | " +
+                $"ACK窗口+TSVC P95={Round3(withAckReports.Average(x => x.LatencyMsP95))}ms (在途 {withAckReports.Max(x => x.MaxInFlightObserved)}, 均丢弃 {Round3(withAckReports.Average(x => x.DroppedFrames))} 帧 / {Round3(withAckReports.Average(x => x.DroppedFrames) * 100.0 / inputFrames)}%)");
         }
         finally
         {

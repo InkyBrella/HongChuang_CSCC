@@ -13,7 +13,7 @@ using Microsoft.Extensions.Hosting;
 // 1. 默认模式（--host / --port）：启动 M0 最小 TLS 1.3 + WSS 握手探针服务端，输出临时根 CA 与 SPKI 公钥 PIN；
 // 2. --virtual-phone：在无鸿蒙真机的实验环境中驱动 .NET 虚拟手机参考客户端，执行消息发送、分块上传、反向拉取与 H.264 弱网流控回放；
 // 3. --crash-enumerate：运行受 ALICE 启发的文件系统持久化屏障崩溃状态枚举器，对比正常实现与顺序/原子性故障变异的恢复一致性；
-// 4. --trust-matrix-host / --key-tier：提供双身份证书钉扎信任矩阵验证靶机与 TPM/CNG 硬件密钥层级探测；
+// 4. --trust-matrix-host（仅 #if DEBUG）/ --key-tier：提供调试态双身份证书钉扎信任矩阵验证靶机与 TPM/CNG 硬件密钥层级探测；
 // 5. --inspect-h264 / --offline-play-h264 / --tcp-bench-*：提供 H.264 码流离线解码性能剖析与原生 TCP 吞吐基线测量。
 if (args is ["--help"])
 {
@@ -46,10 +46,12 @@ if (args.Length > 0 && args[0] == "--inspect-h264")
     return await RunInspectAsync(args);
 }
 
+#if DEBUG
 if (args.Length > 0 && args[0] == "--trust-matrix-host")
 {
     return await RunTrustMatrixHostAsync(args);
 }
+#endif
 
 if (args.Length > 0 && args[0] == "--crash-enumerate")
 {
@@ -176,6 +178,7 @@ static async Task<int> RunInspectAsync(string[] args)
     return inspection.DecodedFrameCount > 0 ? 0 : 1;
 }
 
+#if DEBUG
 // 启动证书信任矩阵验证靶机：同时生成两套独立自签名身份（Identity A 用于服务端监听，Identity B 作为非匹配对照），
 // 输出 JSON 参数供测试套件验证真假 CA 与真假 SPKI PIN 组合下的 TLS 拦截矩阵。
 static async Task<int> RunTrustMatrixHostAsync(string[] args)
@@ -249,6 +252,7 @@ static async Task<int> RunTrustMatrixHostAsync(string[] args)
         return 1;
     }
 }
+#endif
 
 // 运行上传存储引擎崩溃一致性状态枚举实验：遍历正常路径（None）与三种典型持久化违规变异（漏刷盘、先写元数据、原地非原子覆写）
 // 在不同刷盘间隔下的全部崩溃快照，验证正常实现零违规且所有故障变异均能被枚举器捕获。
@@ -825,7 +829,9 @@ static void PrintUsage() => Console.WriteLine(
     "Usage:\n" +
     "  HongChuangLink.Probe --host <unicast IPv4> --port <1-65535> [--certificate-ip <unicast IPv4>]\n" +
     "  HongChuangLink.Probe --inspect-h264 <file.h264> [--max-frames <n>] [--bmp <out.bmp>] [--json <out.json>]\n" +
+#if DEBUG
     "  HongChuangLink.Probe --trust-matrix-host --host <unicast IPv4> --port <0-65535> [--matrix-input-out <path.json>]\n" +
+#endif
     "  HongChuangLink.Probe --crash-enumerate [--json <out.json>]\n" +
     "  HongChuangLink.Probe --key-tier [--state <dir>] [--keep]\n" +
     "  HongChuangLink.Probe --tcp-bench-server --host <unicast IPv4> --port <1-65535> [--once] [--loop]\n" +
@@ -835,13 +841,14 @@ static void PrintUsage() => Console.WriteLine(
     "  HongChuangLink.Probe --virtual-phone upload --state <state.json> --file <path>\n" +
     "  HongChuangLink.Probe --virtual-phone download-offer --state <state.json> --out <path>\n" +
     "  HongChuangLink.Probe --virtual-phone stream-replay --state <state.json> --h264 <file.h264> [--fps <n>] [--bandwidth-kbps <n>] [--ack-window true|false] [--max-frames <n>] [--json <out.json>]\n" +
-    "  HongChuangLink.Probe --run-benchmarks --out <dir> [--rounds <n>] [--only <e1,e2,...>]");
+    "  HongChuangLink.Probe --run-benchmarks --out <dir> [--rounds <n>] [--only <e1,e2,...>] [--max-in-flight <n>]");
 
 // 运行全套可单机复现的多轮性能、崩溃一致性与弱网拥塞流控基准采集套件。
 static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
 {
     string? outDir = null;
     var rounds = 5;
+    var maxInFlight = 4;
     HashSet<string>? only = null;
     for (var i = 1; i < args.Length; i++)
     {
@@ -852,6 +859,10 @@ static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
                 break;
             case "--rounds" when i + 1 < args.Length && int.TryParse(args[i + 1], out var r) && r > 0:
                 rounds = r;
+                i++;
+                break;
+            case "--max-in-flight" when i + 1 < args.Length && int.TryParse(args[i + 1], out var w) && w > 0:
+                maxInFlight = w;
                 i++;
                 break;
             case "--only" when i + 1 < args.Length:
@@ -873,7 +884,7 @@ static async Task<int> RunBenchmarkSuiteCliAsync(string[] args)
         return 2;
     }
 
-    return await BenchmarkSuiteRunner.RunAllAsync(outDir, rounds, only: only);
+    return await BenchmarkSuiteRunner.RunAllAsync(outDir, rounds, only: only, maxInFlightWindow: maxInFlight);
 }
 
 // E11 崩溃注入子进程内部入口：写入指定分块后保持句柄打开并阻塞等待父进程强制终止。

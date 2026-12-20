@@ -85,7 +85,16 @@ public sealed class HostContext
     /// <summary>
     /// 持久化宿主断点续传刷盘检查点间隔（按分块数计，默认 8 块即 8 MiB 一次元数据持久化屏障）。
     /// </summary>
+    /// <summary>
+    /// 持久化宿主每累计写入多少个分块执行一次强刷盘检查点（默认 8 块 ≈ 8 MiB）。
+    /// </summary>
     public int UploadCommitIntervalChunks { get; init; } = 8;
+
+    /// <summary>
+    /// 生产持久化宿主中默认禁用远端已配对设备改写全局跨平面限速器（`/v1/diagnostics/media-throttle`），
+    /// 仅在自动化测试或显式诊断上下文中允许开启。
+    /// </summary>
+    public bool AllowDiagnosticsThrottleMutation { get; init; }
 
     /// <summary>
     /// 手机端上传文件校验通过并落入收件箱后的回调通知（在存储锁外触发）。
@@ -890,6 +899,12 @@ public static class ProbeHost
                 return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
 
+            // 生产持久化宿主默认禁止任意已配对手机远程关闭或改写全局跨平面限速器；仅显式开启诊断控制时允许调整。
+            if (!context.AllowDiagnosticsThrottleMutation)
+            {
+                return Results.Json(new { code = "diagnostics_control_disabled" }, UploadJson, statusCode: 403);
+            }
+
             MediaThrottleBody? body;
             try
             {
@@ -1325,7 +1340,12 @@ public static class ProbeHost
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.AddDebug();
         builder.WebHost.ConfigureKestrel(server =>
+        {
+            server.Limits.MaxConcurrentConnections = 128;
+            server.Limits.MaxConcurrentUpgradedConnections = 32;
             server.Listen(address, port, listener =>
             {
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
@@ -1339,7 +1359,8 @@ public static class ProbeHost
                     options.ServerCertificate = serverCertificate;
                     options.SslProtocols = SslProtocols.Tls13;
                 });
-            }));
+            });
+        });
         builder.Services.AddSingleton<HostDisposables>();
         var app = builder.Build();
         _ = app.Services.GetRequiredService<HostDisposables>();
@@ -1602,7 +1623,12 @@ public static class ProbeHost
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Logging.AddDebug();
         builder.WebHost.ConfigureKestrel(server =>
+        {
+            server.Limits.MaxConcurrentConnections = 128;
+            server.Limits.MaxConcurrentUpgradedConnections = 32;
             server.Listen(address, port, listener =>
             {
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
@@ -1634,7 +1660,8 @@ public static class ProbeHost
                         EnabledSslProtocols = SslProtocols.Tls13
                     })
                 });
-            }));
+            });
+        });
         builder.Services.AddSingleton<HostDisposables>();
         var app = builder.Build();
         _ = app.Services.GetRequiredService<HostDisposables>();
