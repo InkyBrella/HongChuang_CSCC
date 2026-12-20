@@ -38,6 +38,7 @@ import {
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
 import {
+  clearForegroundClipboardTimers,
   ClipboardToastCallback,
   confirmForegroundClipboardQuickSend,
   ConnectionNoticeKind,
@@ -112,11 +113,18 @@ struct Index {
   private clipboardPromptHandler: (prompt: ForegroundClipboardPrompt) => void =
     (prompt: ForegroundClipboardPrompt) => {};
   @State private clipboardCountdownSec: number = 5;
+  @State private isDebug: boolean = false;
   private clipboardCountdownTimer: number = -1;
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
 
   aboutToAppear(): void {
+    try {
+      const initCtx = this.hostContext();
+      this.isDebug = initCtx !== undefined && initCtx.applicationInfo.debug === true;
+    } catch (_) {
+      this.isDebug = false;
+    }
     this.controlEventHandler = () => {
       this.refreshSavedPairing();
       this.refreshMessageState();
@@ -197,6 +205,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    clearForegroundClipboardTimers();
     unsubscribeControlEvents(this.controlEventHandler);
     ScreenShareSessionManager.shared().removeStateListener(this.screenStateListener);
     unsubscribeConnectionNotices(this.connectionNoticeHandler);
@@ -413,6 +422,9 @@ struct Index {
     }
     try {
       const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      const prop: pasteboard.PasteDataProperty = pasteData.getProperty();
+      prop.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+      pasteData.setProperty(prop);
       await pasteboard.getSystemPasteboard().setData(pasteData);
       markAppPasteboardWrite(this.hostContext(), content);
       this.getUIContext().getPromptAction().showToast({ message: '已复制到手机剪贴板', duration: 2000 });
@@ -680,7 +692,7 @@ struct Index {
   PageRouter(name: string) {
     NavDestination() {
       if (name === 'Diagnostics' || name === 'PairAndUpload') {
-        DiagnosticsView({ pairingOnly: name === 'PairAndUpload' })
+        DiagnosticsView({ pairingOnly: name === 'PairAndUpload' || !this.isDebug })
       } else {
         Scroll() {
           if (name === 'ReceiveShare') {
@@ -864,11 +876,15 @@ struct Index {
             .width('100%')
             .height('100%')
             .backgroundColor('#66000000')
-            .onClick(() => {})
+            .onClick(() => {
+              this.cancelClipboardModal();
+            })
 
           Column() {
             Column({ space: 18 }) {
-              Text('检测到新复制文本，是否发送到您的默认电脑 ' + this.clipboardPrompt.targetDeviceName)
+              Text('检测到新复制文本，是否发送到您的' +
+                (this.clipboardPrompt.isDefaultTarget === true ? '默认电脑 ' : '已配对电脑 ') +
+                this.clipboardPrompt.targetDeviceName)
                 .id('foreground-clipboard-modal-title')
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)

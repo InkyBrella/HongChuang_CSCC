@@ -75,10 +75,10 @@ export struct SendConfirmView {
           }
         })
       Column({ space: 6 }) {
-        Text('来源：' + (this.draft.sourceLabel.length > 0 ? this.draft.sourceLabel : '未选择')).fontSize(12).fontColor('#999999').width('100%')
+        Text('来源：' + (this.draft.sourceLabel.length > 0 ? this.draft.sourceLabel : '未选择')).fontSize(12).fontColor('#666666').width('100%')
         Text('标题：' + (this.draft.title.length > 0 ? this.draft.title : '暂无草稿')).fontSize(13).fontColor('#333333').width('100%')
         if (this.draft.sizeText.length > 0) {
-          Text('大小：' + this.draft.sizeText).fontSize(12).fontColor('#999999').width('100%')
+          Text('大小：' + this.draft.sizeText).fontSize(12).fontColor('#666666').width('100%')
         }
         TextArea({ text: this.draft.content, placeholder: '在此输入或编辑要发送的文本内容' })
           .id('send-confirm-input')
@@ -156,7 +156,7 @@ export struct SendConfirmView {
         if (this.inboundMessages.length === 0) {
           Text('暂无电脑发来的消息。电脑端在收件箱发送的文本与链接（含后台期间离线消息）会自动补拉并显示在此处。')
             .fontSize(12)
-            .fontColor('#999999')
+            .fontColor('#666666')
             .width('100%')
         } else {
           ForEach(this.inboundMessages, (item: InboundComputerMessage) => {
@@ -170,7 +170,7 @@ export struct SendConfirmView {
                   .borderRadius(4)
                 Text(item.deviceName + ' · ' + formatInboundTime(item.createdAtMs))
                   .fontSize(11)
-                  .fontColor('#999999')
+                  .fontColor('#666666')
                   .layoutWeight(1)
                 Button('复制')
                   .id('inbound-copy-' + item.messageId)
@@ -225,10 +225,17 @@ export struct SettingsPrivacyView {
   @State private autoSendForegroundClipboard: boolean = false;
   @State private autoCopyStatus: string = '';
   @State private autoCopyFailed: boolean = false;
+  @State private isDebug: boolean = false;
   private discoveryStatusTimer: number = -1;
   private autoCopyStatusTimer: number = -1;
 
   aboutToAppear(): void {
+    try {
+      const context = this.hostContext();
+      this.isDebug = context !== undefined && context.applicationInfo.debug === true;
+    } catch (_) {
+      this.isDebug = false;
+    }
     this.autoConnectOptions = createAutoConnectOptions();
     this.loadDiscovery();
   }
@@ -364,7 +371,7 @@ export struct SettingsPrivacyView {
     Column({ space: 12 }) {
       Text('已配对设备').fontSize(14).fontColor('#666666').width('100%')
       if (!this.hasPairing) {
-        Text('暂无已保存的配对电脑。').fontSize(13).fontColor('#999999').width('100%')
+        Text('暂无已保存的配对电脑。').fontSize(13).fontColor('#666666').width('100%')
         Button('去扫码配对')
           .fontSize(13)
           .height(34)
@@ -373,8 +380,8 @@ export struct SettingsPrivacyView {
       } else {
         Column({ space: 6 }) {
           Text('Windows 电脑').fontSize(14).fontColor('#333333').width('100%')
-          Text(this.pairedEndpoint).fontSize(11).fontColor('#999999').width('100%')
-          Text('设备 ID：' + this.pairedDeviceId).fontSize(11).fontColor('#999999').width('100%')
+          Text(this.pairedEndpoint).fontSize(11).fontColor('#666666').width('100%')
+          Text('设备 ID：' + this.pairedDeviceId).fontSize(11).fontColor('#666666').width('100%')
           Button('重新扫码更换')
             .fontSize(12)
             .height(30)
@@ -392,7 +399,7 @@ export struct SettingsPrivacyView {
         Row() {
           Column({ space: 2 }) {
             Text('进入应用自动扫描局域网电脑').fontSize(14).fontColor('#333333').width('100%')
-            Text('关闭后仍可手动点击「扫描附近电脑」。').fontSize(11).fontColor('#999999').width('100%')
+            Text('关闭后仍可手动点击「扫描附近电脑」。').fontSize(11).fontColor('#666666').width('100%')
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -418,7 +425,7 @@ export struct SettingsPrivacyView {
           : '仅默认连接设备：仅当默认连接设备在线时自动连接。')
           .id('discovery-settings-status')
           .fontSize(11)
-          .fontColor(this.discoveryFailed ? '#D93026' : '#999999')
+          .fontColor(this.discoveryFailed ? '#D93026' : '#666666')
           .width('100%')
       }
       .width('100%')
@@ -432,9 +439,9 @@ export struct SettingsPrivacyView {
         Row() {
           Column({ space: 2 }) {
             Text('前台收到电脑文本自动复制到剪贴板').fontSize(14).fontColor('#333333').width('100%')
-            Text('开启后，应用处于前台时收到电脑发来的文本或链接将自动写入系统剪贴板。')
+            Text('开启后，应用处于前台时收到电脑发来的文本或链接将自动写入本机剪贴板（不跨设备同步）。')
               .fontSize(11)
-              .fontColor('#999999')
+              .fontColor('#666666')
               .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
@@ -453,9 +460,9 @@ export struct SettingsPrivacyView {
         Row() {
           Column({ space: 2 }) {
             Text('剪贴板更新后进入前台自动发送至电脑').fontSize(14).fontColor('#333333').width('100%')
-            Text('在外部复制新文本再进入本应用前台时，若电脑在线或自动连接成功将自动发送（受系统权限保护时顶部弹出一键发送条）。')
+            Text('在外部复制新文本再进入本应用前台时，若电脑在线或自动连接成功，将在底部弹出 5 秒确认弹窗（仅在点击后读取剪贴板，疑似验证码/密码将跳过发送）。')
               .fontSize(11)
-              .fontColor('#999999')
+              .fontColor('#666666')
               .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
@@ -475,7 +482,7 @@ export struct SettingsPrivacyView {
           Text(this.autoCopyStatus)
             .id('auto-copy-settings-status')
             .fontSize(11)
-            .fontColor(this.autoCopyFailed ? '#D93026' : '#999999')
+            .fontColor(this.autoCopyFailed ? '#D93026' : '#666666')
             .width('100%')
         }
       }
@@ -488,40 +495,42 @@ export struct SettingsPrivacyView {
       Text('隐私说明').fontSize(14).fontColor('#666666').width('100%')
       Text('本应用仅在局域网内传输数据；剪贴板双向自动同步默认均关闭，仅在你主动开启对应开关且应用处于前台时生效；不收集、不上传任何内容。')
         .fontSize(12)
-        .fontColor('#999999')
+        .fontColor('#666666')
         .width('100%')
-      Column({ space: 8 }) {
-        Row() {
-          Text('开发者与实验诊断')
-            .fontSize(13)
-            .fontColor('#333333')
-            .layoutWeight(1)
-          Text(this.devSectionExpanded ? '收起 ▲' : '展开 ▼')
-            .fontSize(12)
-            .fontColor('#666666')
-        }
-        .width('100%')
-        .onClick(() => { this.devSectionExpanded = !this.devSectionExpanded; })
+      if (this.isDebug) {
+        Column({ space: 8 }) {
+          Row() {
+            Text('开发者与实验诊断')
+              .fontSize(13)
+              .fontColor('#333333')
+              .layoutWeight(1)
+            Text(this.devSectionExpanded ? '收起 ▲' : '展开 ▼')
+              .fontSize(12)
+              .fontColor('#666666')
+          }
+          .width('100%')
+          .onClick(() => { this.devSectionExpanded = !this.devSectionExpanded; })
 
-        if (this.devSectionExpanded) {
-          Text('用于网络连通性自检、信任上下文验证与吞吐量基准实验。')
-            .fontSize(12)
-            .fontColor('#999999')
-            .width('100%')
-          Button('进入开发者与实验诊断')
-            .id('settings-open-diagnostics')
-            .fontSize(13)
-            .width('100%')
-            .backgroundColor('#E8EAED')
-            .fontColor('#333333')
-            .onClick(() => { this.onOpenDiagnostics(); })
+          if (this.devSectionExpanded) {
+            Text('用于网络连通性自检、信任上下文验证与吞吐量基准实验（仅 Debug 构建可见）。')
+              .fontSize(12)
+              .fontColor('#666666')
+              .width('100%')
+            Button('进入开发者与实验诊断')
+              .id('settings-open-diagnostics')
+              .fontSize(13)
+              .width('100%')
+              .backgroundColor('#E8EAED')
+              .fontColor('#333333')
+              .onClick(() => { this.onOpenDiagnostics(); })
+          }
         }
+        .width('100%')
+        .padding(12)
+        .borderRadius(8)
+        .backgroundColor('#F7F8FA')
+        .alignItems(HorizontalAlign.Start)
       }
-      .width('100%')
-      .padding(12)
-      .borderRadius(8)
-      .backgroundColor('#F7F8FA')
-      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
     .padding(12)

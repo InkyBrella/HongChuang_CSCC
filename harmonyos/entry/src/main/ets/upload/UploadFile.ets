@@ -7,6 +7,7 @@
 import { util } from '@kit.ArkTS';
 import { fileIo, fileShare, fileUri } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
 /** 分块大小基准 1 MiB；远端可协商 2/4 MiB 档位。 */
 export const uploadChunkSize = 1024 * 1024;
@@ -40,7 +41,8 @@ export async function tryPersistReadPermission(uri: string): Promise<void> {
         { uri: uri, operationMode: fileShare.OperationMode.READ_MODE }
       ];
       await fileShare.persistPermission(policies);
-    } catch (_) {
+    } catch (error) {
+      hilog.warn(0x0227, 'HclUpload', 'persistPermission failed: %{public}s', String(error));
     }
   }
 }
@@ -53,7 +55,8 @@ export async function tryActivateReadPermission(uri: string): Promise<void> {
         { uri: uri, operationMode: fileShare.OperationMode.READ_MODE }
       ];
       await fileShare.activatePermission(policies);
-    } catch (_) {
+    } catch (error) {
+      hilog.warn(0x0227, 'HclUpload', 'activatePermission failed: %{public}s', String(error));
     }
   }
 }

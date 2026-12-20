@@ -127,6 +127,7 @@ export interface ForegroundClipboardPrompt {
   targetDeviceId: string;
   targetDeviceName: string;
   changeCount: number;
+  isDefaultTarget?: boolean;
 }
 
 export type ForegroundClipboardPromptCallback = (prompt: ForegroundClipboardPrompt) => void;
@@ -152,6 +153,45 @@ let awaitingOnlineForForegroundClipboard: boolean = false;
 let checkingForegroundClipboard: boolean = false;
 let clipboardOnlineHookBound: boolean = false;
 let focusRetryTimer: number = -1;
+let clipboardQuickSendInFlight: boolean = false;
+
+export function clearForegroundClipboardTimers(): void {
+  awaitingOnlineForForegroundClipboard = false;
+  clearFocusRetryTimer();
+}
+
+function isLikelySensitiveClipboardText(text: string): boolean {
+  const trimmed: string = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  // 常见验证码、口令、私钥与 API 令牌特征（仅作本地安全提醒过滤，绝不记录明文）。
+  if (/(验证码|动态码|校验码|安全码|一次性密码|口令|密码|密钥|私钥|银行卡|信用卡|\botp\b|\b2fa\b|\bverification\s*code\b|\bone[- ]time\b|\bpassword\b|\bpasswd\b|\bcvv\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9\-._~+/]+=*|\bBasic\s+[A-Za-z0-9+/]{12,}=*|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\bsk[-_](?:live_|test_)?[A-Za-z0-9]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[baprs]-[A-Za-z0-9-]{16,}|\bAIza[0-9A-Za-z\-_]{20,}|\bAKIA[0-9A-Z]{16}\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/^\d{4,8}$/.test(trimmed) || /^\d{3}[ -]\d{3}$/.test(trimmed) || /\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function extractSafeClipboardText(pasteData: pasteboard.PasteData): string {
+  const primaryText: string = pasteData.getPrimaryText() ?? '';
+  if (primaryText.trim().length > 0) {
+    return primaryText;
+  }
+  const primaryUri: string = pasteData.getPrimaryUri() ?? '';
+  const trimmedUri: string = primaryUri.trim();
+  const lowerUri: string = trimmedUri.toLowerCase();
+  // 仅允许 http/https 链接回退，拒绝把本地 file:// 或 datashare:// 路径作为文本发送。
+  if (lowerUri.startsWith('http://') || lowerUri.startsWith('https://')) {
+    return trimmedUri;
+  }
+  return '';
+}
 
 function clearFocusRetryTimer(): void {
   if (focusRetryTimer >= 0) {
@@ -902,7 +942,14 @@ export async function loadForegroundAutoSendClipboardSetting(context: common.Con
 export async function saveForegroundAutoSendClipboardSetting(context: common.Context, enabled: boolean): Promise<void> {
   cachedAppContext = context;
   if (enabled) {
-    await saveAutoSendClipboardOnForeground(context, true, pasteboard.getSystemPasteboard().getChangeCount());
+    let baselineCount: number = -1;
+    try {
+      baselineCount = pasteboard.getSystemPasteboard().getChangeCount();
+    } catch (error) {
+      hilog.warn(0x0227, 'HclClipboard', 'getChangeCount failed when enabling: %{public}s', String(error));
+      baselineCount = -1;
+    }
+    await saveAutoSendClipboardOnForeground(context, true, baselineCount);
   } else {
     awaitingOnlineForForegroundClipboard = false;
     dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
@@ -986,44 +1033,17 @@ export async function checkForegroundClipboardRelay(context: common.Context,
       awaitingOnlineForForegroundClipboard = false;
       return;
     }
-    let directText: string = '';
-    try {
-      const pasteData: pasteboard.PasteData = await sysBoard.getData();
-      directText = pasteData.getPrimaryText() ?? '';
-      if (directText.trim().length === 0) {
-        directText = pasteData.getPrimaryUri() ?? '';
-      }
-    } catch (_) {
-      directText = '';
-    }
-    if (directText.trim().length === 0) {
-      hilog.info(0x0227, 'HclClipboard', 'direct read blocked or empty, show quick-send banner count=%{public}d', currentCount);
-      awaitingOnlineForForegroundClipboard = false;
-      dispatchClipboardPrompt({
-        visible: true,
-        targetDeviceId: target.deviceId,
-        targetDeviceName: target.deviceName.length > 0 ? target.deviceName : 'Windows 电脑',
-        changeCount: currentCount
-      });
-      return;
-    }
-    await saveLastPasteboardChangeCount(context, currentCount);
+    // 安全与隐私加固：严禁在窗口重获焦时利用 PasteButton 临时授权静默直读或外发剪贴板，
+    // 统一弹出底部 5 秒确认弹窗，仅在用户主动点击 PasteButton 的 onClick 内读取并过滤敏感内容。
+    hilog.info(0x0227, 'HclClipboard', 'clipboard changed, prompt confirmation count=%{public}d', currentCount);
     awaitingOnlineForForegroundClipboard = false;
-    dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-    if (directText !== peekLastSelfWrittenPasteboardText() &&
-      utf8ByteLength(directText) <= maxMessageUtf8Bytes) {
-      const kind = classifyTextOrLink(directText);
-      const targetName: string = target.deviceName;
-      const pairing = await loadStoredPairingByDevice(target.deviceId);
-      if (pairing !== undefined) {
-        const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
-        hilog.info(0x0227, 'HclClipboard', 'auto sent len=%{public}d status=%{public}s', directText.length, outcome.status);
-        if (outcome.status === 'sent') {
-          dispatchClipboardToast('已自动将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetName);
-          notifyControlEvents();
-        }
-      }
-    }
+    dispatchClipboardPrompt({
+      visible: true,
+      targetDeviceId: target.deviceId,
+      targetDeviceName: target.deviceName.length > 0 ? target.deviceName : 'Windows 电脑',
+      changeCount: currentCount,
+      isDefaultTarget: target.isDefault
+    });
   } finally {
     checkingForegroundClipboard = false;
   }
@@ -1031,52 +1051,65 @@ export async function checkForegroundClipboardRelay(context: common.Context,
 
 export async function confirmForegroundClipboardQuickSend(context: common.Context, targetDeviceId: string,
   targetDeviceName: string, changeCount: number): Promise<void> {
+  if (clipboardQuickSendInFlight) {
+    dispatchClipboardToast('正在读取剪贴板，请稍候…');
+    return;
+  }
+  clipboardQuickSendInFlight = true;
   cachedAppContext = context;
-  const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
-  let latestCount: number = changeCount;
   try {
-    latestCount = sysBoard.getChangeCount();
-  } catch (_) {
-    latestCount = changeCount;
-  }
-  let directText: string = '';
-  try {
-    const pasteData: pasteboard.PasteData = await sysBoard.getData();
-    directText = pasteData.getPrimaryText() ?? '';
-    if (directText.trim().length === 0) {
-      directText = pasteData.getPrimaryUri() ?? '';
+    const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+    let latestCount: number = changeCount;
+    try {
+      latestCount = sysBoard.getChangeCount();
+    } catch (_) {
+      latestCount = changeCount;
     }
-  } catch (_) {
+    let directText: string = '';
+    try {
+      // 在 PasteButton 尚未卸载前先完成授权读取，避免 IPC 途中销毁安全组件导致临时授权失效。
+      const pasteData: pasteboard.PasteData = await sysBoard.getData();
+      directText = extractSafeClipboardText(pasteData);
+    } catch (_) {
+      dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+      dispatchClipboardToast('未能读取剪贴板内容，请重试。');
+      return;
+    }
     dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-    dispatchClipboardToast('未能读取剪贴板内容，请重试。');
-    return;
+    if (directText.trim().length === 0) {
+      await saveLastPasteboardChangeCount(context, latestCount);
+      dispatchClipboardToast('当前剪贴板无可用文本或网络链接，已跳过发送。');
+      return;
+    }
+    await saveLastPasteboardChangeCount(context, latestCount);
+    if (directText === peekLastSelfWrittenPasteboardText(latestCount)) {
+      return;
+    }
+    if (isLikelySensitiveClipboardText(directText)) {
+      dispatchClipboardToast('检测到疑似验证码/密码/凭据，已取消自动发送；如需发送请在“消息”页手动确认。');
+      return;
+    }
+    if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {
+      dispatchClipboardToast('剪贴板文本超过 64 KiB 上限，请改用文件分享。');
+      return;
+    }
+    const kind = classifyTextOrLink(directText);
+    const pairing = await loadStoredPairingByDevice(targetDeviceId);
+    if (pairing === undefined) {
+      dispatchClipboardToast('未找到目标电脑配对信息，发送已取消。');
+      return;
+    }
+    const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
+    hilog.info(0x0227, 'HclClipboard', 'quick sent len=%{public}d status=%{public}s', directText.length, outcome.status);
+    if (outcome.status === 'sent') {
+      dispatchClipboardToast('已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
+    } else {
+      dispatchClipboardToast(outcome.statusMessage);
+    }
+    notifyControlEvents();
+  } finally {
+    clipboardQuickSendInFlight = false;
   }
-  dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
-  await saveLastPasteboardChangeCount(context, latestCount);
-  if (directText === peekLastSelfWrittenPasteboardText()) {
-    return;
-  }
-  if (directText.trim().length === 0) {
-    dispatchClipboardToast('当前剪贴板内容不是文本，无法作为文字发送。');
-    return;
-  }
-  if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {
-    dispatchClipboardToast('剪贴板文本超过 64 KiB 上限，请改用文件分享。');
-    return;
-  }
-  const kind = classifyTextOrLink(directText);
-  const pairing = await loadStoredPairingByDevice(targetDeviceId);
-  if (pairing === undefined) {
-    return;
-  }
-  const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
-  hilog.info(0x0227, 'HclClipboard', 'quick sent len=%{public}d status=%{public}s', directText.length, outcome.status);
-  if (outcome.status === 'sent') {
-    dispatchClipboardToast('已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
-  } else {
-    dispatchClipboardToast(outcome.statusMessage);
-  }
-  notifyControlEvents();
 }
 
 export async function dismissForegroundClipboardPrompt(context: common.Context, changeCount: number): Promise<void> {
@@ -1101,6 +1134,9 @@ async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealti
     if (autoCopy && !isAbilityInBackground()) {
       try {
         const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, msg.content);
+        const prop: pasteboard.PasteDataProperty = pasteData.getProperty();
+        prop.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+        pasteData.setProperty(prop);
         await pasteboard.getSystemPasteboard().setData(pasteData);
         copied = true;
         markAppPasteboardWrite(cachedAppContext, msg.content);
