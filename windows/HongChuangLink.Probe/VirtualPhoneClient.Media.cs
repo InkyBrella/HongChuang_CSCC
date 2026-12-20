@@ -26,16 +26,17 @@ public sealed partial class VirtualPhoneClient {
     /// 1. 申请单次即焚 wsTicket 升级至 WSS 媒体通道并发送 screen.start 控制信令；
     /// 2. 将切分后的 H.264 访问单元封装为 32 字节大端二进制媒体帧头（MediaFrameHeader + Annex B 负载，帧序号从 1 起）；
     /// 3. 当指定 bandwidthLimitKbps &gt; 0 时，启动独立于发送协程的本地回环 TCP 带宽瓶颈代理（虚拟线路序列化时钟 + 双向传播延迟），
-    /// 真实复现下游 Wi-Fi/TCP 缓冲膨胀（Bufferbloat），并通过 ackWindowEnabled 与 queueDropEnabled 独立控制
-    /// 接收端 screen.ack 在途帧上限（默认 4 帧）与本地队列非关键帧主动卸载，实现三组对照因果验证。
+    /// 真实复现下游 Wi-Fi/TCP 缓冲膨胀（Bufferbloat），并通过 ackWindowEnabled、queueDropEnabled 与 tsvcDropEnabled 独立控制
+    /// 接收端 screen.ack 在途帧上限（默认 4 帧）、本地队列非关键帧主动卸载与 TSVC 非参考层丢弃，实现四组对照因果验证。
     /// </summary>
     public async Task<StreamReplayReport> StreamH264Async(ReadOnlyMemory<byte> annexBData, int fps = 30, int bandwidthLimitKbps = 0,
         bool ackWindowEnabled = true, int maxFrames = 180, ushort width = 720, ushort height = 1280, CancellationToken ct = default,
-        bool? queueDropEnabled = null, int maxInFlight = 4, int oneWayPropagationMs = 15) {
+        bool? queueDropEnabled = null, int maxInFlight = 4, int oneWayPropagationMs = 15, bool? tsvcDropEnabled = null) {
         var units = MediaFoundationH264.SplitAccessUnits(annexBData.Span);
         if (units.Count == 0) throw new ArgumentException("No H.264 access units found in annexBData.", nameof(annexBData));
         int frameCount = Math.Min(maxFrames, units.Count);
         bool effectiveQueueDrop = queueDropEnabled ?? ackWindowEnabled;
+        bool effectiveTsvcDrop = tsvcDropEnabled ?? ackWindowEnabled;
         int effectiveMaxInFlight = Math.Max(1, maxInFlight);
 
         var ticket = await IssueWsTicketAsync(ct);
@@ -185,13 +186,13 @@ public sealed partial class VirtualPhoneClient {
                     Width = width, Height = height, Rotation = 0,
                     TemporalLayer = droppable ? (byte)1 : (byte)0, DegradationLevel = 0
                 }.ToPacket(au);
-                if (!ackWindowEnabled && !effectiveQueueDrop) {
+                if (!ackWindowEnabled && !effectiveQueueDrop && !effectiveTsvcDrop) {
                     lock (queueLock) queue.AddLast((seq, flags, packet, genTick));
                     SignalWake();
                     continue;
                 }
                 lock (queueLock) {
-                    if (ackWindowEnabled && inFlight.Count >= tsvcDropThreshold && droppable) {
+                    if (effectiveTsvcDrop && inFlight.Count >= tsvcDropThreshold && droppable) {
                         dropped++;
                         tsvcDropped++;
                         continue;

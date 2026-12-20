@@ -8,7 +8,7 @@
 > 
 > **参赛团队**：中国海洋大学 · 星布谷地队（队伍 ID：`T2026104239913926`）
 > 
-> **题目内容与核心目标**：围绕非同源异构操作系统（HarmonyOS NEXT 手机 ↔ 任意品牌 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**全栈开源、协议自足、信任可验证、崩溃恢复可枚举、实时投屏尾延迟可度量**的跨系统互联应用及配套高校操作系统教学实验平台。
+> **题目内容与核心目标**：围绕非同源异构操作系统（HarmonyOS NEXT 手机 ↔ 任意品牌 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**全栈开源、协议自足、信任可验证、持久化屏障崩溃快照可检验、实时投屏尾延迟可度量**的跨系统互联应用及配套高校操作系统教学实验平台。
 > 
 > **系统设计文档入口**：👉 **[《鸿窗互联系统架构与详细设计文档》（docs/design-document.md）](docs/design-document.md)**
 > 
@@ -28,7 +28,7 @@
 | **业务与流控引擎** | 采样续传上传、直写 `.part` 原子下载、幂等文本队列、`Surface` 直通 TSVC 硬编 | 锁外流式上传存储、无锁并发反向分享存储、流式 MF + SSE2 解码呈现 |
 | **信任与会话隔离** | HUKS P-256 硬件挑战签名、Asset `FIRST_UNLOCKED`、信任域隔离 `rcp.Session` 会话池 | TPM 2.0 / DPAPI 持久根 CA、固定叶私钥续期、孤儿 CNG 账本启动清扫 |
 | **生命周期与宿主** | 前后台挂起治理、统一多模式长时任务 | Kestrel TLS 1.3 宿主、跨平面令牌桶限流 |
-| **横切可观测与验证** | 跨端固定密码学测试向量、投屏分跳实时指标与毫秒级电子秒表 | E1–E11 自动化基准与度量探针、受 ALICE 启发的崩溃状态枚举（106 状态 0 违例） |
+| **横切可观测与验证** | 跨端固定密码学测试向量、投屏分跳实时指标与毫秒级电子秒表 | E1–E11 自动化基准与度量探针、受 ALICE 启发的 4 模式持久化屏障快照检验（106 份快照 0 违例） |
 
 | 传输承载平面（同一局域网 · 强制 TLS 1.3） | 协议与核心端点 | 物理分流职责 |
 | --- | --- | --- |
@@ -38,11 +38,12 @@
 
 ### 已落地的核心系统机制
 - **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
-- **信任域隔离会话复用**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），彻底阻断系统 `http` 模块跨自定义 CA 连接复用漏洞。
-- **零冗余 I/O 账本与可枚举验证的断电崩溃恢复**：
-  - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录隐藏 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**，受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
-  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器崩溃状态枚举器全部 **106 个崩溃状态中 0 违例**（3 类持久化反模式 100% 检出）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`2.99 GiB/s`**，即 **`3057.9 MiB/s`**）。
-- **低延迟无声投屏与接收端 ACK 在途帧流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理三组消融实验中，接收端 `screen.ack` 驱动的在途窗口将在途峰值从 40–41 帧锁定在 **4 帧**，并将 P95 确认延迟从无流控的 `2207.2 ms`（仅队列丢帧 `2211.5 ms`）压降至 **`194.6 ms`**（**削减 91.2%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
+- **信任域隔离会话复用与负责任披露**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），在项目自身通信路径中彻底规避了系统 `http` 模块跨自定义 CA 连接复用风险（已通过华为安全奖励计划负责任披露并获受理，脱敏编号 **`HWSA26-06201****`**，待厂商确认阶段）。
+- **零冗余 I/O 账本与持久化屏障崩溃快照检验**：
+  - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录固定短名 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**（含超长 UTF-8 文件名截断与分块指数退避重试），受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
+  - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器的 4 类典型屏障重排/4 KiB 撕裂快照检验（`2.01 MiB` 样本，共计 **106 份代表性快照**）中 **0 违例**（3/3 类持久化反模式均被检出，注：`interval=8` 下未跨 8 块边界）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`2.99 GiB/s`**，即 **`3057.9 MiB/s`**）。
+- **低延迟无声投屏与接收端 ACK 窗口 + TSVC 协同流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理四组消融实验中，单纯队列丢帧（P95 `2213.2 ms`）或纯 ACK 窗口不减载（P95 `2209.9 ms`，在途锁在 `4`）均无法消除尾延迟；唯有 **ACK 窗口（`W = 4`）+ TSVC L1 非参考层主动减载（占全部 90 帧的 `41.1%`，即 45 帧 L1 增强层中的 `37` 帧 / `82.2%`，有效帧率 `17.7 fps`，L0 参考链完整）** 协同，方将 P95 确认延迟压降至 **`189.3 ms`**（**削减 91.4%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
+- **剪贴板前台确认协同与 Windows 一键安装发版（`v0.1.0-beta.1`）**：双端剪贴板自动协同开关均默认关闭；鸿蒙端检测到剪贴板变化后仅弹出底部 5 秒确认弹窗（点击 `PasteButton` 后才读取并过滤疑似验证码/凭据，本机剪贴板设为 `LOCALDEVICE` 禁跨设备同步），Windows 端同步限制 `IsRoamable = false` / `IsAllowedInHistory = false`；提供 `windows/scripts/package-release.ps1` 自包含打包脚本、Inno Setup 安装器（`windows/installer/HongChuangLink.iss`，限定 TCP `8443-8460` 与 UDP `45876` 入站防火墙规则）及最小权限 GitHub Actions 草稿发版工作流。
 
 ---
 
@@ -103,7 +104,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 | [**系统架构与详细设计文档（14 章完整版）**](docs/design-document.md) | 问题定位、同类产品诚实对比、STRIDE 威胁模型、三平面架构与锁序、核心子系统源码详解、E1–E11 实测结果与排错复盘 |
 | [**实验 E1–E11 全量实测基准与复现报告**](docs/benchmarks/e1-e11-full-report.md) | 区分真机 WLAN 与物理主机 5 轮重复测量的均值、标准差、P50/P95/P99 及 `docs/benchmarks/data/` 原始 JSON 索引 |
 | [**操作系统综合教学实验指导书（总览 + Lab 1–3）**](docs/teaching/README.md) | 3 门可单机免手机独立复现的 OS 课程实验：[实验一（崩溃一致性枚举）](docs/teaching/lab1-durability-and-crash-consistency.md)、[实验二（跨系统信任与连接池隔离）](docs/teaching/lab2-trust-and-connection-pool.md)、[实验三（零冗余 I/O 与 Bufferbloat 流控）](docs/teaching/lab3-bufferbloat-and-ack-flow-control.md) |
-| [真机发现：HarmonyOS 网络栈跨 CA 连接复用实证](docs/findings/trust-context-reuse.md) | 真机 8 步对照矩阵原始证据、OpenHarmony `netstack` 机制剖析与 `TrustedDeviceSession` 隔离方案 |
+| [真机发现：HarmonyOS 网络栈跨 CA 连接复用披露与防御说明](docs/findings/trust-context-reuse.md) | 华为安全奖励计划已受理（`HWSA26-06201****`）脱敏对照摘要与 `TrustedDeviceSession` 隔离方案 |
 | [真机预研：原生无声录屏硬编与后台长时任务实测](docs/spikes/p1-harmonyos-native-and-bg.md) | 真机 `OMX.hisi.video.encoder.avc` TSVC 硬编探测与退后台 20s+ 连续采集保活验证 |
 | [参赛合规清单](docs/compliance.md) · [基础版本与增量贡献](docs/base-version.md) · [AI 工具使用声明](docs/ai-usage.md) | 华东区域赛技术方案逐条核对、演进脉络与全新增量模块说明、AI 辅助边界与人工把关记录 |
 
