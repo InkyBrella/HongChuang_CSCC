@@ -86,7 +86,7 @@ begin
   if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{localappdata}\HongChuangLink');
-    { Note: under PrivilegesRequired=admin, {localappdata} refers to the elevated account running the uninstaller. }
+    // Note: under PrivilegesRequired=admin, {localappdata} refers to the elevated account running the uninstaller.
     if DirExists(DataDir) then
     begin
       if MsgBox('Remove local settings, pairing state, and logs in ' + DataDir + '?' + #13#10 +
