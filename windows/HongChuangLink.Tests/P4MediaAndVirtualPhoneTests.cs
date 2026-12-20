@@ -243,7 +243,8 @@ public sealed class P4MediaAndVirtualPhoneTests
 
         var sessionToken = vphone.SessionToken ?? throw new InvalidOperationException("The virtual phone has no session token.");
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", sessionToken);
-        Assert((await client.PostAsync(mediaThrottle, new StringContent("{}", Encoding.UTF8, "application/json"), token)).StatusCode == HttpStatusCode.OK, "media-throttle with a session token must return 200.");
+        // BuildForPersistent disables remote mutation of the global cross-plane traffic limiter (returns 403).
+        Assert((await client.PostAsync(mediaThrottle, new StringContent("{}", Encoding.UTF8, "application/json"), token)).StatusCode == HttpStatusCode.Forbidden, "media-throttle must reject remote paired phones with 403 in persistent host.");
         Assert((await client.PostAsync(throughputSink, new ByteArrayContent(new byte[64 * 1024]), token)).StatusCode == HttpStatusCode.OK, "throughput-sink with a session token must return 200.");
         using var sourced = await client.GetAsync(throughputSource, token);
         Assert(sourced.StatusCode == HttpStatusCode.OK && (await sourced.Content.ReadAsByteArrayAsync(token)).Length == 65536, "throughput-source with a session token must return 200 with the requested 64 KiB.");

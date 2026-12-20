@@ -520,8 +520,8 @@ export struct P1SpikePanel {
       return;
     }
     const context = this.getUIContext().getHostContext();
-    if (context === undefined) {
-      this.matrixStatus = '暂时无法运行信任矩阵。';
+    if (context === undefined || context.applicationInfo.debug !== true) {
+      this.matrixStatus = '信任隔离矩阵仅限 Debug 调试构建执行。';
       return;
     }
     let raw = '';

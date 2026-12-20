@@ -173,6 +173,8 @@ export class ScreenCongestionController {
   recentCalmRttSamples: RttSample[] = [];
   minObservedRttMs: number = 0;
   awaitingKeyFrame: boolean = false;
+  private awaitingKeyFrameSinceMs: number = 0;
+  private lastKeyFrameRetryMs: number = 0;
   droppedFrames: number = 0;
   keyFrameRequests: number = 0;
   lastAckSeq: number = 0;
@@ -202,6 +204,8 @@ export class ScreenCongestionController {
       }
       if (isKeyFrame) {
         this.awaitingKeyFrame = false;
+        this.awaitingKeyFrameSinceMs = 0;
+        this.lastKeyFrameRetryMs = 0;
       }
     }
     if (!this.ackWindowEnabled) {
@@ -437,15 +441,64 @@ export class ScreenCongestionController {
     const escalateAgeLimitMs = Math.max(120, baselineRttMs + 80);
     const recoverAgeLimitMs = Math.max(100, baselineRttMs + 45);
     const severeAgeLimitMs = Math.max(450, baselineRttMs + 350);
+    const ackStallEvictMs = Math.max(4000, severeAgeLimitMs * 4);
 
+    // 防止应用层 screen.ack 全部丢失而 WS ping/pong 仍存活导致在途 4 个名额永久占满死锁：
+    // 对超过 ackStallEvictMs 的极老未确认帧做超时清理并请求新 IDR 恢复推流。
+    let evictedStaleInFlight: boolean = false;
+    const staleKeys: number[] = [];
+    this.inFlightSentMs.forEach((sentAtMs: number, seq: number) => {
+      if (nowMs - sentAtMs > ackStallEvictMs) {
+        staleKeys.push(seq);
+      }
+    });
+    if (staleKeys.length > 0) {
+      for (let i = 0; i < staleKeys.length; i++) {
+        this.inFlightSentMs.delete(staleKeys[i]);
+      }
+      evictedStaleInFlight = true;
+      this.awaitingKeyFrame = true;
+      this.awaitingKeyFrameSinceMs = nowMs;
+      this.lastKeyFrameRetryMs = nowMs;
+    }
+
+    // 静止画面或丢帧后若长时间处于 awaitingKeyFrame，周期性重发关键帧请求以避免永久卡帧。
+    let retryKeyFrame: boolean = evictedStaleInFlight;
+    if (this.awaitingKeyFrame) {
+      if (this.awaitingKeyFrameSinceMs === 0) {
+        this.awaitingKeyFrameSinceMs = nowMs;
+      } else if (nowMs - this.awaitingKeyFrameSinceMs >= 5000 && nowMs - this.lastKeyFrameRetryMs >= 2000) {
+        this.lastKeyFrameRetryMs = nowMs;
+        this.keyFrameRequests++;
+        retryKeyFrame = true;
+      }
+    } else {
+      this.awaitingKeyFrameSinceMs = 0;
+      this.lastKeyFrameRetryMs = 0;
+    }
+
+    const updatedInFlight = this.inFlightSentMs.size;
+    const updatedOldestAgeMs = evictedStaleInFlight ? this.oldestUnackedAgeMs(nowMs) : oldestAgeMs;
     // 重度（等级 3）：在途打满且队列严重积压，或仅在在途窗口确有积压且最老未确认帧超时。
     // 后者要求 inFlight >= 3，防止应用横竖屏切换主线程短暂繁忙未消费 ACK 时，
     // 在 inFlight = 1 下从 L0 一步误跳至 L3 压低帧率。
-    if ((inFlight >= this.maxInFlight && this.pendingQueue.length >= 4)
-      || (inFlight >= 3 && oldestAgeMs > severeAgeLimitMs)) {
-      this.droppedFrames += this.pendingQueue.length;
-      this.pendingQueue = [];
+    if (evictedStaleInFlight || (updatedInFlight >= this.maxInFlight && this.pendingQueue.length >= 4)
+      || (updatedInFlight >= 3 && updatedOldestAgeMs > severeAgeLimitMs)) {
+      const keptPrivacyFrames: ArrayBuffer[] = [];
+      for (let i = 0; i < this.pendingQueue.length; i++) {
+        const queued = this.pendingQueue[i];
+        const queuedHdr = parseMediaHeader(queued);
+        if (this.isPurePrivacyMaskFrame(queued, queuedHdr)) {
+          keptPrivacyFrames.push(queued);
+        } else {
+          this.droppedFrames++;
+        }
+      }
+      this.pendingQueue = keptPrivacyFrames;
       this.awaitingKeyFrame = true;
+      if (this.awaitingKeyFrameSinceMs === 0) {
+        this.awaitingKeyFrameSinceMs = nowMs;
+      }
       this.keyFrameRequests++;
       if (entryLevel < 3) {
         this.noteEscalation(nowMs);
@@ -461,6 +514,9 @@ export class ScreenCongestionController {
         targetBitrate: Math.floor(this.baseBitrate * LEVEL3_BITRATE_FACTOR),
         requestKeyFrame: true
       };
+    }
+    if (retryKeyFrame) {
+      return this.buildCurrentAction(false, true);
     }
 
     if (this.currentLevel === 0) {
@@ -565,6 +621,8 @@ export class ScreenCongestionController {
     this.recentCalmRttSamples = [];
     this.minObservedRttMs = 0;
     this.awaitingKeyFrame = false;
+    this.awaitingKeyFrameSinceMs = 0;
+    this.lastKeyFrameRetryMs = 0;
     this.droppedFrames = 0;
     this.keyFrameRequests = 0;
     this.lastAckSeq = 0;

@@ -28,6 +28,77 @@ const legacyDraftKey = 'active-download-v1';
 const streamSliceSize = 1024 * 1024;
 const flushChunkInterval = 4;
 const noSpaceLeftCode = 13900025;
+const downloadRetryDelaysMs: number[] = [300, 800, 1800];
+const maxFilenameUtf8Bytes = 247; // 为同名冲突后缀 " (999)" 预留 8 字节，确保总文件名组件不超过 255 字节
+
+function utf8ByteLengthOf(text: string): number {
+  let bytes: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+    if (code <= 0x7F) {
+      bytes += 1;
+    } else if (code <= 0x7FF) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function truncateToUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return '';
+  }
+  let bytes: number = 0;
+  let end: number = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    let step: number = 1;
+    let charUnits: number = 1;
+    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+    if (code <= 0x7F) {
+      step = 1;
+    } else if (code <= 0x7FF) {
+      step = 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+      step = 4;
+      charUnits = 2;
+    } else {
+      step = 3;
+    }
+    if (bytes + step > maxBytes) {
+      break;
+    }
+    bytes += step;
+    end = i + charUnits;
+    if (charUnits === 2) {
+      i += 1;
+    }
+  }
+  return text.substring(0, end);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => resolve(), ms);
+  });
+}
+
+function isNonRetryableDownloadError(error: Object): boolean {
+  if (error instanceof OfferChangedError) {
+    return true;
+  }
+  const err = error as BusinessError;
+  if (err !== undefined && err !== null && err.code === noSpaceLeftCode) {
+    return true;
+  }
+  return false;
+}
 
 function draftKeyForDevice(deviceId: string): string {
   return 'active-download-v2-' + deviceId;
@@ -448,17 +519,15 @@ function resolvePartPath(context: common.Context, draft: DownloadDraft): string 
   if (draft.partFilePath !== undefined && draft.partFilePath.length > 0) {
     return draft.partFilePath;
   }
+  // 使用固定短文件名避免超长 UTF-8 文件名叠加 .part 后缀后超出 255 字节文件系统组件限制。
+  const shortId = draft.offer.offerId.substring(0, 12);
   if (draft.targetDirPath !== undefined && draft.targetDirPath.length > 0) {
-    return `${draft.targetDirPath}/.${draft.offer.fileName}.${draft.offer.offerId.substring(0, 8)}.part`;
+    return `${draft.targetDirPath}/.dl-${shortId}.part`;
   }
-  return `${context.filesDir}/download-${draft.deviceId}-${draft.offer.offerId.substring(0, 8)}.part`;
+  return `${context.filesDir}/download-${draft.deviceId}-${shortId}.part`;
 }
 
 function chooseUniqueFinalPath(dirPath: string, fileName: string): string {
-  const direct = `${dirPath}/${fileName}`;
-  if (!fileIo.accessSync(direct)) {
-    return direct;
-  }
   let stem = fileName;
   let extension = '';
   const dotIndex = fileName.lastIndexOf('.');
@@ -466,9 +535,18 @@ function chooseUniqueFinalPath(dirPath: string, fileName: string): string {
     stem = fileName.substring(0, dotIndex);
     extension = fileName.substring(dotIndex);
   }
+  const extBytes = utf8ByteLengthOf(extension);
+  const safeExt = extBytes > 64 ? truncateToUtf8Bytes(extension, 64) : extension;
+  const maxStemBytes = Math.max(1, maxFilenameUtf8Bytes - utf8ByteLengthOf(safeExt));
+  const safeStem = truncateToUtf8Bytes(stem, maxStemBytes);
+  const safeName = `${safeStem}${safeExt}`;
+  const direct = `${dirPath}/${safeName}`;
+  if (!fileIo.accessSync(direct)) {
+    return direct;
+  }
   let candidate = direct;
   for (let i = 1; i <= 999; i++) {
-    candidate = `${dirPath}/${stem} (${i})${extension}`;
+    candidate = `${dirPath}/${safeStem} (${i})${safeExt}`;
     if (!fileIo.accessSync(candidate)) {
       return candidate;
     }
@@ -587,16 +665,43 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
       }
       let chunksSinceFlush = 0;
       while (draft.offset < draft.offer.size && !control.cancelled) {
-        const block = await downloadBlock(pairing, draft.offer, draft.offset);
+        const chunkIndex = Math.floor(draft.offset / draft.offer.chunkSize);
+        let block: ArrayBuffer | undefined = undefined;
+        let lastChunkError: Object | undefined = undefined;
+        for (let attempt = 0; attempt <= downloadRetryDelaysMs.length && !control.cancelled; attempt++) {
+          try {
+            const candidate = await downloadBlock(pairing, draft.offer, draft.offset);
+            if (control.cancelled) {
+              return undefined;
+            }
+            if (draft.offer.chunkSha256 !== undefined && chunkIndex < draft.offer.chunkSha256.length) {
+              const blockHash = await sha256HexOfBuffer(candidate);
+              if (blockHash !== draft.offer.chunkSha256[chunkIndex]) {
+                throw new Error('下载分块 SHA-256 校验失败，正在重试。');
+              }
+            }
+            block = candidate;
+            lastChunkError = undefined;
+            break;
+          } catch (chunkErr) {
+            lastChunkError = chunkErr as Object;
+            if (control.cancelled || isNonRetryableDownloadError(lastChunkError) ||
+              attempt >= downloadRetryDelaysMs.length) {
+              break;
+            }
+            hilog.warn(0x0227, 'HclDownload', 'chunk %{public}d attempt %{public}d failed, retrying: %{public}s',
+              chunkIndex, attempt + 1, String(lastChunkError));
+            await sleepMs(downloadRetryDelaysMs[attempt]);
+          }
+        }
         if (control.cancelled) {
           return undefined;
         }
-        const chunkIndex = Math.floor(draft.offset / draft.offer.chunkSize);
-        if (draft.offer.chunkSha256 !== undefined && chunkIndex < draft.offer.chunkSha256.length) {
-          const blockHash = await sha256HexOfBuffer(block);
-          if (blockHash !== draft.offer.chunkSha256[chunkIndex]) {
-            throw new Error('下载分块 SHA-256 校验失败，请重试继续下载。');
+        if (block === undefined) {
+          if (lastChunkError instanceof Error) {
+            throw lastChunkError;
           }
+          throw new Error(lastChunkError !== undefined ? String(lastChunkError) : '下载分块失败，请重试继续下载。');
         }
         fileIo.lseek(file.fd, draft.offset, fileIo.WhenceType.SEEK_SET);
         const written = await fileIo.write(file.fd, block);

@@ -175,28 +175,67 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        try
         {
-            try
+            var pkg = new DataPackage();
+            pkg.SetText(text);
+            var options = new ClipboardContentOptions
             {
-                var pkg = new DataPackage();
-                pkg.SetText(text);
-                Clipboard.SetContent(pkg);
-                return true;
-            }
-            catch (COMException ex)
+                IsRoamable = false,
+                IsAllowedInHistory = false
+            };
+            if (!Clipboard.SetContentWithOptions(pkg, options))
             {
-                errorReason = $"剪贴板正忙 0x{ex.HResult:X8}";
-                Thread.Sleep(40);
-            }
-            catch (Exception ex)
-            {
-                errorReason = ex.Message;
+                errorReason = "系统剪贴板拒绝写入";
                 return false;
             }
+
+            try
+            {
+                Clipboard.Flush();
+            }
+            catch (Exception)
+            {
+            }
+
+            return true;
+        }
+        catch (COMException ex)
+        {
+            errorReason = $"剪贴板正忙 0x{ex.HResult:X8}";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            errorReason = ex.Message;
+            return false;
+        }
+    }
+
+    private async Task<(bool Copied, string ErrorReason)> TryCopyTextToClipboardAsync(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return (false, "内容为空");
         }
 
-        return false;
+        var lastError = string.Empty;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (TryCopyTextToClipboard(text, out lastError))
+            {
+                return (true, string.Empty);
+            }
+
+            if (!lastError.StartsWith("剪贴板正忙", StringComparison.Ordinal) || attempt == 2)
+            {
+                break;
+            }
+
+            await Task.Delay(40);
+        }
+
+        return (false, lastError);
     }
 
     private void ReloadNetworkInterfaces(string? preferredIp = null)
@@ -1311,10 +1350,20 @@ public sealed partial class MainWindow : Window
         {
             await DiscoveryControlBridge.SetDefaultDeviceAsync(_diagnostics, deviceId);
         }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ShowConnectionNotice("设置失败", BrushOf(0xD9, 0x30, 0x26), "未能保存默认连接设备", ex.Message);
+            }
+        }
         finally
         {
             _discoveryBusy = false;
-            RefreshDiscoveryUi();
+            if (!_isClosingCleanedUp)
+            {
+                RefreshDiscoveryUi();
+            }
         }
     }
 
@@ -1365,6 +1414,13 @@ public sealed partial class MainWindow : Window
         try
         {
             await DiscoveryControlBridge.RevokePairedDeviceAsync(_diagnostics, deviceId);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ShowConnectionNotice("撤销失败", BrushOf(0xD9, 0x30, 0x26), "未能持久化撤销授权", ex.Message);
+            }
         }
         finally
         {
@@ -1454,11 +1510,21 @@ public sealed partial class MainWindow : Window
         {
             await DiscoveryControlBridge.ApprovePairRequestAsync(_diagnostics, pending.RequestId);
         }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ShowConnectionNotice("配对保存失败", BrushOf(0xD9, 0x30, 0x26), "未能完成配对批准", ex.Message);
+            }
+        }
         finally
         {
             _discoveryBusy = false;
-            RefreshDiscoveryUi();
-            RefreshReverseShareUi();
+            if (!_isClosingCleanedUp)
+            {
+                RefreshDiscoveryUi();
+                RefreshReverseShareUi();
+            }
         }
     }
 
@@ -1477,10 +1543,20 @@ public sealed partial class MainWindow : Window
         {
             await DiscoveryControlBridge.RejectPairRequestAsync(_diagnostics, pending.RequestId);
         }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ShowConnectionNotice("操作失败", BrushOf(0xD9, 0x30, 0x26), "未能拒绝配对请求", ex.Message);
+            }
+        }
         finally
         {
             _discoveryBusy = false;
-            RefreshDiscoveryUi();
+            if (!_isClosingCleanedUp)
+            {
+                RefreshDiscoveryUi();
+            }
         }
     }
 
@@ -1556,26 +1632,65 @@ public sealed partial class MainWindow : Window
 
     private async void OnAutoCopyInboundTextToggled(object sender, RoutedEventArgs e)
     {
-        if (_suppressDiscoverySettingsEvents || _discoveryBusy)
+        if (_suppressDiscoverySettingsEvents)
         {
+            return;
+        }
+
+        if (_discoveryBusy)
+        {
+            _suppressDiscoverySettingsEvents = true;
+            try
+            {
+                AutoCopyInboundTextToggleSwitch.IsOn = _connectionPreferences.AutoCopyInboundText;
+            }
+            finally
+            {
+                _suppressDiscoverySettingsEvents = false;
+            }
             return;
         }
 
         var enabled = AutoCopyInboundTextToggleSwitch.IsOn;
         _discoveryBusy = true;
+        var saved = false;
         try
         {
             await DiscoveryControlBridge.UpdateAutoCopyInboundTextAsync(_diagnostics, enabled);
+            saved = true;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                _suppressDiscoverySettingsEvents = true;
+                try
+                {
+                    AutoCopyInboundTextToggleSwitch.IsOn = _connectionPreferences.AutoCopyInboundText;
+                }
+                finally
+                {
+                    _suppressDiscoverySettingsEvents = false;
+                }
+                DiscoverySettingsHintText.Text = $"保存自动复制设置失败：{ex.Message}";
+                DiscoverySettingsHintText.Visibility = Visibility.Visible;
+                ShowConnectionNotice("保存失败", BrushOf(0xD9, 0x30, 0x26), "未能保存剪贴板自动复制设置", ex.Message);
+            }
         }
         finally
         {
             _discoveryBusy = false;
         }
 
+        if (!saved || _isClosingCleanedUp)
+        {
+            return;
+        }
+
         _connectionPreferences = _connectionPreferences with { AutoCopyInboundText = enabled };
         RefreshDiscoverySettingsUi();
         DiscoverySettingsHintText.Text = enabled
-            ? "已开启：收到手机发来的文本与链接时将自动复制到电脑剪贴板。"
+            ? "已开启：收到手机发来的文本与链接时将仅写入本机剪贴板（不同步到云端/历史，会覆盖当前剪贴板内容）。"
             : "已关闭：收到手机发来的文本与链接时不自动写入电脑剪贴板。";
         DiscoverySettingsHintText.Visibility = Visibility.Visible;
     }
@@ -1603,17 +1718,41 @@ public sealed partial class MainWindow : Window
     {
         if (_discoveryBusy)
         {
+            if (!_isClosingCleanedUp)
+            {
+                RefreshDiscoverySettingsUi();
+            }
             return;
         }
 
         _discoveryBusy = true;
+        var saved = false;
         try
         {
             await DiscoveryControlBridge.UpdatePreferencesAsync(_diagnostics, autoScanEnabled, mode);
+            saved = true;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ShowConnectionNotice("保存失败", BrushOf(0xD9, 0x30, 0x26), "未能保存发现与自动连接偏好", ex.Message);
+            }
         }
         finally
         {
             _discoveryBusy = false;
+        }
+
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        if (!saved)
+        {
+            RefreshDiscoverySettingsUi();
+            return;
         }
 
         _connectionPreferences = new ConnectionPreferencesSnapshot(
@@ -2281,6 +2420,8 @@ public sealed partial class MainWindow : Window
         var scale = GetWindowDpiScale(hwnd);
         var targetWidth = (int)Math.Round(logicalWidth * scale);
         var targetHeight = (int)Math.Round(logicalHeight * scale);
+        var minWidth = (int)Math.Round(720 * scale);
+        var minHeight = (int)Math.Round(540 * scale);
         try
         {
             var displayArea = Microsoft.UI.Windowing.DisplayArea
@@ -2292,6 +2433,8 @@ public sealed partial class MainWindow : Window
                 {
                     targetWidth = Math.Min(targetWidth, (int)(workArea.Width * 0.94));
                     targetHeight = Math.Min(targetHeight, (int)(workArea.Height * 0.92));
+                    minWidth = Math.Min(minWidth, (int)(workArea.Width * 0.94));
+                    minHeight = Math.Min(minHeight, (int)(workArea.Height * 0.92));
                 }
             }
         }
@@ -2299,7 +2442,7 @@ public sealed partial class MainWindow : Window
         {
         }
 
-        AppWindow.Resize(new SizeInt32(Math.Max(800, targetWidth), Math.Max(600, targetHeight)));
+        AppWindow.Resize(new SizeInt32(Math.Max(minWidth, targetWidth), Math.Max(minHeight, targetHeight)));
     }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]

@@ -94,7 +94,7 @@
 - **分块摘要重传**：收到 `422 chunk_integrity_check_failed` 时视为可重试错误，进入与网络抖动相同的退避重传路径；其余 `422`（如 `integrity_check_failed`）立即终止并提示用户。
 - **按设备分槽草稿与 409 自愈**：客户端上传草稿按 `active-upload-v2-<deviceId>` 独立分槽存储；在同一设备选择新文件或通过系统分享载入新文件覆盖既有草稿前，自动调用 `DELETE /v1/uploads/{uploadId}` 释放远端任务；若 `POST /v1/uploads` 遇到历史崩溃遗留的 `409 upload_in_progress` 且返回 `activeUploadId`，客户端自动发送一次 `DELETE` 清理孤儿任务并透明重发创建请求。
 - **主动取消与后台脱附前缀哈希**：上传进行中用户可随时点击「取消上传」，客户端立即中止在途等待（100ms 可中断退避）并通知服务端清理；服务端跨重启续传时的已落盘前缀哈希重建在后台独立任务（`PrimingHashTask`）中解耦执行，避免单块 HTTP 超时导致慢盘大文件反复归零重算。
-- **尽力持久化授权与边缘采样快速续传**：`ohos.permission.FILE_ACCESS_PERSIST` 为 HarmonyOS `system_basic` 受限 ACL 权限，普通用户态签名应用不在 `module.json5` 中声明该权限，因此客户端对 `fileShare.persistPermission` 按尽力而为（best-effort）方式尝试；进程重启后当持久授权不可用而需用户重新点选原文件时，客户端结合文件名、字节长度、`mtime` 与首尾各 64 KiB 的 `sampleSha256` 快速核验原文件一致性，免去对数 GiB 文件重复阻塞计算整文件哈希（采样不匹配时自动回退全量 SHA-256 核验）。
+- **持久化授权与边缘采样快速续传**：自 HarmonyOS API 12 起 `ohos.permission.FILE_ACCESS_PERSIST` 已调整为 `normal`（`system_grant`）普通权限；客户端已在 `module.json5` 中声明该权限并对 `fileShare.persistPermission` / `activatePermission` 做日志化调用。对于未授权、系统撤销或不支持持久化授权的 URI，在进程重启续传需用户重选原文件时，客户端平滑回退至结合文件名、字节长度、`mtime` 与首尾各 64 KiB 的 `sampleSha256` 快速核验原文件一致性，免去对数 GiB 文件重复阻塞计算整文件哈希（采样不匹配时自动回退全量 SHA-256 核验）。
 
 ---
 
@@ -109,7 +109,7 @@
 
 对每个镜像重新构造 `UploadStore`（触发 `Recover()`），检查三条不变式：收件箱中的文件必须与原始负载逐字节相同；`receiving` 任务的 `data.part` 长度必须等于 `committedOffset` 且前缀逐字节一致；客户端已收到持久确认的偏移在恢复后不得丢失、回退或变为 `failed`。
 
-复现命令：`HongChuangLink.Probe --crash-enumerate [--json <out.json>]`。正常实现必须 0 违例；人为引入“去掉数据刷盘 / 先写元数据后写数据 / 元数据原地覆写”三种变异时必须检出违例，该断言同时纳入自动化测试套件。实测数据见 [docs/benchmarks/p2-e1-e3.md](../docs/benchmarks/p2-e1-e3.md)。
+复现命令：`HongChuangLink.Probe --crash-enumerate [--json <out.json>]`。正常实现必须 0 违例；人为引入“去掉数据刷盘 / 先写元数据后写数据 / 元数据原地覆写”三种变异类别时均须检出违例，该断言同时纳入自动化测试套件。实测数据见 [docs/benchmarks/e1-e11-full-report.md](../docs/benchmarks/e1-e11-full-report.md)（注：当前枚举器覆盖 4 类典型屏障重排与 4 KiB 撕裂快照模式，且 `interval=8` 下 `2.01 MiB` 样本未跨越 8 块检查点边界）。
 
 ---
 

@@ -675,7 +675,7 @@
                             <StackPanel Spacing="14">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="消息与剪贴板协同" FontWeight="SemiBold" />
-                                    <TextBlock Text="控制收到鸿蒙手机发来的文本与链接消息时是否自动写入电脑系统剪贴板；改动会立即保存。"
+                                    <TextBlock Text="控制收到鸿蒙手机发来的文本与链接消息时是否自动写入本机剪贴板（默认关闭，不写入云同步或剪贴板历史；开启后将自动覆盖当前剪贴板且可能包含验证码等明文）；改动会立即保存。"
                                                FontSize="12"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />

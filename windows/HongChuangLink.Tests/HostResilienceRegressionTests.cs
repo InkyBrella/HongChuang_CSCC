@@ -116,20 +116,31 @@ public sealed class HostResilienceRegressionTests
             var reloaded = new MessageStore(root);
             Assert.Contains(reloaded.GetMessages(deviceId: "dev-a"), m => m.RequestId == "req-fail-0001");
 
-            // Device-filter test: dev-b floods 210 messages; dev-a's earlier messages must still be queryable (up to store cap).
+            // Device isolation & undelivered-outbound protection test using DEFAULT retention cap (200 per device):
+            // dev-b floods 210 messages; dev-a's earlier message AND undelivered PC->phone messages on BOTH devices must survive!
             var filterDir = CreateTempDir("hcl-h7-filter-");
             try
             {
-                var filterStore = new MessageStore(filterDir, maxRetainedMessages: 260);
+                var filterStore = new MessageStore(filterDir);
                 filterStore.ReceiveFromDevice("dev-a", "手机A", "req-a-0001", "text", "a", "hello from A");
+                var undeliveredA = filterStore.CreateOutboundToDevice("dev-a", "手机A", "pending for A", deliveredImmediately: false);
+                var undeliveredB = filterStore.CreateOutboundToDevice("dev-b", "手机B", "pending for B", deliveredImmediately: false);
                 for (var i = 0; i < 210; i++)
                 {
                     filterStore.ReceiveFromDevice("dev-b", "手机B", $"req-b-{i:D4}", "text", "b", $"flood {i}");
                 }
 
                 var devAMessages = filterStore.GetMessages(direction: null, limit: 50, deviceId: "dev-a");
-                Assert.Single(devAMessages);
-                Assert.Equal("hello from A", devAMessages[0].Content);
+                Assert.Equal(2, devAMessages.Count);
+                Assert.Contains(devAMessages, m => m.Content == "hello from A");
+                Assert.Contains(devAMessages, m => m.MessageId == undeliveredA.MessageId && !m.DeliveredToPeer);
+
+                var devBMessages = filterStore.GetMessages(direction: null, limit: 250, deviceId: "dev-b");
+                Assert.Equal(201, devBMessages.Count); // 200 delivered/inbound cap + 1 exempted undelivered outbound
+                Assert.Contains(devBMessages, m => m.MessageId == undeliveredB.MessageId && !m.DeliveredToPeer);
+                var undeliveredAll = filterStore.ListUndeliveredOutbound();
+                Assert.Contains(undeliveredAll, m => m.MessageId == undeliveredA.MessageId);
+                Assert.Contains(undeliveredAll, m => m.MessageId == undeliveredB.MessageId);
             }
             finally
             {

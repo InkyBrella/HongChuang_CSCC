@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace HongChuangLink.Host;
 
 /// <summary>
-/// 崩溃状态穷举验证结果报告，记录检查的磁盘崩溃快照总数、违反一致性不变式的次数及详细违规诊断条目。
+/// 代表性持久化屏障崩溃快照枚举验证结果报告，记录检查的磁盘崩溃快照总数、违反一致性不变式的次数及详细违规诊断条目。
 /// </summary>
 public sealed record CrashEnumerationReport(int TotalStatesChecked, int ViolationCount, IReadOnlyList<string> Violations);
 
@@ -502,7 +502,7 @@ public sealed class SimulatedCrashFileSystem : IStorageFileSystem
 }
 
 /// <summary>
-/// 上传存储引擎崩溃一致性状态穷举验证器。
+/// 上传存储引擎持久化屏障崩溃一致性快照枚举验证器（覆盖 4 类典型重排/撕裂快照模式，非任意扇区级全空间穷举）。
 /// 驱动上传工作负载并对底层 SimulatedCrashFileSystem 捕获的每一个持久化屏障边界崩溃快照执行三级验证：
 /// 1. 原始磁盘快照不变式检查（meta.json 声明的 committedOffset 不得超前于磁盘真实有效数据）；
 /// 2. 挂载新 UploadStore 执行崩溃恢复，验证已获持久化确认的偏移永不回退、已完成文件必存在于收件箱且字节精确匹配、接收中文件必与已提交前缀一致；

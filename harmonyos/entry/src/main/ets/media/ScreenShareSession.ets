@@ -694,6 +694,10 @@ export class ScreenShareSessionManager {
     if (typeof stats.encodedFrames === 'number') {
       this.encodedFrames = stats.encodedFrames;
     }
+    if (this.phase === 'streaming') {
+      const action = this.congestion.evaluate(Date.now());
+      this.applyDegradation(action);
+    }
     const captureState: string = typeof stats.captureState === 'string' ? stats.captureState : '';
     if ((captureState === 'STARTED' || captureState === 'streaming') && this.phase === 'awaitingConsent') {
       this.emitPendingStartFrameIfNeeded();
