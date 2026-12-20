@@ -222,7 +222,8 @@ public sealed class UploadStore : IDisposable
             };
             var directory = UploadDirectory(uploadId);
             _fileSystem.CreateDirectory(directory);
-            using (var data = _fileSystem.OpenOrCreateDataStream(Path.Combine(directory, DataFile), size.Value))
+            // 创建空 data.part 占位并立即刷盘；真实 PreallocationSize 推迟至 PutChunkAsync 保持句柄长开时施加，避免 0 字节关句柄导致 NTFS 立即回收预分配簇。
+            using (var data = _fileSystem.OpenOrCreateDataStream(Path.Combine(directory, DataFile), 0))
             {
                 await data.FlushToDiskAsync(cancellationToken);
             }

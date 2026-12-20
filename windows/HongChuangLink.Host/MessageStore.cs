@@ -253,10 +253,7 @@ public sealed class MessageStore
             var candidate = new List<StoredMessageRecord>(_messages.Count + 1);
             candidate.AddRange(_messages);
             candidate.Add(record);
-            while (candidate.Count > _maxRetainedMessages)
-            {
-                candidate.RemoveAt(0);
-            }
+            candidate = TrimCandidatePerDevice(candidate, _maxRetainedMessages);
 
             PersistCandidateLocked(candidate);
             _messages.Clear();
@@ -267,6 +264,46 @@ public sealed class MessageStore
         RaiseMessageReceived(record);
         RaiseChanged();
         return (record, false);
+    }
+
+    /// <summary>Upper bound for per-device undelivered outbound messages exempted from normal FIFO trimming.</summary>
+    public const int MaxUndeliveredOutboundPerDevice = 200;
+
+    private static List<StoredMessageRecord> TrimCandidatePerDevice(List<StoredMessageRecord> source, int maxPerDevice)
+    {
+        var countsByDevice = new Dictionary<string, int>(StringComparer.Ordinal);
+        var undeliveredByDevice = new Dictionary<string, int>(StringComparer.Ordinal);
+        var kept = new List<StoredMessageRecord>(source.Count);
+
+        // 从最新消息向最旧倒序扫描：按设备独立计算留存配额，且尚未送达手机的 pc_to_phone 消息不参与常规 FIFO 淘汰
+        // （另设独立上限防止无限增长），避免单设备刷屏冲掉其他设备历史或永久丢失离线外发消息。
+        for (var i = source.Count - 1; i >= 0; i--)
+        {
+            var item = source[i];
+            var isUndeliveredOutbound = item.Direction == DirectionPcToPhone && !item.DeliveredToPeer;
+            if (isUndeliveredOutbound)
+            {
+                undeliveredByDevice.TryGetValue(item.DeviceId, out var undeliveredCount);
+                if (undeliveredCount < MaxUndeliveredOutboundPerDevice)
+                {
+                    undeliveredByDevice[item.DeviceId] = undeliveredCount + 1;
+                    kept.Add(item);
+                }
+
+                // 严格硬上限 MaxUndeliveredOutboundPerDevice，超出部分直接丢弃，绝不落入常规配额挤占已送达历史。
+                continue;
+            }
+
+            countsByDevice.TryGetValue(item.DeviceId, out var deviceCount);
+            if (deviceCount < maxPerDevice)
+            {
+                countsByDevice[item.DeviceId] = deviceCount + 1;
+                kept.Add(item);
+            }
+        }
+
+        kept.Reverse();
+        return kept;
     }
 
     /// <summary>
@@ -319,10 +356,7 @@ public sealed class MessageStore
             var candidate = new List<StoredMessageRecord>(_messages.Count + 1);
             candidate.AddRange(_messages);
             candidate.Add(record);
-            while (candidate.Count > _maxRetainedMessages)
-            {
-                candidate.RemoveAt(0);
-            }
+            candidate = TrimCandidatePerDevice(candidate, _maxRetainedMessages);
 
             PersistCandidateLocked(candidate);
             _messages.Clear();
@@ -378,7 +412,7 @@ public sealed class MessageStore
     public IReadOnlyList<StoredMessageRecord> GetMessages(string? direction = null, int limit = 100,
         string? deviceId = null)
     {
-        var effectiveLimit = Math.Clamp(limit, 1, DefaultMaxRetainedMessages);
+        var effectiveLimit = Math.Clamp(limit, 1, Math.Max(DefaultMaxRetainedMessages, _maxRetainedMessages) + MaxUndeliveredOutboundPerDevice);
         lock (_gate)
         {
             IEnumerable<StoredMessageRecord> query = _messages;
@@ -546,10 +580,9 @@ public sealed class MessageStore
                 _messages.Add(record);
             }
 
-            while (_messages.Count > _maxRetainedMessages)
-            {
-                _messages.RemoveAt(0);
-            }
+            var trimmed = TrimCandidatePerDevice(_messages, _maxRetainedMessages);
+            _messages.Clear();
+            _messages.AddRange(trimmed);
 
             foreach (var record in _messages)
             {
