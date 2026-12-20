@@ -164,9 +164,10 @@ public sealed class PhysicalStorageFileSystem : IStorageFileSystem
 
     public IStorageWriteStream OpenOrCreateDataStream(string path, long preallocationSize = 0)
     {
-        // 数据流有意采用页缓存异步写入而非逐块 WriteThrough，由上层按批处理间隔调用 FlushToDiskAsync 集中刷盘以兼顾吞吐与崩溃一致性；
-        // 首次创建时尝试按总长度预分配磁盘空间，若底层文件系统不支持预分配则平滑回退至普通 OpenOrCreate。
-        if (!File.Exists(path) && preallocationSize > 0)
+        // 数据流有意采用页缓存异步写入而非逐块 WriteThrough，由上层按批处理间隔调用 FlushToDiskAsync 集中刷盘以兼顾吞吐与崩溃一致性。
+        // 1) 新建文件：使用 FileMode.CreateNew + PreallocationSize 原子创建（绝不截断已有数据）；
+        // 2) 已存在的 0 字节占位文件：先以独占 FileShare.None 打开确认长度确实为 0，再通过 Windows SetFileInformationByHandle(FileAllocationInfo) 预分配，零 TOCTOU 截断风险。
+        if (preallocationSize > 0)
         {
             try
             {
@@ -181,14 +182,60 @@ public sealed class PhysicalStorageFileSystem : IStorageFileSystem
                 };
                 return new StorageWriteStream(new FileStream(path, options));
             }
-            catch (Exception error) when (error is IOException or ArgumentOutOfRangeException or NotSupportedException
-                                           or UnauthorizedAccessException)
+            catch (IOException)
             {
+                // 文件已存在或其他 I/O 竞争：继续走独占 OpenOrCreate 分支，绝不使用 FileMode.Create 覆写。
+            }
+            catch (Exception error) when (error is ArgumentOutOfRangeException or NotSupportedException
+                                           or UnauthorizedAccessException or ArgumentException)
+            {
+                System.Diagnostics.Trace.TraceWarning(
+                    $"Upload data stream preallocation failed for '{path}' ({preallocationSize} bytes): {error.Message}");
             }
         }
 
-        return new StorageWriteStream(new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite,
-            FileShare.None, 65536, FileOptions.Asynchronous));
+        var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+            FileShare.None, 65536, FileOptions.Asynchronous);
+        if (preallocationSize > 0 && OperatingSystem.IsWindows() && stream.Length == 0)
+        {
+            TryPreallocateWindowsAllocation(stream.SafeFileHandle, preallocationSize, path);
+        }
+
+        return new StorageWriteStream(stream);
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FileAllocationInfo
+    {
+        public long AllocationSize;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(
+        Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+        int fileInformationClass,
+        ref FileAllocationInfo fileInformation,
+        uint dwBufferSize);
+
+    private static void TryPreallocateWindowsAllocation(
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle, long preallocationSize, string path)
+    {
+        try
+        {
+            // FileAllocationInfo == 5：仅扩展 NTFS 物理分配簇，不改变逻辑 EOF。
+            var info = new FileAllocationInfo { AllocationSize = preallocationSize };
+            if (!SetFileInformationByHandle(handle, 5, ref info, (uint)System.Runtime.InteropServices.Marshal.SizeOf<FileAllocationInfo>()))
+            {
+                var win32Error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                System.Diagnostics.Trace.TraceWarning(
+                    $"Windows allocation hint failed for '{path}' ({preallocationSize} bytes), Win32 error {win32Error}.");
+            }
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.TraceWarning(
+                $"Windows allocation hint threw for '{path}' ({preallocationSize} bytes): {error.Message}");
+        }
     }
 
     public Stream OpenReadStream(string path) =>

@@ -382,8 +382,16 @@ public sealed partial class MainWindow
             }
         }
 
-        _diagnostics.ClearStoredMessages();
-        OutboundMessageStatusText.Text = "已清空全部文本与链接消息记录。";
+        try
+        {
+            _diagnostics.ClearStoredMessages();
+            OutboundMessageStatusText.Text = "已清空全部文本与链接消息记录。";
+        }
+        catch (Exception ex)
+        {
+            OutboundMessageStatusText.Text = $"清空消息失败：{ex.Message}";
+            ShowConnectionNotice("操作失败", BrushOf(0xD9, 0x30, 0x26), "未能清空消息记录", ex.Message);
+        }
         RefreshMessagesUi();
     }
 
@@ -414,32 +422,53 @@ public sealed partial class MainWindow
             return;
         }
 
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(async () =>
         {
             if (_isClosingCleanedUp)
             {
                 return;
             }
 
-            RefreshMessagesUi();
-            var isLink = string.Equals(record.Kind, MessageStore.KindLink, StringComparison.Ordinal);
-            var kindText = isLink ? "链接" : "文本";
-            var copied = _diagnostics.AutoCopyInboundText &&
-                         !string.IsNullOrEmpty(record.Content) &&
-                         TryCopyTextToClipboard(record.Content, out _);
-            if (copied)
+            try
             {
-                OutboundMessageStatusText.Text = $"已自动复制来自 {record.DeviceName} 的{kindText}到电脑剪贴板。";
-            }
+                RefreshMessagesUi();
+                var isLink = string.Equals(record.Kind, MessageStore.KindLink, StringComparison.Ordinal);
+                var kindText = isLink ? "链接" : "文本";
+                var copied = false;
+                var copyError = string.Empty;
+                if (_diagnostics.AutoCopyInboundText && !string.IsNullOrEmpty(record.Content))
+                {
+                    (copied, copyError) = await TryCopyTextToClipboardAsync(record.Content);
+                }
 
-            var preview = CompactMessagePreview(record.Content, 72);
-            ShowConnectionNotice(
-                isLink ? "新链接" : "新文本",
-                BrushOf(0x0A, 0x59, 0xF7),
-                copied
-                    ? $"收到来自 {record.DeviceName} 的{kindText}（已复制到剪贴板）"
-                    : $"收到来自 {record.DeviceName} 的{kindText}",
-                preview);
+                if (_isClosingCleanedUp)
+                {
+                    return;
+                }
+
+                if (copied)
+                {
+                    OutboundMessageStatusText.Text = $"已自动复制来自 {record.DeviceName} 的{kindText}到本机剪贴板。";
+                }
+                else if (!string.IsNullOrEmpty(copyError))
+                {
+                    OutboundMessageStatusText.Text = $"收到来自 {record.DeviceName} 的{kindText}，但自动复制失败：{copyError}";
+                }
+
+                var preview = CompactMessagePreview(record.Content, 72);
+                ShowConnectionNotice(
+                    isLink ? "新链接" : "新文本",
+                    BrushOf(0x0A, 0x59, 0xF7),
+                    copied
+                        ? $"收到来自 {record.DeviceName} 的{kindText}（已复制到本机剪贴板）"
+                        : !string.IsNullOrEmpty(copyError)
+                            ? $"收到来自 {record.DeviceName} 的{kindText}（自动复制失败：{copyError}）"
+                            : $"收到来自 {record.DeviceName} 的{kindText}",
+                    preview);
+            }
+            catch (Exception)
+            {
+            }
         });
     }
 
