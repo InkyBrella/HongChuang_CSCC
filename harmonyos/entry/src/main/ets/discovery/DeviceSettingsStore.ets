@@ -51,6 +51,7 @@ let cachedAutoSendClipboardLoaded: boolean = false;
 let cachedLastPasteboardChangeCount: number = -1;
 let cachedLastPasteboardCountLoaded: boolean = false;
 let lastSelfWrittenPasteboardText: string = '';
+let lastSelfWrittenPasteboardCount: number = -1;
 let cachedClientInstanceId: string = '';
 let cachedAutoCopyForegroundText: boolean = false;
 let cachedAutoCopyLoaded: boolean = false;
@@ -230,6 +231,7 @@ export async function saveLastPasteboardChangeCount(context: common.Context, cha
 export function recordSelfWrittenPasteboard(context: common.Context | undefined, changeCount: number,
   content: string): void {
   lastSelfWrittenPasteboardText = content;
+  lastSelfWrittenPasteboardCount = changeCount;
   if (changeCount >= 0) {
     cachedLastPasteboardChangeCount = changeCount;
     cachedLastPasteboardCountLoaded = true;
@@ -240,7 +242,20 @@ export function recordSelfWrittenPasteboard(context: common.Context | undefined,
   }
 }
 
-export function peekLastSelfWrittenPasteboardText(): string {
+export function peekLastSelfWrittenPasteboardText(currentChangeCount: number = -1): string {
+  // 当剪贴板版本号已前进且与本应用上次写入不一致时，或此前写入时未能获取版本号（-1），均清除旧抑制值。
+  if (lastSelfWrittenPasteboardText.length > 0 &&
+    (lastSelfWrittenPasteboardCount < 0 ||
+      (currentChangeCount >= 0 && currentChangeCount !== lastSelfWrittenPasteboardCount))) {
+    const suppressed = lastSelfWrittenPasteboardText;
+    if (lastSelfWrittenPasteboardCount < 0) {
+      lastSelfWrittenPasteboardText = '';
+      lastSelfWrittenPasteboardCount = -1;
+      return suppressed;
+    }
+    lastSelfWrittenPasteboardText = '';
+    lastSelfWrittenPasteboardCount = -1;
+  }
   return lastSelfWrittenPasteboardText;
 }
 

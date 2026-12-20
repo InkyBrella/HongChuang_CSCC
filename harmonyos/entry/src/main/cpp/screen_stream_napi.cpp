@@ -50,7 +50,8 @@ constexpr int32_t DEFAULT_WIDTH = 720;
 constexpr int32_t DEFAULT_HEIGHT = 1280;
 constexpr double DEFAULT_FPS = 30.0;
 constexpr int64_t DEFAULT_BITRATE = 4000000;
-constexpr int32_t KEY_FRAME_INTERVAL_MS = 5000;
+constexpr int32_t KEY_FRAME_INTERVAL_MS = 2000;
+constexpr int32_t STATIC_FRAME_REPEAT_AFTER_MS = 250;
 constexpr int32_t QP_MAX_LIMIT = 51;
 
 constexpr int32_t ERR_ALREADY_RUNNING = -1;
@@ -676,43 +677,101 @@ int32_t DoStartCapture(int32_t width, int32_t height, double fps, int64_t bitrat
         g_tsvcSupported = tsvcSupported;
     }
 
-    OH_AVCodec* encoder = OH_VideoEncoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
-    if (encoder == nullptr) {
+    auto createAndBindEncoder = [&]() -> int32_t {
+        OH_AVCodec* enc = OH_VideoEncoder_CreateByMime(OH_AVCODEC_MIMETYPE_VIDEO_AVC);
+        if (enc == nullptr) {
+            return ERR_ENCODER_CREATE;
+        }
+        g_encoder = enc;
+        OH_AVCodecCallback callback;
+        callback.onError = OnEncoderError;
+        callback.onStreamChanged = OnEncoderStreamChanged;
+        callback.onNeedInputBuffer = OnEncoderNeedInputBuffer;
+        callback.onNewOutputBuffer = OnEncoderNewOutputBuffer;
+        if (OH_VideoEncoder_RegisterCallback(enc, callback, genUserData) != AV_ERR_OK) {
+            return ERR_ENCODER_REGISTER_CALLBACK;
+        }
+        if (OH_VideoEncoder_RegisterParameterCallback(enc, OnNeedInputParameter, genUserData) != AV_ERR_OK) {
+            return ERR_ENCODER_REGISTER_PARAMETER_CALLBACK;
+        }
+        return 0;
+    };
+    int32_t initErr = createAndBindEncoder();
+    if (initErr == ERR_ENCODER_CREATE) {
         return FailStart(ERR_ENCODER_CREATE, "encoder_create_failed");
     }
-    g_encoder = encoder;
-    OH_AVCodecCallback callback;
-    callback.onError = OnEncoderError;
-    callback.onStreamChanged = OnEncoderStreamChanged;
-    callback.onNeedInputBuffer = OnEncoderNeedInputBuffer;
-    callback.onNewOutputBuffer = OnEncoderNewOutputBuffer;
-    if (OH_VideoEncoder_RegisterCallback(encoder, callback, genUserData) != AV_ERR_OK) {
+    if (initErr == ERR_ENCODER_REGISTER_CALLBACK) {
         return FailStart(ERR_ENCODER_REGISTER_CALLBACK, "encoder_register_callback_failed");
     }
-    if (OH_VideoEncoder_RegisterParameterCallback(encoder, OnNeedInputParameter, genUserData) != AV_ERR_OK) {
+    if (initErr == ERR_ENCODER_REGISTER_PARAMETER_CALLBACK) {
         return FailStart(ERR_ENCODER_REGISTER_PARAMETER_CALLBACK, "encoder_register_parameter_callback_failed");
     }
-    OH_AVFormat* format = OH_AVFormat_Create();
+    OH_AVCodec* encoder = g_encoder;
+    auto buildFormat = [&](bool includeRepeatKeys) -> OH_AVFormat* {
+        OH_AVFormat* fmt = OH_AVFormat_Create();
+        if (fmt == nullptr) {
+            return nullptr;
+        }
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_WIDTH, alignedWidth);
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_HEIGHT, alignedHeight);
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_SURFACE_FORMAT);
+        OH_AVFormat_SetDoubleValue(fmt, OH_MD_KEY_FRAME_RATE, targetFps);
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODE_BITRATE_MODE, BITRATE_MODE_VBR);
+        OH_AVFormat_SetLongValue(fmt, OH_MD_KEY_BITRATE, targetBitrate);
+        OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_I_FRAME_INTERVAL, KEY_FRAME_INTERVAL_MS);
+        if (tsvcSupported) {
+            OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODER_ENABLE_TEMPORAL_SCALABILITY, 1);
+            OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_SIZE, 2);
+            OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_REFERENCE_MODE,
+                UNIFORMLY_SCALED_REFERENCE);
+        }
+#ifdef OH_MD_KEY_VIDEO_ENCODER_REPEAT_PREVIOUS_FRAME_AFTER
+        if (includeRepeatKeys) {
+            // H14 静止画面恢复：超过 250ms 无新帧时重复编码上一帧，便于周期性 IDR 与丢帧恢复。
+            OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODER_REPEAT_PREVIOUS_FRAME_AFTER,
+                STATIC_FRAME_REPEAT_AFTER_MS);
+#ifdef OH_MD_KEY_VIDEO_ENCODER_REPEAT_PREVIOUS_MAX_COUNT
+            OH_AVFormat_SetIntValue(fmt, OH_MD_KEY_VIDEO_ENCODER_REPEAT_PREVIOUS_MAX_COUNT, -1);
+#endif
+        }
+#else
+        (void)includeRepeatKeys;
+#endif
+        return fmt;
+    };
+    OH_AVFormat* format = buildFormat(true);
     if (format == nullptr) {
         return FailStart(ERR_FORMAT_CREATE, "format_create_failed");
     }
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, alignedWidth);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, alignedHeight);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_SURFACE_FORMAT);
-    OH_AVFormat_SetDoubleValue(format, OH_MD_KEY_FRAME_RATE, targetFps);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENCODE_BITRATE_MODE, BITRATE_MODE_VBR);
-    OH_AVFormat_SetLongValue(format, OH_MD_KEY_BITRATE, targetBitrate);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_I_FRAME_INTERVAL, KEY_FRAME_INTERVAL_MS);
-    bool tsvcActive = false;
-    if (tsvcSupported) {
-        OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENCODER_ENABLE_TEMPORAL_SCALABILITY, 1);
-        OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_SIZE, 2);
-        OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENCODER_TEMPORAL_GOP_REFERENCE_MODE,
-            UNIFORMLY_SCALED_REFERENCE);
-        tsvcActive = true;
-    }
+    bool tsvcActive = tsvcSupported;
     OH_AVErrCode configureResult = OH_VideoEncoder_Configure(encoder, format);
     OH_AVFormat_Destroy(format);
+#ifdef OH_MD_KEY_VIDEO_ENCODER_REPEAT_PREVIOUS_FRAME_AFTER
+    if (configureResult != AV_ERR_OK) {
+        // AVCodec 失败后实例可能离开 Initialized 态：销毁并重建全新编码器实例后再以基础配置重试一次。
+        OH_LOG_WARN(LOG_APP, "Configure with repeat-previous-frame failed (%{public}d), recreating encoder without it",
+            static_cast<int>(configureResult));
+        OH_VideoEncoder_Destroy(encoder);
+        g_encoder = nullptr;
+        int32_t retryInitErr = createAndBindEncoder();
+        if (retryInitErr == ERR_ENCODER_CREATE) {
+            return FailStart(ERR_ENCODER_CREATE, "encoder_create_failed");
+        }
+        if (retryInitErr == ERR_ENCODER_REGISTER_CALLBACK) {
+            return FailStart(ERR_ENCODER_REGISTER_CALLBACK, "encoder_register_callback_failed");
+        }
+        if (retryInitErr == ERR_ENCODER_REGISTER_PARAMETER_CALLBACK) {
+            return FailStart(ERR_ENCODER_REGISTER_PARAMETER_CALLBACK, "encoder_register_parameter_callback_failed");
+        }
+        encoder = g_encoder;
+        OH_AVFormat* fallbackFormat = buildFormat(false);
+        if (fallbackFormat == nullptr) {
+            return FailStart(ERR_FORMAT_CREATE, "format_create_failed");
+        }
+        configureResult = OH_VideoEncoder_Configure(encoder, fallbackFormat);
+        OH_AVFormat_Destroy(fallbackFormat);
+    }
+#endif
     if (configureResult != AV_ERR_OK) {
         return FailStart(ERR_ENCODER_CONFIGURE, "encoder_configure_failed");
     }
