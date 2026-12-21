@@ -12,7 +12,7 @@
 
 1. **建立严谨的系统 I/O 读写放大账本（I/O Amplification Ledger）**：定量对比移动操作系统文件下载中“沙箱暂存 + 整文件重读校验 + 跨目录拷贝”与本项目“同目录隐藏 `.part` 直写 + 单遍内存增量哈希 + 同文件系统原子 `rename`”的真实物理读写字节数差异。
 2. **理解无锁位置随机读取（`RandomAccess.ReadAsync` / `pread`）的并发伸缩性**：分析为什么传统的 `FileStream.Seek + Read` 需要互斥锁保护共享文件偏移指针，而基于引用计数 `SafeFileHandle` 与显式偏移量的 `RandomAccess.ReadAsync` 可实现真正的多线程无锁并发分块读取。
-3. **亲手复现并攻克实时流媒体中的排队缓冲膨胀（Bufferbloat）**：经由独立于发送协程的全双工环回 TCP 瓶颈代理 `LoopbackBottleneckProxy`（`2000 kbps` 虚拟线路序列化时钟 + `15 ms` 单向传播延迟）推送实测约 `3.496 Mbps` 的 30fps 视频帧流，对比**无流控（`withoutAckWindow`）**、**仅本地队列丢帧（`queueDropOnly`）**、**纯 ACK 窗口无丢帧（`ackWindowOnly`）**与**开启接收端 ACK 窗口 + TSVC（`withAckWindow`）**四组消融实验，直接检验窗口背压与增强层主动减载各自的独立贡献及帧率代价。
+3. **亲手复现并攻克实时流媒体中的排队缓冲膨胀（Bufferbloat）**：经由独立于发送协程的全双工环回 TCP 瓶颈代理 `LoopbackBottleneckProxy`（`2000 kbps` 虚拟线路序列化时钟 + `15 ms` 单向传播延迟）推送实测约 `3.496 Mbps` 的 30fps 视频帧流，对比**无流控**（`withoutAckWindow`）、**仅本地队列丢帧**（`queueDropOnly`）、**纯 ACK 窗口无丢帧**（`ackWindowOnly`）与**开启接收端 ACK 窗口 + TSVC**（`withAckWindow`）四组消融实验，直接检验窗口背压与增强层主动减载各自的独立贡献及帧率代价。
 4. **掌握多平面共享信道时的跨流调度**：验证当实时投屏（媒体平面）与大文件传输（数据平面）并发运行时，跨平面令牌桶（`TransferTrafficLimiter`）如何精准将批量吞吐整形至配置上限（实测约 `76.2 Mbps` 对应 `8 MiB/s` 配置下的突发与稳态约束），防止大文件突发占满真实无线空口。
 
 ---
@@ -110,7 +110,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
      ```
      定量绘制“窗口大小 `W` ↔ 峰值在途帧数 ↔ P95 延迟 ↔ 丢帧率 / 有效帧率”的权衡曲线（同时对照 `ackWindowOnly` 与 `withAckWindow`）。
    - **Linux 内核队列进阶选做（需 `root` / `CAP_NET_ADMIN`）**：可尝试在环回网卡临时挂载 `sudo tc qdisc add dev lo root tbf rate 2mbit burst 32kbit latency 400ms`（实验后务必执行 `sudo tc qdisc del dev lo root` 清理），在源码 `windows/HongChuangLink.Probe/BenchmarkSuiteRunner.cs`（`const int bottleneckKbps = 2000;`，非命令行参数）处将其临时改为 `0` 以旁路独立 TCP 瓶颈代理，从而直接观察真实 Linux 内核 TCP 队列膨胀。
-3. **真机进阶选做（15 分）**：在配对完成的 HarmonyOS NEXT 真机上进入「共享屏幕」页，打开底部的**「毫秒级电子秒表（供 240fps 慢动作玻璃到玻璃测延）」**开关并发起投屏；用另一部手机开启 240fps 慢动作模式同框拍下手机屏幕秒表读数 $T_{\text{phone}}$ 与电脑投屏窗口秒表读数 $T_{\text{pc}}$。由于电脑端显示画面必然滞后于手机原生屏幕（$T_{\text{phone}} \ge T_{\text{pc}}$，且手机内置秒表按 `16 ms` 周期刷新并在 `100000 ms` 处回绕），连续随机抽帧 10 次计算物理端到端延迟：
+3. **真机进阶选做（15 分）**：在配对完成的 HarmonyOS NEXT 真机上进入「共享屏幕」页，打开底部的「**毫秒级电子秒表**（供 240fps 慢动作玻璃到玻璃测延）」开关并发起投屏；用另一部手机开启 240fps 慢动作模式同框拍下手机屏幕秒表读数 $T_{\text{phone}}$ 与电脑投屏窗口秒表读数 $T_{\text{pc}}$。由于电脑端显示画面必然滞后于手机原生屏幕（$T_{\text{phone}} \ge T_{\text{pc}}$，且手机内置秒表按 `16 ms` 周期刷新并在 `100000 ms` 处回绕），连续随机抽帧 10 次计算物理端到端延迟：
    $$\Delta T = (T_{\text{phone}} - T_{\text{pc}} + 100000) \bmod 100000$$
    统计中位数与范围，并与桌面端 HUD（`Ctrl+Shift+D`）显示的分跳耗时之和进行对照分析。
 

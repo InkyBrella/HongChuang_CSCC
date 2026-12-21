@@ -33,7 +33,7 @@
 | **ToDesk / 向日葵（鸿蒙版）** | 支持 | 支持 | 支持远程桌面 | **否**（依赖账号体系与公网信令/中转服务器） | 是 | 闭源商业远程控制软件 |
 | **LocalSend / KDE Connect** | 主流开源跨平台工具，**尚未官方覆盖 HarmonyOS NEXT 原生端投屏与硬件密钥架构** | 支持基础传输 | LocalSend 不支持投屏 | 是 | 是 | 开源（MIT / GPL），但 2025–2026 年仍暴露多项局域网信任、路径遍历与未认证解绑高危 CVE（见下表） |
 | **基于 `hdc` 的投屏工具** | 支持任意电脑 | 仅调试命令拷文件 | 支持 | 是 | **否（强依赖开发者模式与调试授权，高权限攻击面大）** | 部分开源，无应用层带外配对与设备级鉴权 |
-| **鸿窗互联（本项目）** | **原生支持**（HarmonyOS NEXT API 24/26 ↔ Windows 11） | **支持（最大 8 GiB，写透屏障 + 崩溃状态枚举 0 违例 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
+| **鸿窗互联（本项目）** | **原生支持**（HarmonyOS NEXT API 24/26 ↔ Windows 11） | **支持（最大 8 GiB，写透屏障 + 崩溃快照检验 0 违例 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
 
 > [!NOTE]
 > **本项目的核心定位**：2025 年底华为 HarmonyOS 6「鸿蒙星河互联」打通了 iOS/macOS，但面向**非华为品牌 Windows 11 电脑**的官方全功能生态依然封锁（微软 Phone Link 亦不支持纯血鸿蒙）。本项目并非商业软件功能复刻，而是面向操作系统设计赛构建一套**全栈开源、协议自足、安全与持久化不变式可枚举检验、性能与尾延迟可复现度量**的跨异构操作系统协同参考实现，并将研发过程中发现的真实系统网络栈跨 CA 连接复用缺陷（实验 E9）、文件系统持久化屏障崩溃枚举（实验 E3）与受限带宽排队缓冲膨胀流控（实验 E8）转化为可单机复现的高校操作系统教学实验平台。
@@ -112,7 +112,7 @@ flowchart TB
 | **HarmonyOS** | C++ `AVCodec` 原生编码回调线程 | `OnEncoderNewOutputBuffer` 提取硬件编码 H.264 Annex B 码流、按单调钟回推采集时间戳、封装 32B 大端头并写入原生有界帧队列（`MAX_QUEUED_FRAMES = 16`），由 ArkTS 侧 `6 ms` 帧泵轮询 `pollEncodedFrame()` 拉取发送 | **铁律**：回调线程内零睡眠、零网络 I/O，绝不在回调线程内直接调用 `OH_VideoEncoder_Stop/Destroy`（通过携带会话代际 `g_sessionGeneration` 校验的分离清理线程异步回收，防止死锁与快速重启误杀新会话），销毁时同步释放 `OH_NativeWindow_DestroyNativeWindow` |
 | **Windows** | Kestrel 异步 I/O 线程池 | 并发处理三个平面的 HTTPS 请求与 WSS 帧 | **严格单向锁序**：涉及设备信任表与会话表联动时（如撤销设备或验签），一律先在 `DeviceStore` 锁外完成快照或严格遵循 `DeviceStore → DeviceSessionAuth` 单向调用，**严禁在持有 `DeviceSessionAuth._gate` 期间反向调用 `DeviceStore`**（根除交叉死锁） |
 | **Windows** | 存储引擎异步状态机 | `UploadStore` 分块落盘与 `ShareStore` 分块读取 | `UploadStore._gate` 仅保护微秒级内存元数据转换；网络请求体读取、断点续传前缀哈希重建与 `CompleteAsync` 全文件复核均在释放 `_gate` 后于锁外流式执行，并由单记录 `IsBusy` 标志阻止同一上传并发重入；`ShareStore` 仅在入口短暂加锁递增读者引用计数，底层 `RandomAccess.ReadAsync` 全程无锁并发 |
-| **Windows** | 专用后台 OS 解码线程与 WinUI UI 线程 | 独立 OS 线程（`HclScreenDecode`）按会话隔离有界通道消费 H.264 访问单元执行 MFT 解码与 SSE2 SIMD `NV12→BGRA` 转换，UI 线程单槽原子换帧渲染 | 解码全程绑定同一 OS 线程确保 Media Foundation / COM 套间 `CoInitializeEx` 与 `CoUninitialize` 严格同线程成对；遵循**“H.264 参考链解码不可跳、UI 位图呈现可跳最新帧”**原则；`DiagnosticsHostService` 停止宿主时采用局部变量快照释放，杜绝并发空引用 |
+| **Windows** | 专用后台 OS 解码线程与 WinUI UI 线程 | 独立 OS 线程（`HclScreenDecode`）按会话隔离有界通道消费 H.264 访问单元执行 MFT 解码与 SSE2 SIMD `NV12→BGRA` 转换，UI 线程单槽原子换帧渲染 | 解码全程绑定同一 OS 线程确保 Media Foundation / COM 套间 `CoInitializeEx` 与 `CoUninitialize` 严格同线程成对；遵循“**H.264 参考链解码不可跳、UI 位图呈现可跳最新帧**”原则；`DiagnosticsHostService` 停止宿主时采用局部变量快照释放，杜绝并发空引用 |
 
 ### 3.3 连接生命周期状态机
 
@@ -139,7 +139,7 @@ stateDiagram-v2
 
 ## 4. 信任模型与 STRIDE 威胁分析
 
-本系统的安全模型界定为**“带外认证的设备级双向信任与非对称持有证明（Out-of-Band Authenticated Mutual Device Trust with Asymmetric Proof-of-Possession）”**。
+本系统的安全模型界定为“**带外认证的设备级双向信任与非对称持有证明（Out-of-Band Authenticated Mutual Device Trust with Asymmetric Proof-of-Possession）**”。
 
 ### 4.1 STRIDE 威胁建模与防护矩阵
 
@@ -215,12 +215,12 @@ sequenceDiagram
 1. **锁外重 I/O 与 `IsBusy` 细粒度互斥**：全局异步锁 `_gate` 仅在校验偏移与切换内存状态时短暂持有；分块网络流读取（租用 `ArrayPool<byte>.Shared`）、单块 `X-Chunk-Sha256` 校验、跨重启断点续传时的历史前缀后台脱附流式哈希重建（`PrimingHashTask` 独立于单次 HTTP 请求取消令牌，避免慢盘大文件因单块超时反复重算）、以及 `CompleteAsync` 落盘文件复核**全部移出全局锁外执行**，仅通过当前记录的 `IsBusy` 布尔锁防止同一 `uploadId` 并发修改，从而保证单个慢速弱网上传或数 GiB 文件校验绝不阻塞其他控制与消息操作。
 2. **检查点批处理写透屏障**：持久化宿主默认每 `8` 个分块（`8 MiB`）或到达文件末尾时执行一次强持久化屏障——先对 `data.part`（打开句柄时以 `PreallocationSize` 提供写提示，逻辑长度与恢复均不依赖持久化预分配）调用 `Flush(flushToDisk: true)`，再以 `FileOptions.WriteThrough` 写出 `meta.json.tmp` 并刷盘，最后通过 P/Invoke `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 同卷原子替换 `meta.json`。
 3. **启动单目录异常隔离、`O(1)` 恢复与全周期垃圾回收**：`Recover()` 对每个上传子目录实行独立异常隔离（单个文件被外部程序短暂占用时静默隔离跳过该条目，不阻塞宿主启动亦不误删可恢复 `.part`），对已处于 `completed` 状态的记录仅做 `O(1)` 元数据核验（校验 `FinalName` 非空，跳过收件箱历史大文件整盘重读与哈希重算），对 `receiving` 记录截断或回退至安全持久偏移，对全状态超 `7` 天的历史上传目录自动物理清理，并对静默超 `30` 分钟的陈旧活动任务支持自动接管或通过 `409 activeUploadId` 引导客户端幂等清理重试。
-4. **生产零污染的外部装饰器崩溃状态枚举（[`CrashStateEnumerator.cs`](../windows/HongChuangLink.Host/CrashStateEnumerator.cs)）**：生产代码不含任何测试变异分支；枚举器通过 `SimulatedCrashFileSystem` 记录持久化屏障间的底层写操作，面向四类典型未刷盘刷页重排快照与 **4 KiB 页头撕裂（`CrashHeadBytes = 4096`） / 非原子对半截断**模式进行代表性断电状态检验（涵盖取消路径与二次恢复崩溃），并通过外部 `MutatingStorageFileSystem` 注入三类违规反模式验证检出能力。
+4. **生产零污染的外部装饰器持久化屏障崩溃快照检验（[`CrashStateEnumerator.cs`](../windows/HongChuangLink.Host/CrashStateEnumerator.cs)）**：生产代码不含任何测试变异分支；检验器通过 `SimulatedCrashFileSystem` 记录持久化屏障间的底层写操作，面向四类典型未刷盘刷页重排快照与 **4 KiB 页头撕裂（`CrashHeadBytes = 4096`） / 非原子对半截断**模式进行代表性断电状态检验（涵盖取消路径与二次恢复崩溃），并通过外部 `MutatingStorageFileSystem` 注入三类违规反模式验证检出能力。
 
 ### 6.4 面向鸿蒙存储栈的零冗余下载与边缘采样续传（G5）
 
 - **下载侧零冗余直写与单写者隔离（[`DownloadTask.ets`](../harmonyos/entry/src/main/ets/download/DownloadTask.ets)）**：调用 `DocumentPickerMode.DOWNLOAD` 获取公共下载目录下的应用专属持久化目录，全新下载路径下网络分块在内存中单遍完成 `chunkSha256` 校验与全文件流式 `SHA-256` 累加后直接写入同目录隐藏 `.part` 文件，`fsync` 后同目录原子 `fileIo.rename`，将全新下载的磁盘物理读写降至 **`1.0× 写 + 0.0× 额外读`**（注：若中途异常中断触发断点续传，重启后会按需顺序回读已落盘前缀 `[0, draft.offset)` 一次以重建整文件增量哈希）；下载草稿按 `deviceId` 分槽持久化（`active-download-v2-${deviceId}`）并通过全局活跃下载单写者注册表严格禁止对同一 `.part` 文件并发截断或错乱改名。
-- **上传侧随时取消、持久化授权与边缘采样快速续传（[`UploadFile.ets`](../harmonyos/entry/src/main/ets/upload/UploadFile.ets)、[`UploadClient.ets`](../harmonyos/entry/src/main/ets/upload/UploadClient.ets)）**：自 HarmonyOS API 12 起 `ohos.permission.FILE_ACCESS_PERSIST` 已调整为 `normal`（`system_grant`）普通权限；客户端已在 `module.json5` 中声明该权限并对 `fileShare.persistPermission` / `activatePermission` 做日志化调用，当持久授权不可用或被系统撤销而需跨进程重启续传时平滑回退至用户重选原文件 + 首尾各 `64 KiB` 边缘采样 `sampleSha256` 毫秒级核验（免去重读数 GiB 整文件）；同时上传任务在应用级托管注册表中支持**随时点击「取消上传」**与离开页面再返回时的进度自动重挂接。
+- **上传侧随时取消、持久化授权与边缘采样快速续传（[`UploadFile.ets`](../harmonyos/entry/src/main/ets/upload/UploadFile.ets)、[`UploadClient.ets`](../harmonyos/entry/src/main/ets/upload/UploadClient.ets)）**：自 HarmonyOS API 12 起 `ohos.permission.FILE_ACCESS_PERSIST` 已调整为 `normal`（`system_grant`）普通权限；客户端已在 `module.json5` 中声明该权限并对 `fileShare.persistPermission` / `activatePermission` 做日志化调用，当持久授权不可用或被系统撤销而需跨进程重启续传时平滑回退至用户重选原文件 + 首尾各 `64 KiB` 边缘采样 `sampleSha256` 毫秒级核验（免去重读数 GiB 整文件）；同时上传任务在应用级托管注册表中支持随时点击「**取消上传**」与离开页面再返回时的进度自动重挂接。
 
 ### 6.5 生命周期感知控制通道、事件纪元分页与双向无权限消息（G6 / M2）
 
@@ -262,7 +262,7 @@ sequenceDiagram
    - `http` 模块在切换无关 `CA_B` 乃至附加 `Connection: close` 时仍命中既有连接（TCP 连接数零增量）；`rcp.Session` 单会话复用连接且跨信任域切换 100% 触发 `1007900035 SSL connect error` 阻断；
    - 已于 2026-12-16 通过华为安全奖励计划完成负责任披露并获正式受理（脱敏编号 `HWSA26-06201****`，当前处于厂商确认阶段；脱敏摘要见 [`docs/findings/trust-context-reuse.md`](findings/trust-context-reuse.md)）。
 
-### 7.3 存储吞吐、崩溃状态枚举与故障自愈结果（实验 E2、E3、E4、E5、E11）
+### 7.3 存储吞吐、崩溃快照检验与故障自愈结果（实验 E2、E3、E4、E5、E11）
 
 1. **实验 E2（16 MiB 上传检查点刷盘间隔权衡，5 轮物理 NVMe 实测）**：
 
@@ -273,7 +273,7 @@ sequenceDiagram
 | **`8`（生产默认 `8 MiB`）** | **3** (-82.4%) | **6** | **`109.991 ± 11.558 ms`** | **`146.894 ± 17.043 MiB/s`** (+48.3%) | **`1232.23 Mbps`** |
 | `16`（每 `16 MiB`） | 2 | 5 | `104.834 ± 6.773 ms` | `153.136 ± 9.939 MiB/s` | `1284.60 Mbps` |
 
-2. **实验 E3（受 ALICE 启发的持久化屏障崩溃状态枚举，`2,109,497 B` 跨块负载）**：
+2. **实验 E3（受 ALICE 启发的持久化屏障崩溃快照检验，`2,109,497 B` 跨块负载）**：
 
 | 实现与外部装饰器变异模式 | `interval=1` (状态/违例) | `interval=2` (状态/违例) | `interval=8` (状态/违例) | 枚举检验结论 |
 | --- | :---: | :---: | :---: | --- |
@@ -344,7 +344,7 @@ sequenceDiagram
 
 围绕本工程的核心系统机制，我们在 [`docs/teaching/`](teaching/README.md) 中配套编写了 **3 份可直接用于高校《操作系统》课程的实验指导书**（依托内置 G7 `.NET` 虚拟手机参考客户端，**全部三门实验的基础必做部分在单台安装 `.NET 10 SDK` 的普通电脑上即可零手机独立完成**）：
 
-1. **[实验一：操作系统页缓存、持久化屏障与断点续传崩溃状态枚举](teaching/lab1-durability-and-crash-consistency.md)** —— 区分进程强杀与断电崩溃，动手运行受 ALICE 启发的状态枚举器剖析三类文件系统持久化缺陷与检查点吞吐权衡。
+1. **[实验一：操作系统页缓存、持久化屏障与断点续传崩溃快照检验](teaching/lab1-durability-and-crash-consistency.md)** —— 区分进程强杀与断电崩溃，动手运行受 ALICE 启发的快照检验器剖析三类文件系统持久化缺陷与检查点吞吐权衡。
 2. **[实验二：跨系统信任建立、非对称持有证明与网络栈跨信任域连接复用陷阱](teaching/lab2-trust-and-connection-pool.md)** —— 验证 Commit-Reveal SAS、双向挑战信道绑定及 `http` vs `rcp.Session` 连接池信任隔离。
 3. **[实验三：零冗余 I/O 账本、内核缓冲膨胀（Bufferbloat）与接收端确认流控](teaching/lab3-bufferbloat-and-ack-flow-control.md)** —— 定量核验 `1.0× 写 / 0.0× 额外读` 下载账本、无锁 `RandomAccess` 并发伸缩性与 2 Mbps 瓶颈链路下的延迟雪崩抑制曲线。
 
@@ -362,7 +362,7 @@ sequenceDiagram
 
 ## 12. 基础版本与本赛事增量贡献
 
-本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与崩溃状态枚举器、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、26 项 `xUnit` 自动化测试套件及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
+本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、26 项 `xUnit` 自动化测试套件及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
 
 ---
 

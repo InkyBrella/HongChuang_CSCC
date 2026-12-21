@@ -77,7 +77,7 @@
 2. **预写落盘顺序与可调检查点间隔**：
    - 单测存储默认 `commitIntervalChunks = 1`，持久化宿主（`BuildForPersistent`）默认 `UploadCommitIntervalChunks = 8`（即 `8 MiB` 一次持久化屏障，可配置为 `1..64` 以评测持久性与吞吐权衡）：先对数据流执行 `Flush(true)` 将内核页缓存刷入存储介质，再以 `FileOptions.WriteThrough` + `Flush(true)` 写出 `meta.json.tmp`，最后用 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 覆盖 `meta.json`（非 Windows 平台回退 `File.Move`）。
    - 新建任务时向 `FileStreamOptions.PreallocationSize` 传递目标长度 `size` 作为打开句柄期间的操作系统写提示（Windows 在句柄关闭或截断时会释放未写区域，因此文件逻辑长度始终从 0 开始，崩溃与重启恢复逻辑严格以文件逻辑长度与 `meta.json` 为准，不依赖持久化预分配）。
-   - 上述全部磁盘操作经由 `IStorageFileSystem` 抽象（`StorageFileSystem.cs`），生产环境使用 `PhysicalStorageFileSystem`，崩溃状态枚举器使用内存模拟实现，见第 4 节。
+   - 上述全部磁盘操作经由 `IStorageFileSystem` 抽象（`StorageFileSystem.cs`），生产环境使用 `PhysicalStorageFileSystem`，持久化屏障崩溃快照检验器（`CrashStateEnumerator`）使用内存模拟实现，见第 4 节。
    - 若刷盘或元数据重命名期间发生异常（含文件锁冲突 `UnauthorizedAccessException`），内存中的 `CommittedOffset` 立即回滚至本块写入前的值并重置运行时流句柄。
    - **操作系统边界如实说明**：Windows 用户态未暴露类似 POSIX 对父目录描述符单独调用 `fsync(dirfd)` 的接口，同卷目录项重命名的掉电原子性依赖 NTFS 日志保证；若配置了大于 1 的检查点间隔，掉电后重启最多回退一个检查点间隔内的未持久化块，客户端按服务端返回的 `committedOffset` 自动续传。
 3. **启动恢复（`Recover()`）与防泄漏清理**：
@@ -98,7 +98,7 @@
 
 ---
 
-## 4. 受 ALICE 启发的持久化屏障与崩溃状态枚举验证（实验 E3）
+## 4. 受 ALICE 启发的持久化屏障崩溃快照检验（实验 E3）
 
 `windows/HongChuangLink.Host/CrashStateEnumerator.cs` 在内存模拟文件系统上执行多块上传及“中断恢复续传 → 取消”工作负载，按持久化屏障（`FlushToDiskAsync`、`WriteThroughFile`、`MoveFileWriteThrough`）记录操作，并枚举以下崩溃磁盘镜像：
 

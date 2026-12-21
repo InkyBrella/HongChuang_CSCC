@@ -15,7 +15,7 @@
 ## 2. 团队开发与人工把关工作流
 
 1. **契约先行与单向线性合入**：所有跨端功能均先在 `protocol/` 目录明确定义帧格式、状态转换、错误码与跨端共享测试向量（`protocol/test-vectors/auth-and-sas-v1.json`），前后端在隔离工作树中解耦开发，经独立构建验证后严格按单向线性历史变基合入 `main`。
-2. **自动化编译与测试校验流**：每次推送与 PR 均触发 GitHub Actions `ubuntu-latest` + `windows-latest` 双平台自动化 CI（单作业设 15 分钟超时保护，并自动执行编码校验）；团队在提交前执行本地核查流，确保通过 `git diff --cached --check` 空白与编码校验（除 `windows/installer/HongChuangLink.iss` 因 Inno Setup 6 Unicode 脚本约定保留 UTF-8 BOM 外，其余全部受控文件零 UTF-8 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**标准 `xUnit` 自动化测试（`dotnet test`）**以及 HarmonyOS `hvigorw assembleHap` 编译验证（注：开发仓库未在 GitHub 远端开启服务端强制分支保护锁定，质量把关由本地预检脚本与 CI 构建报告人工复核落实）。
+2. **自动化编译与测试校验流**：每次推送与 PR 均触发 GitHub Actions `ubuntu-latest` + `windows-latest` 双平台自动化 CI（单作业设 15 分钟超时保护，并自动执行编码校验）；团队在提交前执行本地核查流，确保通过 `git diff --cached --check` 空白与编码校验（除 `windows/installer/HongChuangLink.iss` 因 Inno Setup 6 Unicode 脚本约定保留 UTF-8 BOM 外，其余全部受控文件零 UTF-8 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**标准 `xUnit` 自动化测试**（`dotnet test`）以及 HarmonyOS `hvigorw assembleHap` 编译验证（注：开发仓库未在 GitHub 远端开启服务端强制分支保护锁定，质量把关由本地预检脚本与 CI 构建报告人工复核落实）。
 3. **真机与物理主机实测铁律**：涉及鸿蒙系统特性（TLS 1.3 握手、跨 CA 连接复用、`HUKS` TEE 硬件密钥、`AssetStoreKit`、`DocumentPickerMode.DOWNLOAD`、`PasteButton`、原生屏幕采集硬编与后台长时任务）以及 E1–E11 全部性能、崩溃枚举与延迟数据，100% 由实体手机（`MRT-AL10`）与 Windows 11 物理主机运行编译产物实测生成（可单机复现项均归档原始 JSON，真机 E9 实录与 E6 瞬时 HUD 读数亦如实标明测量口径）；**严禁使用 AI 工具生成或估算任何实验数据**。
 
 ## 3. 人工核心职责与模块负责人
@@ -25,14 +25,14 @@
 | 赛题立项、总体架构与安全威胁模型 | 罗钟杰 | 三平面协议栈划分、STRIDE 建模、带外配对安全窗口熔断与硬件信任根决策 |
 | HarmonyOS 客户端（发现、配对认证、传输与系统集成） | 李春雨、罗钟杰 | ArkTS 状态机、HUKS / Asset 安全存储、`TrustedDeviceSession` 隔离池、直写原子保存与统一多模式长时任务 |
 | HarmonyOS 原生媒体模块（屏幕采集与硬件编码） | 李春雨 | C++17 NAPI、`AVScreenCapture → Surface → AVCodec` TSVC 硬编、横竖屏自适应与接收端 ACK 拥塞状态机 |
-| Windows 宿主服务、存储崩溃一致性与流式解码桌面端 | 李春雨、罗钟杰 | Kestrel TLS 1.3 宿主、单向锁序、`UploadStore` 写透屏障与崩溃状态枚举器、Media Foundation + SSE2 SIMD 解码呈现 |
+| Windows 宿主服务、存储崩溃一致性与流式解码桌面端 | 李春雨、罗钟杰 | Kestrel TLS 1.3 宿主、单向锁序、`UploadStore` 写透屏障与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、Media Foundation + SSE2 SIMD 解码呈现 |
 | 实验测量、操作系统教学实验包与设计文档 | 葛安邦、罗钟杰、李春雨 | E1–E11 5 轮基准采集、真机网络栈跨 CA 复用实证、3 份 OS 教学实验独立复现检验 |
 
 ## 4. 质量与可解释性承诺
 
 - 仓库中所有代码均具备清晰的模块与接口注释（鸿蒙端与桌面应用层采用中文注释，部分 `.NET` 核心协议/媒体库沿用标准英文 XML 文档注释），遵循统一的编译、测试与安全审计标准。
 - 上表所列各模块负责人均能完整、逐段讲解所负责模块的数据结构、锁序与状态机转换、操作系统调用语义及异常处理路径。
-- 设计文档中的所有吞吐率、I/O 读写字节账本、崩溃状态枚举计数与拥塞流控延迟曲线均附带可复现命令、环境参数、测量口径说明与对应原始记录。
+- 设计文档中的所有吞吐率、I/O 读写字节账本、崩溃快照检验计数与拥塞流控延迟曲线均附带可复现命令、环境参数、测量口径说明与对应原始记录。
 
 ---
 

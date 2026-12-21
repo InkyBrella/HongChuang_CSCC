@@ -104,7 +104,7 @@
 2. **回调线程死锁防护**：
    `OH_AVScreenCapture` 的 `OnStateChange` 与 `OnError` 回调运行在媒体服务内部回调线程上，若在回调内同步调用 `StopScreenCapture` 或 `Release` 会引发锁重入风险。预研模块采用 `AsyncCleanup()` 分离线程异步回收会话资源，实测启停平滑无阻塞，该模式将直接沿用至阶段 P4 生产代码。
 3. **术语准确性约束**：
-   采集端 `AVScreenCapture` 到 `OH_VideoEncoder` 之间通过 `OHNativeWindow` Surface 共享图形缓冲区（避免采集侧 CPU 像素拷贝），但编码后的压缩码流仍需经 NAPI 缓冲区通过用户态 TLS Socket 发送，接收端解码后亦需拷贝至 WinUI 3 `WriteableBitmap`；因此在主设计文档中统一表述为**“采集—硬编 Surface 直通（消除采集侧 CPU 像素拷贝）”**，不使用“全链路硬件零拷贝”。
+   采集端 `AVScreenCapture` 到 `OH_VideoEncoder` 之间通过 `OHNativeWindow` Surface 共享图形缓冲区（避免采集侧 CPU 像素拷贝），但编码后的压缩码流仍需经 NAPI 缓冲区通过用户态 TLS Socket 发送，接收端解码后亦需拷贝至 WinUI 3 `WriteableBitmap`；因此在主设计文档中统一表述为“**采集—硬编 Surface 直通**（消除采集侧 CPU 像素拷贝）”，不使用“全链路硬件零拷贝”。
 
 ---
 

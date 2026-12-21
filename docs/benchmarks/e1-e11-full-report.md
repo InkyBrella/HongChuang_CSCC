@@ -53,7 +53,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 
 ---
 
-## 4. 实验 E3：持久化屏障崩溃状态枚举验证
+## 4. 实验 E3：持久化屏障崩溃快照检验
 
 - **原始数据**：[p5-e3-crash-enumerate.json](data/p5-e3-crash-enumerate.json)
 - **方法**：在确定性崩溃模拟文件系统（`SimulatedCrashFileSystem`）上执行跨分块上传（`2,109,497` 字节），面向四类典型未刷盘刷页重排快照、4 KiB 页头撕裂（`CrashHeadBytes = 4096`）、非原子对半截断、取消路径与二次恢复掉电进行代表性状态枚举；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
