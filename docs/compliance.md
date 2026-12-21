@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | 一.1 | 在官网发布的题目中选择赛题 | 已确认赛题 `2026年操作系统设计赛-华东区域赛-鸿蒙专项`，写入上表、[README.md](../README.md) 与 [docs/design-document.md](design-document.md) 首页 | **✅ 已完成** |
 | 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与测试资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)；设计文档第 13 章专设章节说明 | **✅ 已完成**（待确认应用图标来源） |
-| 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 与设计文档第 12 章完整披露基础版本演进脉络与本赛事全新增量模块 | **✅ 已完成**（待填实成员署名） |
+| 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 与设计文档第 12 章完整披露基础版本演进脉络与本赛事全新增量模块 | **✅ 已完成** |
 | 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | **✅ 已完成** |
 | 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端全量模块均具备规范的架构与接口注释（鸿蒙端与应用层采用中文注释，部分 `.NET` 核心协议/媒体/存储模块采用标准英文 XML 文档注释）；[README.md](../README.md) 提供完整构建与复现命令 | **✅ 已完成** |
 | 三.3 | 设计文档：设计框架和开发流程、实现重点与创新点、功能与性能测试 | [docs/design-document.md](design-document.md)（完整 14 章终稿，含诚实市场对比、STRIDE 分析、源码详解、E1–E11 实测表与图表），并在 `README.md` 顶部提供醒目链接 | **✅ 已完成** |
