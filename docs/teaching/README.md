@@ -33,7 +33,7 @@
 
 ### 2.2 编译与基线自检
 
-在仓库根目录执行以下命令，确认工程零警告构建且 26 项自动化测试全部通过：
+在仓库根目录执行以下命令，确认工程零警告构建且自动化测试通过（Windows 下 26 项全部通过；Linux 下仅 Windows 专属 Media Foundation 测试标记为 Skipped，即 `25 Passed / 1 Skipped`）：
 
 ```powershell
 # Windows PowerShell（编译全解决方案并运行全部 26 项 xUnit 测试）
@@ -54,8 +54,11 @@ dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release 
 # 方式 A：直接运行 5 轮完整实验基准并将原始 JSON 输出到临时实验目录
 dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./lab-results --rounds 5
 
-# 方式 B：一键执行三组实验前置校验（编译、xUnit 测试、崩溃枚举、密钥层级与单轮基准冒烟）
+# 方式 B：一键执行三组实验前置校验（SDK 检查、编译与 xUnit 测试、崩溃枚举、密钥层级与基准冒烟）
+# Windows PowerShell：
 powershell -ExecutionPolicy Bypass -File docs/teaching/verify-labs.ps1
+# Linux / macOS（需安装 pwsh）：
+pwsh -File docs/teaching/verify-labs.ps1
 ```
 
 ---

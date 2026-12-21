@@ -3,10 +3,11 @@
     One-click environment check and automated verification script for HongChuang-Link OS Teaching Labs (Lab 1..3).
 .DESCRIPTION
     Runs standalone zero-phone verification on any Windows or Linux (pwsh) host with .NET 10 SDK:
-      1. Zero-warning build (-warnaserror) and full xUnit test suite;
-      2. Lab 1 (--crash-enumerate) durability & crash-consistency check;
-      3. Lab 2 (--key-tier) persistent key storage tier probe;
-      4. Lab 1..3 shared benchmark suite (--run-benchmarks) JSON artifact validation.
+      1. Check .NET 10 SDK availability;
+      2. Zero-warning build (-warnaserror) and full xUnit test suite (skipped when -SkipBuild is set);
+      3. Lab 1 (--crash-enumerate) durability & crash-consistency check;
+      4. Lab 2 (--key-tier) persistent key storage tier probe;
+      5. Lab 1..3 shared benchmark suite (--run-benchmarks) JSON artifact validation.
 #>
 param(
     [int]$Rounds = 1,
@@ -43,6 +44,8 @@ try {
 
         & dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=minimal"
         if ($LASTEXITCODE -ne 0) { throw "dotnet test failed (exit=$LASTEXITCODE)." }
+    } else {
+        Write-Host "`n=== [2/5] SKIPPED (-SkipBuild) ===" -ForegroundColor Yellow
     }
 
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
