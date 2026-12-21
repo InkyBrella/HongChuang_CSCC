@@ -20,7 +20,7 @@
 
 华为多屏协同受限于同品牌 PC 硬件与云账号体系（2025 年底鸿蒙星河互联虽已支持 iOS/macOS，但面向非华为 Windows 11 的官方全功能生态依然封闭）；已上架应用市场的第三方跨端工具（如连接我的电脑 / HCW、鸿联 `com.honglink.mobile`、极光妙传、ToDesk 等）多为闭源或未公开双端源码的商业应用，未公开底层密码学与崩溃一致性机制；主流跨平台开源工具（如 LocalSend、KDE Connect）不仅尚未官方覆盖 HarmonyOS NEXT 原生投屏与硬件密钥架构，而且 2025–2026 年间仍披露多项高危局域网 MITM、路径遍历与未认证解绑 CVE（详见设计文档第 1.2.1 节），而基于 `hdc` 的投屏方案强依赖开发者调试权限。
 
-**鸿窗互联**在非同源操作系统边界上构建全栈 Apache-2.0 开源、控制/数据/媒体物理分流的对等三平面协议栈，并将研发中实证发现的**系统网络栈跨 CA 连接复用缺陷**（E9）、**受 ALICE 启发的持久化屏障崩溃状态枚举**（E3）与**内核缓冲膨胀（Bufferbloat）接收端 ACK 流控**（E8）沉淀为可单机复现的操作系统教学实验包：
+**鸿窗互联**在非同源操作系统边界上构建全栈 Apache-2.0 开源、控制/数据/媒体物理分流的对等三平面协议栈，并将研发中实证发现的**系统网络栈跨 CA 连接复用缺陷**（E9）、**受 ALICE 启发的持久化屏障崩溃快照检验**（E3）与**内核缓冲膨胀（Bufferbloat）接收端 ACK 流控**（E8）沉淀为可单机复现的操作系统教学实验包：
 
 | 架构层次 | HarmonyOS NEXT（ArkTS + C++17 NAPI） | Windows 11（.NET 10 + WinUI 3） |
 | --- | --- | --- |
@@ -38,12 +38,12 @@
 
 ### 已落地的核心系统机制
 - **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
-- **信任域隔离会话复用与负责任披露**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），在项目自身通信路径中彻底规避了系统 `http` 模块跨自定义 CA 连接复用风险（已通过华为安全奖励计划负责任披露并获受理，脱敏编号 **`HWSA26-06201****`**，待厂商确认阶段）。
+- **信任域隔离会话复用与负责任披露**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，`HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26）真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），在项目自身通信路径中彻底规避了系统 `http` 模块跨自定义 CA 连接复用风险（已通过华为安全奖励计划负责任披露并获受理，脱敏编号 **`HWSA26-06201****`**，待厂商确认阶段）。
 - **零冗余 I/O 账本与持久化屏障崩溃快照检验**：
   - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录固定短名 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**（含超长 UTF-8 文件名截断与分块指数退避重试），受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
   - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器的 4 类典型屏障重排/4 KiB 撕裂快照检验（`2.01 MiB` 样本，共计 **106 份代表性快照**）中 **0 违例**（3/3 类持久化反模式均被检出，注：`interval=8` 下未跨 8 块边界）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`2.99 GiB/s`**，即 **`3057.9 MiB/s`**）。
-- **低延迟无声投屏与接收端 ACK 窗口 + TSVC 协同流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理四组消融实验中，单纯队列丢帧（P95 `2213.2 ms`）或纯 ACK 窗口不减载（P95 `2209.9 ms`，在途锁在 `4`）均无法消除尾延迟；唯有 **ACK 窗口（`W = 4`）+ TSVC L1 非参考层主动减载（占全部 90 帧的 `41.1%`，即 45 帧 L1 增强层中的 `37` 帧 / `82.2%`，有效帧率 `17.7 fps`，L0 参考链完整）** 协同，方将 P95 确认延迟压降至 **`189.3 ms`**（**削减 91.4%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
-- **剪贴板前台确认协同与 Windows 一键安装发版（自 `v0.1.0-beta.1` 起，当前 `v0.1.0-beta.2`）**：双端剪贴板自动协同开关均默认关闭；鸿蒙端检测到剪贴板变化后仅弹出底部 5 秒确认弹窗（点击 `PasteButton` 后才读取并过滤疑似验证码/凭据，本机剪贴板设为 `LOCALDEVICE` 禁跨设备同步），Windows 端同步限制 `IsRoamable = false` / `IsAllowedInHistory = false`；提供 `windows/scripts/package-release.ps1` 自包含打包脚本、Inno Setup 安装器（`windows/installer/HongChuangLink.iss`，限定 TCP `8443-8460` 与 UDP `45876` 入站防火墙规则）及最小权限 GitHub Actions 草稿发版工作流。
+- **低延迟无声投屏与接收端 ACK 窗口 + TSVC 协同流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理四组消融实验中，无流控基线（P95 `2208.4 ms`）、单纯队列丢帧（P95 `2213.2 ms`）或纯 ACK 窗口不减载（P95 `2209.9 ms`，在途锁在 `4`）均无法消除尾延迟；唯有 **ACK 窗口（`W = 4`）+ TSVC L1 非参考层主动减载（占全部 90 帧的 `41.1%`，即 45 帧 L1 增强层中的 `37` 帧 / `82.2%`，有效帧率 `17.7 fps`，L0 参考链完整）** 协同，方将 P95 确认延迟压降至 **`189.3 ms`**（**削减 91.4%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
+- **剪贴板前台确认协同、局域网发现加固与 Windows 一键安装发版（自 `v0.1.0-beta.1` 起，当前 [Releases](https://github.com/InkyBrella/HongChuang_CSCC/releases) 最新 `v0.1.0-beta.2`）**：双端剪贴板自动协同开关均默认关闭；鸿蒙端检测到剪贴板变化后仅弹出底部 5 秒确认弹窗（点击 `PasteButton` 后才读取并过滤疑似验证码/凭据，本机剪贴板设为 `LOCALDEVICE` 禁跨设备同步），Windows 端同步限制 `IsRoamable = false` / `IsAllowedInHistory = false`；HarmonyOS 端局域网发现（UDP `45876`）已加固单飞锁、代际校验与退后台释放重建（`9141527`，`v0.1.0-beta.2` 发行包基线不含该笔及后续鸿蒙端提交，仅影响手机侧）；提供 `windows/scripts/package-release.ps1` 自包含打包脚本、Inno Setup 安装器（`windows/installer/HongChuangLink.iss`，限定 TCP `8443-8460` 与 UDP `45876` 入站防火墙规则）及最小权限 GitHub Actions 草稿发版工作流。
 
 ---
 
@@ -51,13 +51,15 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 为 `6.1.1(24)`，实测真机系统 API 26；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
+| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 为 `6.1.1(24)`；E1/E6/E9 基准实测机型为 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归机型为 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`）；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
 | `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（TPM 2.0 PCP / DPAPI）、固定叶私钥动态签发续期、孤儿 CNG 密钥启动清扫账本、原子加密状态文件 |
-| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、崩溃状态枚举器、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
+| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
 | `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
 | `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
-| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**26 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃状态枚举、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
+| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**26 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
+| `windows/scripts/` · `windows/installer/` | 自包含发布打包脚本（`package-release.ps1`）与 Inno Setup 6 安装器脚本（`HongChuangLink.iss`，含防火墙限定放行与卸载数据清理提示） |
+| `.github/workflows/` · `.gitlab-ci.yml` | GitHub Actions Linux + Windows 双平台 CI（含 UTF-8 BOM 门禁）、Windows 最小权限草稿发版流水线及 GitLab CI 配置 |
 | `protocol/` | 跨操作系统线级通信协议规范分册与跨端共享密码学测试向量（`protocol/test-vectors/auth-and-sas-v1.json`） |
 | `docs/` | **14 章系统设计文档**、**E1–E11 全量实测基准报告与原始 JSON**、**3 份操作系统教学实验指导书**、真机预研与参赛合规披露 |
 
@@ -65,9 +67,10 @@
 
 ## 3. 构建、自动化测试与基准复现
 
-### 3.1 Windows 端（.NET 10 SDK）
+### 3.1 Windows 端（预编译包 / .NET 10 SDK）
 
-环境要求：Windows 11（22H2 及以上）、`.NET SDK 10.0`（跨平台核心库 `Core`、`Host`、`Probe` 与 `Tests` 亦可在 Linux `.NET 10` 容器中直接构建并通过全部跨平台 `xUnit` 测试，已接入 GitHub Actions `ubuntu-latest` + `windows-latest` 双流水线）。
+- **直接体验预编译测试版（零依赖）**：前往 [GitHub Releases](https://github.com/InkyBrella/HongChuang_CSCC/releases) 下载 `HongChuangLink-Setup-*-win-x64.exe`（推荐，自动配置专用/域网络防火墙与系统通知）或解压 `HongChuangLink-Portable-*-win-x64.zip` 双击 `HongChuangLink.App.exe`（开源包未附加商业代码签名，若首次运行弹出 SmartScreen 提示请点“更多信息 → 仍要运行”）。
+- **源码构建与测试环境要求**：Windows 11（22H2 及以上）、`.NET SDK 10.0`（跨平台核心库 `Core`、`Host`、`Probe` 与 `Tests` 亦可在 Linux `.NET 10` 容器中直接构建并通过全部跨平台 `xUnit` 测试，已接入 GitHub Actions `ubuntu-latest` + `windows-latest` 双流水线）。
 
 ```powershell
 # 1. 全解决方案 Release 零警告构建（0 warnings, 0 errors）
@@ -76,7 +79,7 @@ dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 # 2. 运行全套 26 项标准 xUnit 集成与跨端测试向量套件
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
-# 3. 一键复现 5 轮 E1–E11 性能、崩溃状态枚举与 2 Mbps 弱网流控基准
+# 3. 一键复现 5 轮 E1–E11 性能、崩溃快照检验与 2 Mbps 弱网流控基准
 dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./bench-out --rounds 5
 
 # 4. 启动 Windows 11 WinUI 3 桌面端
@@ -85,7 +88,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 
 ### 3.2 HarmonyOS 端（DevEco Studio / Hvigor）
 
-环境要求：DevEco Studio（工程配置 `targetSdkVersion` 与 `compatibleSdkVersion` 均为 `6.1.1(24)`，在 HarmonyOS NEXT API 26 真机上实测验证）。
+环境要求：DevEco Studio（工程配置 `targetSdkVersion` 与 `compatibleSdkVersion` 均为 `6.1.1(24)`；E1/E6/E9 基准实测于 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归于 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`））。
 
 1. **命令行无签名完整编译校验**（执行 CMake/Ninja C++17 原生编译、全量 ArkTS 类型检查与 HAP 打包）：
    ```powershell
@@ -103,7 +106,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 | --- | --- |
 | [**系统架构与详细设计文档（14 章完整版）**](docs/design-document.md) | 问题定位、同类产品诚实对比、STRIDE 威胁模型、三平面架构与锁序、核心子系统源码详解、E1–E11 实测结果与排错复盘 |
 | [**实验 E1–E11 全量实测基准与复现报告**](docs/benchmarks/e1-e11-full-report.md) | 区分真机 WLAN 与物理主机 5 轮重复测量的均值、标准差、P50/P95/P99 及 `docs/benchmarks/data/` 原始 JSON 索引 |
-| [**操作系统综合教学实验指导书（总览 + Lab 1–3）**](docs/teaching/README.md) | 3 门可单机免手机独立复现的 OS 课程实验：[实验一（崩溃一致性枚举）](docs/teaching/lab1-durability-and-crash-consistency.md)、[实验二（跨系统信任与连接池隔离）](docs/teaching/lab2-trust-and-connection-pool.md)、[实验三（零冗余 I/O 与 Bufferbloat 流控）](docs/teaching/lab3-bufferbloat-and-ack-flow-control.md) |
+| [**操作系统综合教学实验指导书（总览 + Lab 1–3）**](docs/teaching/README.md) | 3 门可单机免手机独立复现的 OS 课程实验（附 [`verify-labs.ps1`](docs/teaching/verify-labs.ps1)）：[实验一（持久化屏障崩溃快照检验）](docs/teaching/lab1-durability-and-crash-consistency.md)、[实验二（跨系统信任与连接池隔离）](docs/teaching/lab2-trust-and-connection-pool.md)、[实验三（零冗余 I/O 与 Bufferbloat 流控）](docs/teaching/lab3-bufferbloat-and-ack-flow-control.md) |
 | [真机发现：HarmonyOS 网络栈跨 CA 连接复用披露与防御说明](docs/findings/trust-context-reuse.md) | 华为安全奖励计划已受理（`HWSA26-06201****`）脱敏对照摘要与 `TrustedDeviceSession` 隔离方案 |
 | [真机预研：原生无声录屏硬编与后台长时任务实测](docs/spikes/p1-harmonyos-native-and-bg.md) | 真机 `OMX.hisi.video.encoder.avc` TSVC 硬编探测与退后台 20s+ 连续采集保活验证 |
 | [参赛合规清单](docs/compliance.md) · [基础版本与增量贡献](docs/base-version.md) · [AI 工具使用声明](docs/ai-usage.md) | 华东区域赛技术方案逐条核对、演进脉络与全新增量模块说明、AI 辅助边界与人工把关记录 |
