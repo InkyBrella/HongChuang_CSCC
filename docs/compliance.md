@@ -31,7 +31,7 @@
 | 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.github/workflows/ci.yml`（Linux + Windows 全解决方案双流水线）、`.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、`docs/benchmarks/`、`docs/teaching/` 及线性阶段提交历史 | **✅ 已完成** |
 | 三.3 | 演示视频上传至百度网盘，在设计文档和项目仓库 `README.md` 内双处做链接 | 已在 [README.md](../README.md)（顶部与第 5 节）和 [docs/design-document.md](design-document.md) 首页双处填入百度网盘链接与提取码（PR #7） | **✅ 已填入**（待无痕窗口验链） |
 | 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内使用 HTTPS 推送，提交纯仓库地址 | 已绑定官方希冀 GitLab HTTPS 远端 `gitlab`（不使用 SSH，提交网址不带多余后缀） | **✅ 已绑定远端** |
-| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交与已关闭未合入的 Copilot PR #1–#3）、本地预检与双平台 CI 校验及人工职责边界 | **✅ 已完成**（待填成员姓名） |
+| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交）、本地预检与双平台 CI 校验及人工职责边界 | **✅ 已完成**（待填成员姓名） |
 
 ## 3. 功能界面外壳清零台账（100% 清零）
 
