@@ -12,7 +12,7 @@
 > 
 > **系统设计文档入口**：👉 **[《鸿窗互联系统架构与详细设计文档》（docs/design-document.md）](docs/design-document.md)**
 > 
-> **作品解说与演示视频**：👉 【待填：百度网盘链接与提取码（在本文第 5 节与 `docs/design-document.md` 首页同步提供）】
+> **作品解说与演示视频**：👉 [鸿窗互联-功能演示成片.mp4](https://pan.baidu.com/s/1OaKziMc6MChLVy8Arxuosg?pwd=qeh5)（提取码 `qeh5`）
 
 ---
 
@@ -122,7 +122,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 ## 5. 作品解说与演示视频
 
 - **视频演示机型**：`HUAWEI Mate 60 Pro`（HarmonyOS 版本：`7.0.0`，软件版本：`7.0.0.111(SP10C00E111R5P3patch22)`）
-- **百度网盘分享链接**：【待填：录制上传后填入百度网盘链接与提取码，并在 [`docs/design-document.md`](docs/design-document.md) 首页同步填入】
+- **百度网盘分享链接**：[鸿窗互联-功能演示成片.mp4](https://pan.baidu.com/s/1OaKziMc6MChLVy8Arxuosg?pwd=qeh5)（提取码 `qeh5`）
 
 ---
 
