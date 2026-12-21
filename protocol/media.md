@@ -106,6 +106,8 @@
 当服务端存在活跃的 `/v1/media/screen` 会话且限速调度器处于开启状态（默认开启，基线速率 `8 MiB/s`）时，数据平面的上传分块流（`PUT /v1/uploads/{id}/chunks/{offset}`）与下载分块流（`GET /v1/offers/{id}/chunks/{offset}`）自动按 `64 KiB` 粒度经过共享令牌桶 `TransferTrafficLimiter` 节流，防止大文件批量 TCP 流填满无线路由器队列拖高实时投屏尾延迟；投屏会话结束即刻恢复无锁直通。
 
 - **动态调度诊断端点**：`POST /v1/diagnostics/media-throttle`（需 Bearer 认证）
+  - **生产默认封堵**：生产持久化宿主默认 `AllowDiagnosticsThrottleMutation = false`，调用时直接返回 `403 {"code":"diagnostics_control_disabled"}`，防止远端已配对手机改写全局跨平面限速器；仅自动化测试或显式开启诊断控制时允许调整。
+  - **速率范围**：`TransferTrafficLimiter.Configure` 将 `rateBytesPerSecond` 钳位至 `[262144, 268435456]`（`256 KiB/s` ~ `256 MiB/s`）。
   - 请求体：`{"enabled": true, "rateBytesPerSecond": 8388608}`
   - 响应（`200 OK`）：`{"enabled": true, "rateBytesPerSecond": 8388608, "activeScreenSessions": 1, "isThrottlingActive": true}`
 

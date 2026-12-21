@@ -52,7 +52,7 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 | 资源 | 位置 | 来源与授权 |
 | --- | --- | --- |
-| 应用图标与启动分层图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 【待填：自行绘制、AI 工具生成还是取自图标库；如为后两者，写明具体工具或出处与授权条款】 |
+| 应用图标与启动分层图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 使用 Gemini（Google）生成并由参赛团队裁切导出适配双端各分辨率规格；不含第三方版权商标或图库素材 |
 
 ## 6. 复制或改写的外部代码
 

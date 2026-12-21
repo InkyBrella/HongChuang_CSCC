@@ -7,13 +7,14 @@
 ## 1. UDP 局域网发现（端口 `45876`）
 
 ### 1.1 网络边界与抗滥用约束
-- **单网卡子网绑定**：Windows 宿主 `LanDiscoveryService` 仅绑定用户在 WinUI 中选定的监听网卡 IPv4 地址，仅向该接口计算出的子网定向广播地址与持久设备表中的 `LastKnownIp:45876` 发送探测，**不向全局 `255.255.255.255` 或虚拟网卡/VPN 泛洪**。
+- **单网卡子网绑定与广播回退**：Windows 宿主 `LanDiscoveryService` 优先绑定用户在 WinUI 中选定的监听网卡 IPv4 地址，并优先向该接口计算出的子网定向广播地址与持久设备表中的 `LastKnownIp:45876` 发送探测；仅在未绑定特定网卡或所选接口无可用子网定向广播地址时回退至 `255.255.255.255`（`IPAddress.Broadcast`）。
 - **公用网络广播抑制**：Windows 端通过系统网络位置感知（NLA `INetworkListManager` COM 接口）检测所选网卡类别；当网络为 `Public`（公用网络）时默认抑制周期广播并在界面提示防火墙拦截风险，仅在用户手动扫描或单播响应时发包。
 - **容量、窗口与限流边界**：
   - 双端统一采用 **30 秒过期窗口**；**不接受任何未认证的 `hcl_bye` 下线帧**，防止局域网伪造报文秒删合法设备。
   - 发现缓存上限为 **32 条**（Windows 单源 IP 最多 4 条，HarmonyOS 单源 IP 最多 2 条），超出时淘汰最旧条目；对同一源 IP 的 `hcl_probe` 回复实施冷却限流，UI 刷新通知以 500ms 节流。
-- **手机端隐私与功耗保护**：
+- **手机端隐私、功耗与套接字生命周期保护**：
   - HarmonyOS 端**不进行后台或主页周期广播**，且在 UDP 报文中仅使用每次启动随机生成的临时发现 ID（`hm-<hex>`），绝不广播长期设备标识符 `clientInstanceId`。
+  - UDP `45876` 套接字创建采用单飞锁（`ensureSocketPromise`）、代际校验与关闭等待（`closingSocketPromise`），在 `bind()` 之前注册 `message`（外包 `try/catch`）、`error`、`close` 监听；退后台（`stopPhoneDiscoveryResponder`）或关闭自动扫描时立即关闭释放套接字，回前台或手动扫描时干净重建，杜绝并发双套接字孤儿泄漏与长期驻留导致 `rx_queue` 满溢停读。
   - 收到电脑 `hcl_beacon` 时仅缓存 `(ip, httpsPort, deviceName)`，**不自动并发请求 HTTPS 接口**；仅当用户主动点击某台候选电脑发起配对时，才单点请求 `GET /v1/discover/info`。
 
 ### 1.2 UDP 帧格式（UTF-8 JSON，不含任何凭据）

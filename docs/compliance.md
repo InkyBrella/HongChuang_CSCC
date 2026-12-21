@@ -2,7 +2,7 @@
 
 依据《2026 全国大学生计算机系统能力大赛操作系统设计赛华东区域赛技术方案》。赛道：**鸿蒙操作系统专项赛 · 方向（2）基于鸿蒙操作系统开发用户级应用程序**。
 
-状态一栏已对齐功能封板代码与文档基线；标“【待填】”的字段为参赛学生实名报名与网盘视频信息，正式提交前由队长核对填实即可清零。
+状态一栏已对齐最新 `main` 代码、构建验收与文档基线；团队实名分工、基础版本归属、演示视频链接与应用图标来源均已填实。
 
 ## 1. 队伍与项目信息
 
@@ -23,7 +23,7 @@
 | 条款 | 赛事要求 | 本仓库落实方式 | 当前状态 |
 | --- | --- | --- | --- |
 | 一.1 | 在官网发布的题目中选择赛题 | 已确认赛题 `2026年操作系统设计赛-华东区域赛-鸿蒙专项`，写入上表、[README.md](../README.md) 与 [docs/design-document.md](design-document.md) 首页 | **✅ 已完成** |
-| 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与测试资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)；设计文档第 13 章专设章节说明 | **✅ 已完成**（待确认应用图标来源） |
+| 一.2 | 复制的非本队代码和文档在原位置标明来源，并在设计文档和 PPT 中总体说明 | 依赖与测试资源统一登记于 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)（含应用图标来源说明）；设计文档第 13 章专设章节说明 | **✅ 已完成** |
 | 一.3 | 基于已有作品的，首次提交标明基础版本，并在设计文档和答辩 PPT 单独章节说明增量 | [docs/base-version.md](base-version.md) 与设计文档第 12 章完整披露基础版本演进脉络与本赛事全新增量模块 | **✅ 已完成** |
 | 一.4 | 源代码遵循开源协议；文档遵循 CC-BY-SA 4.0 | 根目录 [LICENSE](../LICENSE)（Apache-2.0）、[LICENSE-docs](../LICENSE-docs)（CC BY-SA 4.0）、[NOTICE](../NOTICE) | **✅ 已完成** |
 | 三.3 | 完整工程文件：带注释的源代码、辅助编译和搭建环境的文件 | `harmonyos/` 与 `windows/` 双端全量模块均具备规范的架构与接口注释（鸿蒙端与应用层采用中文注释，部分 `.NET` 核心协议/媒体/存储模块采用标准英文 XML 文档注释）；[README.md](../README.md) 提供完整构建与复现命令 | **✅ 已完成** |
@@ -31,7 +31,7 @@
 | 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.github/workflows/ci.yml`（Linux + Windows 全解决方案双流水线）、`.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、`docs/benchmarks/`、`docs/teaching/` 及线性阶段提交历史 | **✅ 已完成** |
 | 三.3 | 演示视频上传至百度网盘，在设计文档和项目仓库 `README.md` 内双处做链接 | 已在 [README.md](../README.md)（顶部与第 5 节）和 [docs/design-document.md](design-document.md) 首页双处填入百度网盘链接与提取码（PR #7） | **✅ 已填入**（待无痕窗口验链） |
 | 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内使用 HTTPS 推送，提交纯仓库地址 | 已绑定官方希冀 GitLab HTTPS 远端 `gitlab`（不使用 SSH，提交网址不带多余后缀） | **✅ 已绑定远端** |
-| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交）、本地预检与双平台 CI 校验及人工职责边界 | **✅ 已完成**（待填成员姓名） |
+| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交）、本地预检与双平台 CI 校验、成员实名分工及人工职责边界 | **✅ 已完成** |
 
 ## 3. 功能界面外壳清零台账（100% 清零）
 
@@ -44,9 +44,9 @@
 
 ## 4. 最终提交前人工核查清单
 
-- [ ] 将 `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md` 中仅剩的团队实名分工、基础版本归属与图标来源信息填实，确认全仓检索 `【待填` 结果为 0。
-- [x] 全套标准 `xUnit` 测试（`dotnet test`）与 Windows 6 工程 Release `-warnaserror` 零警告编译通过，除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外其余全部受控文件无 UTF-8 BOM（HarmonyOS 侧本次同步改动须在 DevEco Studio 执行 `hvigorw assembleHap` 与真机复验）。
-- [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档（E6 真机 240fps 秒表读数待视频录制时同步补录）。
+- [x] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md`、`README.md` 与 `docs/design-document.md` 中团队实名分工、基础版本归属、应用图标来源（Gemini 生成）及百度网盘视频链接已全部填实，全仓已无残留待填标记。
+- [x] 全套标准 `xUnit` 测试（`dotnet test`）与 Windows 6 工程 Release `-warnaserror` 零警告编译通过，除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外其余全部受控文件无 UTF-8 BOM；PR #6 与 PR #8（含 `BackgroundTransferService.ets`）的 HarmonyOS `hvigorw assembleHap` 编译验收均已通过。
+- [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档；演示视频已确认采用 240fps 录制并上传百度网盘（如需在基准文档列出 E6 抽帧量化毫秒读数，可从成片抽帧补录）。
 - [ ] 执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab，并在网页端无痕窗口核对 `README.md` 链接与百度网盘视频可正常打开；提交平台仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 
 ---

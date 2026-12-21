@@ -6,11 +6,14 @@
 
 ## 1. 设计约束与载荷边界
 
-1. **零剪贴板权限隐私模型**：
-   - HarmonyOS 客户端不在 `module.json5` 中申请 `ohos.permission.READ_PASTEBOARD` 受限权限，仅通过以下三类用户显式意图入口获取待发文本或链接：
+1. **零常驻剪贴板权限隐私模型与前台确认协同**：
+   - HarmonyOS 客户端不在 `module.json5` 中申请 `ohos.permission.READ_PASTEBOARD` 受限权限，仅通过以下用户显式意图入口获取待发文本或链接：
      1. ArkUI 安全控件 `PasteButton` 单次点击临时授权读取系统剪贴板；
      2. 系统级分享面板（`ohos.want.action.sendData` `skills` 冷启动 `onCreate` 与热启动 `onNewWant`，兼容 `@kit.ShareKit` `systemShare.getSharedData` 与标准 `Want` `uri` / `parameters`）；
      3. 用户在「发送确认」页文本框内直接输入或编辑。
+   - **可选前台剪贴板协同开关（均默认关闭）**：
+     - HarmonyOS 端提供 `autoSendClipboardOnForeground` 与 `autoCopyForegroundText` 开关：启用前者时，应用获焦仅通过免权限 `getChangeCount()` 检测变化，**不静默直读剪贴板**，统一弹出底部 5 秒自动取消的模态确认弹窗；仅在用户点击右侧 `PasteButton` 安全控件后才完成读取（且先读完数据再关闭弹窗），并在本地执行疑似验证码、口令、私钥、令牌特征过滤及仅允许 `http://` / `https://` URI 回退。
+     - Windows 端提供 `AutoCopyInboundText` 开关（持久化失败自动回滚）。双端写入本机剪贴板均限制本地作用域，防止云剪贴板漫游或回声死循环：HarmonyOS 使用 `ShareOption.LOCALDEVICE` 并记录自写指纹，Windows 使用 `Clipboard.SetContentWithOptions` 设置 `IsRoamable = false`、`IsAllowedInHistory = false`。
 2. **载荷上限与内容分类**：
    - **正文最大长度**：严格限制为 **64 KiB（`65536` UTF-8 字节）**；超出上限的文本必须改走可恢复文件传输通道，服务端直接拒绝并返回 `413 {"code":"message_too_large"}`（HTTP 请求体硬上限设为 256 KiB 以防御超大 JSON 攻击）。
    - **标题最大长度**：最多保留 `120` 个字符；省略或空白时服务端按类型自动填充默认标题（`"链接分享"` 或 `"文本消息"`）。
@@ -39,7 +42,7 @@
 
 ### 2.2 幂等去重语义与响应状态码
 
-服务端 `MessageStore` 维护按 `(deviceId, requestId)` 复合键索引的幂等表（跨宿主重启从持久化 `messages.json` 恢复，内存额外保留最近 1024 条已清除记录的幂等指纹），所有变更均通过临时文件 `Flush(true)` 加原子 `File.Move(..., overwrite: true)` 落盘（默认保留最近 200 条消息）：
+服务端 `MessageStore` 维护按 `(deviceId, requestId)` 复合键索引的幂等表（跨宿主重启从持久化 `messages.json` 恢复，内存额外保留最近 1024 条已清除记录的幂等指纹），所有变更均通过临时文件 `Flush(true)` 加原子 `File.Move(..., overwrite: true)` 落盘（**按设备保留最近 `200` 条常规消息配额，并对未送达的 `pc_to_phone` 消息单设严格 `200` 条硬上限**，超出部分直接丢弃且不挤占已送达历史）：
 
 | HTTP 状态码 | 响应 JSON 示例 | 触发条件与服务端副作用 |
 | --- | --- | --- |
@@ -72,10 +75,10 @@
 
 ## 4. 电脑 → 手机投递与离线补拉
 
-由于 HarmonyOS NEXT 应用退至后台且无活跃长时任务时控制连接处于主动挂起状态，电脑向某台已配对手机 `targetDeviceId` 发送文本/链接采用**“持久化入库 + 每设备事件日志追加 + 在线实时单播 / 离线按序补拉”**双通道机制：
+由于 HarmonyOS NEXT 应用退至后台且无活跃长时任务时控制连接处于主动挂起状态，电脑向某台已配对手机 `targetDeviceId` 发送文本/链接采用“**持久化入库 + 每设备事件日志追加 + 在线实时单播 / 离线按序补拉**”双通道机制：
 
 1. **服务端写入与单播**：
-   - Windows 端创建 `direction = "pc_to_phone"`、`deliveredToPeer = false` 的持久化消息记录，并向 `targetDeviceId` 专属的有界事件队列追加一条 `type = "message.new"` 事件（详见 [discovery-and-control.md 第 3.4 节](discovery-and-control.md#34-每设备单调序号事件队列与离线补拉get-v1events)）：
+   - Windows 端创建 `direction = "pc_to_phone"`、`deliveredToPeer = false` 的持久化消息记录，并向 `targetDeviceId` 专属的有界事件队列追加一条 `type = "message.new"` 事件（详见 [discovery-and-control.md 第 3.4 节](discovery-and-control.md#34-每设备单调序号事件队列服务端纪元与字节预算分页补拉get-v1events)）：
 
 ```json
 {
@@ -97,7 +100,7 @@
 
    - 若该手机当前 `/v1/control` 在线，服务端立即单播上述 JSON 帧；若手机处于后台挂起或离线状态，事件保留在该设备的 `EventLogStore` 中（若 Windows 宿主在送达前重启，新实例启动时会自动扫描 `messages.json` 中 `deliveredToPeer == false` 的记录重新挂载 `message.new` 事件），等待手机回到前台重连时通过 `GET /v1/events?after=<lastSeq>` 按 `serverEpoch` 与 `hasMore` 字节预算分页补拉。
 2. **手机端按设备串行消费与送达确认（`message.ack`）**：
-   - 手机端按 `deviceId` 建立单条异步串行处理链统一调度实时控制帧与 `GET /v1/events` 补拉页，严格遵循**“先完成消息持久化落盘 → 再写入 `seen-eids` 去重表与推进 `last-seq` 游标 → 最后回发 `message.ack`”**的原子顺序，杜绝落盘前崩溃漏消息或并发交错竞态。
+   - 手机端按 `deviceId` 建立单条异步串行处理链统一调度实时控制帧与 `GET /v1/events` 补拉页，严格遵循“**先完成消息持久化落盘 → 再写入 `seen-eids` 去重表与推进 `last-seq` 游标 → 最后回发 `message.ack`**”的原子顺序，杜绝落盘前崩溃漏消息或并发交错竞态。
    - 手机成功落盘该消息后，通过 `/v1/control` 回传确认帧：
 
 ```json
