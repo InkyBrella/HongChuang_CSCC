@@ -158,8 +158,17 @@ async function syncBackgroundRunning(context: common.Context, allowStart: boolea
     }
     let agent: WantAgent | undefined = undefined;
     try {
+      const abilityCtx: common.UIAbilityContext = context as common.UIAbilityContext;
+      const resolvedBundleName: string =
+        abilityCtx.abilityInfo !== undefined && abilityCtx.abilityInfo.bundleName.length > 0
+          ? abilityCtx.abilityInfo.bundleName
+          : context.applicationInfo.name;
+      const resolvedAbilityName: string =
+        abilityCtx.abilityInfo !== undefined && abilityCtx.abilityInfo.name.length > 0
+          ? abilityCtx.abilityInfo.name
+          : 'EntryAbility';
       const info: wantAgent.WantAgentInfo = {
-        wants: [{ bundleName: 'com.example.hongchuanglink', abilityName: 'EntryAbility' }],
+        wants: [{ bundleName: resolvedBundleName, abilityName: resolvedAbilityName }],
         actionType: wantAgent.OperationType.START_ABILITY,
         requestCode: 0,
         actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]

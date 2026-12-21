@@ -109,7 +109,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
      dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./lab3-w12 --rounds 1 --only e8 --max-in-flight 12
      ```
      定量绘制“窗口大小 `W` ↔ 峰值在途帧数 ↔ P95 延迟 ↔ 丢帧率 / 有效帧率”的权衡曲线（同时对照 `ackWindowOnly` 与 `withAckWindow`）。
-   - **Linux 内核队列进阶选做（需 `root` / `CAP_NET_ADMIN`）**：可尝试在环回网卡临时挂载 `sudo tc qdisc add dev lo root tbf rate 2mbit burst 32kbit latency 400ms`（实验后务必执行 `sudo tc qdisc del dev lo root` 清理），关闭 `bandwidthLimitKbps`（置 `0` 旁路独立 TCP 瓶颈代理）后直接观察真实 Linux 内核 TCP 队列膨胀。
+   - **Linux 内核队列进阶选做（需 `root` / `CAP_NET_ADMIN`）**：可尝试在环回网卡临时挂载 `sudo tc qdisc add dev lo root tbf rate 2mbit burst 32kbit latency 400ms`（实验后务必执行 `sudo tc qdisc del dev lo root` 清理），在源码 `windows/HongChuangLink.Probe/BenchmarkSuiteRunner.cs`（`const int bottleneckKbps = 2000;`，非命令行参数）处将其临时改为 `0` 以旁路独立 TCP 瓶颈代理，从而直接观察真实 Linux 内核 TCP 队列膨胀。
 3. **真机进阶选做（15 分）**：在配对完成的 HarmonyOS NEXT 真机上进入「共享屏幕」页，打开底部的**「毫秒级电子秒表（供 240fps 慢动作玻璃到玻璃测延）」**开关并发起投屏；用另一部手机开启 240fps 慢动作模式同框拍下手机屏幕秒表读数 $T_{\text{phone}}$ 与电脑投屏窗口秒表读数 $T_{\text{pc}}$。由于电脑端显示画面必然滞后于手机原生屏幕（$T_{\text{phone}} \ge T_{\text{pc}}$，且手机内置秒表按 `16 ms` 周期刷新并在 `100000 ms` 处回绕），连续随机抽帧 10 次计算物理端到端延迟：
    $$\Delta T = (T_{\text{phone}} - T_{\text{pc}} + 100000) \bmod 100000$$
    统计中位数与范围，并与桌面端 HUD（`Ctrl+Shift+D`）显示的分跳耗时之和进行对照分析。
