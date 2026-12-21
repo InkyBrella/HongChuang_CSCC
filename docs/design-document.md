@@ -336,7 +336,7 @@ sequenceDiagram
 2. **后台静默唤醒边界**：无活跃长时任务退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐。
 3. **桌面端 GPU 零拷贝渲染演进**：当前 Windows 端采用 Media Foundation 低延迟解码配合 SSE2 SIMD `NV12→BGRA` 转换（1080p30 单帧解码+转换合计约 `7 ms`，CPU 余量充裕）；后续可进一步引入 D3D11VA 硬件纹理解码与 WinUI `SwapChainPanel` HLSL 着色器直渲，彻底消除桌面端 CPU 内存像素搬运。
 4. **面向鸿蒙生态新能力的演进规划**：在保持跨异构纯开放协议栈不变的前提下，后续版本可对接 **HUKS 匿名硬件密钥证明（Key Attestation）** 将 `clientKeyTier` 从“自报标签”升级为服务端可验证的硬件证书链；探索在支持 **星闪（NearLink）** 硬件的设备上提供更低微秒级空口时延的物理承载备选；并在当前已实现的系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `downloadTemplate`）基础上，上架申请正式能力后进一步适配自定义样式的 **LiveViewKit 实况窗胶囊**。
-5. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书。
+5. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书（`BackgroundTransferService.ets` 已改为运行时动态读取包名；历史过程文档 `docs/benchmarks/p2-e1-e3.md` 中的 `hdc` 示例命令仍保留当时调试包名作归档参考）。
 
 ---
 
