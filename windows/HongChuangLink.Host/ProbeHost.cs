@@ -100,6 +100,16 @@ public sealed class HostContext
     /// 手机端上传文件校验通过并落入收件箱后的回调通知（在存储锁外触发）。
     /// </summary>
     public Action<UploadCompletedNotification>? OnUploadCompleted { get; init; }
+
+    /// <summary>
+    /// 手机端上传文件分块进度推进、完成或取消时的回调通知（在存储锁外触发）。
+    /// </summary>
+    public Action<UploadProgressNotification>? OnUploadProgressChanged { get; init; }
+
+    /// <summary>
+    /// 手机端显式取消正在进行或未完成的文件上传任务时的回调通知（在存储锁外触发）。
+    /// </summary>
+    public Action<UploadCancelledNotification>? OnUploadCancelled { get; init; }
 }
 
 public static class ProbeHost
@@ -207,6 +217,14 @@ public static class ProbeHost
         if (context.OnUploadCompleted is not null)
         {
             uploadStore.UploadCompleted += context.OnUploadCompleted;
+        }
+        if (context.OnUploadProgressChanged is not null)
+        {
+            uploadStore.UploadProgressChanged += context.OnUploadProgressChanged;
+        }
+        if (context.OnUploadCancelled is not null)
+        {
+            uploadStore.UploadCancelled += context.OnUploadCancelled;
         }
         var events = context.Events;
         var messages = context.Messages ?? new MessageStore(Path.Combine(context.StorageRoot, "messages"));
@@ -1847,17 +1865,24 @@ public static class ProbeHost
         app.MapGet("/v1/offers/{offerId}", async context =>
             await HandleOfferAsync(context, authorize, async () =>
             {
-                var offer = store.GetOffer(context.Request.RouteValues["offerId"] as string);
+                var offerId = context.Request.RouteValues["offerId"] as string;
+                var offer = store.GetOffer(offerId);
                 context.Response.StatusCode = StatusCodes.Status200OK;
                 await context.Response.WriteAsJsonAsync(offer, OfferJson, context.RequestAborted);
+                if (offer.Size == 0)
+                {
+                    store.RecordZeroByteOfferDelivered(offerId);
+                }
             }));
 
         app.MapGet("/v1/offers/{offerId}/chunks/{offset}", async context =>
             await HandleOfferAsync(context, authorize, async () =>
             {
+                var offerId = context.Request.RouteValues["offerId"] as string;
+                var offsetText = context.Request.RouteValues["offset"] as string ?? string.Empty;
                 using var chunk = await store.ReadChunkPooledAsync(
-                    context.Request.RouteValues["offerId"] as string,
-                    context.Request.RouteValues["offset"] as string ?? string.Empty,
+                    offerId,
+                    offsetText,
                     context.RequestAborted);
                 context.Response.StatusCode = StatusCodes.Status200OK;
                 context.Response.ContentType = "application/octet-stream";
@@ -1875,10 +1900,21 @@ public static class ProbeHost
                         pending = pending[slice.Length..];
                     }
 
+                    if (long.TryParse(offsetText, System.Globalization.NumberStyles.None,
+                            System.Globalization.CultureInfo.InvariantCulture, out var throttledOffset))
+                    {
+                        store.RecordChunkDelivered(offerId, throttledOffset, chunk.Length);
+                    }
+
                     return;
                 }
 
                 await context.Response.Body.WriteAsync(chunk.Memory, context.RequestAborted);
+                if (long.TryParse(offsetText, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var parsedOffset))
+                {
+                    store.RecordChunkDelivered(offerId, parsedOffset, chunk.Length);
+                }
             }));
     }
 

@@ -16,6 +16,10 @@ public sealed class DeviceStore : IDisposable
     public const string ModeDefaultOnly = "defaultOnly";
     public const string ModeAllPaired = "allPaired";
 
+    public const string ThemeSystem = "system";
+    public const string ThemeLight = "light";
+    public const string ThemeDark = "dark";
+
     public const string KeyTierHuksTee = "huks_tee";
     public const string KeyTierSoftware = "software";
     public const string KeyTierSymmetric = "symmetric";
@@ -99,11 +103,24 @@ public sealed class DeviceStore : IDisposable
         get { lock (_gate) return _state.AutoCopyInboundText; }
     }
 
+    public string AppThemeMode
+    {
+        get { lock (_gate) return _state.AppThemeMode; }
+    }
+
     public static bool IsValidMode(string? mode) =>
         mode is ModeNever or ModeDefaultOnly or ModeAllPaired;
 
     public static string NormalizeMode(string? mode) =>
         IsValidMode(mode) ? mode! : ModeDefaultOnly;
+
+    public static string NormalizeThemeMode(string? themeMode) =>
+        themeMode?.Trim().ToLowerInvariant() switch
+        {
+            ThemeLight => ThemeLight,
+            ThemeDark => ThemeDark,
+            _ => ThemeSystem,
+        };
 
     public IReadOnlyList<PairedDeviceInfo> GetDevices()
     {
@@ -527,6 +544,33 @@ public sealed class DeviceStore : IDisposable
         return true;
     }
 
+    public bool UpdateAppThemeMode(string? themeMode)
+    {
+        var normalized = NormalizeThemeMode(themeMode);
+        lock (_gate)
+        {
+            if (string.Equals(_state.AppThemeMode, normalized, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var previous = _state.AppThemeMode;
+            _state.AppThemeMode = normalized;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AppThemeMode = previous;
+                throw;
+            }
+        }
+
+        NotifyChanged();
+        return true;
+    }
+
     /// <summary>
     /// Records activity for a device. Every authorized request lands here, so the timestamp stays in memory
     /// and reaches disk with the next save; only a changed address is written at once, because discovery
@@ -851,7 +895,8 @@ public sealed class DeviceStore : IDisposable
                     {
                         AutoScanEnabled = parsed.AutoScanEnabled,
                         AutoConnectMode = NormalizeMode(parsed.AutoConnectMode),
-                        AutoCopyInboundText = parsed.AutoCopyInboundText
+                        AutoCopyInboundText = parsed.AutoCopyInboundText,
+                        AppThemeMode = NormalizeThemeMode(parsed.AppThemeMode)
                     };
                     foreach (var device in parsed.Devices ?? [])
                     {
@@ -914,6 +959,7 @@ public sealed class DeviceStore : IDisposable
         AutoScanEnabled = true,
         AutoConnectMode = ModeDefaultOnly,
         AutoCopyInboundText = false,
+        AppThemeMode = ThemeSystem,
         Devices = []
     };
 
@@ -1049,6 +1095,7 @@ public sealed class DeviceStore : IDisposable
         public bool AutoScanEnabled { get; set; } = true;
         public string AutoConnectMode { get; set; } = ModeDefaultOnly;
         public bool AutoCopyInboundText { get; set; }
+        public string AppThemeMode { get; set; } = ThemeSystem;
         public List<DeviceEntry> Devices { get; set; } = [];
     }
 

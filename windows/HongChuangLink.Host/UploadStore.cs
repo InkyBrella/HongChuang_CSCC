@@ -21,6 +21,27 @@ public sealed record UploadCompletedNotification(
     string? OwnerDeviceId);
 
 /// <summary>
+/// 文件分块上传过程中的实时进度通知载荷（始终在存储锁外分发）。
+/// </summary>
+public sealed record UploadProgressNotification(
+    string UploadId,
+    string FileName,
+    long CommittedBytes,
+    long TotalBytes,
+    string State,
+    string? OwnerDeviceId);
+
+/// <summary>
+/// 手机端主动取消未完成上传会话后的通知载荷（始终在存储锁外单次分发）。
+/// </summary>
+public sealed record UploadCancelledNotification(
+    string UploadId,
+    string FileName,
+    long CommittedBytes,
+    long TotalBytes,
+    string? OwnerDeviceId);
+
+/// <summary>
 /// 上传生命周期中的协议与存储异常。
 /// </summary>
 public sealed class UploadException : Exception
@@ -98,6 +119,16 @@ public sealed class UploadStore : IDisposable
     public event Action<UploadCompletedNotification>? UploadCompleted;
 
     /// <summary>
+    /// 当上传任务创建、分块偏移推进、完成、失败或取消时，在释放内部锁之后触发。
+    /// </summary>
+    public event Action<UploadProgressNotification>? UploadProgressChanged;
+
+    /// <summary>
+    /// 当客户端显式取消未完成的上传任务并完成元数据与临时文件清理后，在释放内部锁之后触发一次。
+    /// </summary>
+    public event Action<UploadCancelledNotification>? UploadCancelled;
+
+    /// <summary>
     /// 初始化上传存储目录并立即扫描磁盘现有元数据执行崩溃一致性自检与状态恢复。
     /// </summary>
     public UploadStore(string root, string? inbox = null, int commitIntervalChunks = 1,
@@ -150,6 +181,8 @@ public sealed class UploadStore : IDisposable
         }
 
         var owner = NormalizeOwner(ownerDeviceId);
+        List<UploadProgressNotification>? progressNotices = null;
+        (UploadStatus Status, bool Created) createResult;
 
         await _gate.WaitAsync(cancellationToken);
         try
@@ -202,6 +235,10 @@ public sealed class UploadStore : IDisposable
 
                     CloseRuntimeResources(stale);
                     TryDelete(Path.Combine(UploadDirectory(stale.UploadId), DataFile));
+                    if (ToProgressNotification(stale) is { } staleNotice)
+                    {
+                        (progressNotices ??= []).Add(staleNotice);
+                    }
                 }
             }
 
@@ -233,12 +270,20 @@ public sealed class UploadStore : IDisposable
             Persist(record);
             _byId[uploadId] = record;
             _byRequestId[record.RequestId] = uploadId;
-            return (ToStatus(record), true);
+            if (ToProgressNotification(record) is { } createdNotice)
+            {
+                (progressNotices ??= []).Add(createdNotice);
+            }
+
+            createResult = (ToStatus(record), true);
         }
         finally
         {
             ReleaseGateQuietly();
         }
+
+        NotifyUploadProgressBatch(progressNotices);
+        return createResult;
     }
 
     /// <summary>
@@ -558,7 +603,12 @@ public sealed class UploadStore : IDisposable
                     }
                 }
 
-                return ToStatus(record);
+                var chunkProgressNotice = ToProgressNotification(record);
+                var chunkResult = ToStatus(record);
+                gateHeld = false;
+                ReleaseGateQuietly();
+                NotifyUploadProgress(chunkProgressNotice);
+                return chunkResult;
             }
             finally
             {
@@ -584,6 +634,7 @@ public sealed class UploadStore : IDisposable
         string? ownerDeviceId = null)
     {
         UploadCompletedNotification? completedNotification = null;
+        UploadProgressNotification? progressNotification = null;
         UploadStatus resultStatus;
         var gateHeld = false;
 
@@ -690,6 +741,7 @@ public sealed class UploadStore : IDisposable
                     record.UpdatedAtUtc = _clock.GetUtcNow();
                     Persist(record);
                     CloseRuntimeResources(record);
+                    progressNotification = ToProgressNotification(record);
                     throw new UploadException(422, "integrity_check_failed");
                 }
 
@@ -766,6 +818,7 @@ public sealed class UploadStore : IDisposable
                     }
 
                     CloseRuntimeResources(record);
+                    progressNotification = ToProgressNotification(record);
                     completedNotification = new UploadCompletedNotification(
                         record.UploadId,
                         record.FileName,
@@ -781,6 +834,7 @@ public sealed class UploadStore : IDisposable
                     record.UpdatedAtUtc = _clock.GetUtcNow();
                     Persist(record);
                     CloseRuntimeResources(record);
+                    progressNotification = ToProgressNotification(record);
                     throw new UploadException(422, "integrity_check_failed");
                 }
             }
@@ -855,6 +909,7 @@ public sealed class UploadStore : IDisposable
                     record.UpdatedAtUtc = _clock.GetUtcNow();
                     Persist(record);
                     CloseRuntimeResources(record);
+                    progressNotification = ToProgressNotification(record);
                     throw new UploadException(422, "integrity_check_failed");
                 }
 
@@ -917,6 +972,7 @@ public sealed class UploadStore : IDisposable
                 }
 
                 CloseRuntimeResources(record);
+                progressNotification = ToProgressNotification(record);
                 completedNotification = new UploadCompletedNotification(
                     record.UploadId,
                     record.FileName,
@@ -933,6 +989,8 @@ public sealed class UploadStore : IDisposable
             {
                 ReleaseGateQuietly();
             }
+
+            NotifyUploadProgress(progressNotification);
         }
 
         if (completedNotification is not null)
@@ -1026,7 +1084,21 @@ public sealed class UploadStore : IDisposable
 
             CloseRuntimeResources(record);
             TryDelete(Path.Combine(UploadDirectory(record.UploadId), DataFile));
-            return ToStatus(record);
+            var cancelledProgress = ToProgressNotification(record);
+            var cancelledNotice = UploadCancelled is null
+                ? null
+                : new UploadCancelledNotification(
+                    record.UploadId,
+                    record.FileName,
+                    record.CommittedOffset,
+                    record.Size,
+                    record.OwnerDeviceId);
+            var cancelledResult = ToStatus(record);
+            gateHeld = false;
+            ReleaseGateQuietly();
+            NotifyUploadProgress(cancelledProgress);
+            NotifyUploadCancelled(cancelledNotice);
+            return cancelledResult;
         }
         finally
         {
@@ -1067,6 +1139,7 @@ public sealed class UploadStore : IDisposable
 
             var purged = 0;
             var dirsToDelete = new List<string>();
+            List<UploadProgressNotification>? purgedProgress = null;
             var detachedPriming = new List<(Task<IncrementalHash>? Task, CancellationTokenSource? Cts)>();
             var targets = _byId.Values
                 .Where(record => record.State != Completed &&
@@ -1077,6 +1150,12 @@ public sealed class UploadStore : IDisposable
                 if (record.PrimingHashTask is not null)
                 {
                     detachedPriming.Add(DetachPrimingForAwaitLocked(record));
+                }
+
+                record.State = Cancelled;
+                if (ToProgressNotification(record) is { } purgedNotice)
+                {
+                    (purgedProgress ??= []).Add(purgedNotice);
                 }
 
                 CloseRuntimeResources(record);
@@ -1095,6 +1174,7 @@ public sealed class UploadStore : IDisposable
             // Windows directory deletion succeeds cleanly without sharing violations.
             gateHeld = false;
             ReleaseGateQuietly();
+            NotifyUploadProgressBatch(purgedProgress);
             try
             {
                 foreach (var (primingTask, primingCts) in detachedPriming)
@@ -1792,6 +1872,64 @@ public sealed class UploadStore : IDisposable
 
         var stem = Path.GetFileNameWithoutExtension(fileName).TrimEnd(' ', '.');
         return !ReservedNames.Contains(stem);
+    }
+
+    private UploadProgressNotification? ToProgressNotification(UploadRecord record) =>
+        UploadProgressChanged is null
+            ? null
+            : new UploadProgressNotification(
+                record.UploadId,
+                record.FileName,
+                record.CommittedOffset,
+                record.Size,
+                record.State,
+                record.OwnerDeviceId);
+
+    private void NotifyUploadProgress(UploadProgressNotification? notification)
+    {
+        if (notification is null)
+        {
+            return;
+        }
+
+        try
+        {
+            UploadProgressChanged?.Invoke(notification);
+        }
+        catch (Exception)
+        {
+            // UI 或外部观察者异常不得中断上传存储状态机。
+        }
+    }
+
+    private void NotifyUploadProgressBatch(List<UploadProgressNotification>? notifications)
+    {
+        if (notifications is null)
+        {
+            return;
+        }
+
+        foreach (var item in notifications)
+        {
+            NotifyUploadProgress(item);
+        }
+    }
+
+    private void NotifyUploadCancelled(UploadCancelledNotification? notification)
+    {
+        if (notification is null)
+        {
+            return;
+        }
+
+        try
+        {
+            UploadCancelled?.Invoke(notification);
+        }
+        catch (Exception)
+        {
+            // UI 或外部观察者异常不得中断取消流程。
+        }
     }
 
     private sealed class UploadRecord

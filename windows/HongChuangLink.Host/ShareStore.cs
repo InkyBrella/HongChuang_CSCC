@@ -13,15 +13,18 @@ public sealed record ShareOffer(string OfferId, string FileName, long Size, stri
     IReadOnlyList<string>? ChunkSha256 = null);
 
 /// <summary>
-/// 桌面端当前反向分享槽位的公开状态快照（none 或 active）。
+/// 桌面端当前反向分享槽位的公开状态快照（none 或 active，附带手机端实时拉取进度统计）。
 /// </summary>
 public sealed record ShareStatus(string State, string? OfferId = null, string? FileName = null,
-    long? Size = null, string? Sha256 = null, int? ChunkSize = null)
+    long? Size = null, string? Sha256 = null, int? ChunkSize = null,
+    long TransferredBytes = 0, bool IsTransferActive = false, bool IsTransferCompleted = false)
 {
     public static ShareStatus None { get; } = new("none");
 
-    public static ShareStatus Active(ShareOffer offer) =>
-        new("active", offer.OfferId, offer.FileName, offer.Size, offer.Sha256, offer.ChunkSize);
+    public static ShareStatus Active(ShareOffer offer, long transferredBytes = 0, bool isTransferActive = false,
+        bool isTransferCompleted = false) =>
+        new("active", offer.OfferId, offer.FileName, offer.Size, offer.Sha256, offer.ChunkSize,
+            transferredBytes, isTransferActive, isTransferCompleted);
 }
 
 /// <summary>
@@ -89,6 +92,11 @@ public sealed class ShareStore : IDisposable
     public event Action<ShareStatus>? Changed;
 
     /// <summary>
+    /// 在手机端拉取分享分块进度推进时于锁外触发，仅用于刷新桌面 UI 实时传输进度条（不重复发送控制面信令）。
+    /// </summary>
+    public event Action<ShareStatus>? TransferProgressChanged;
+
+    /// <summary>
     /// 查询当前反向分享状态；若底层源文件已被外部删除或修改则自动触发即时退役并返回 None。
     /// </summary>
     public ShareStatus GetStatus()
@@ -106,7 +114,7 @@ public sealed class ShareStore : IDisposable
                 return ShareStatus.None;
             }
 
-            return ShareStatus.Active(_active.Offer);
+            return _active.ToStatusSnapshot();
         }
     }
 
@@ -253,6 +261,73 @@ public sealed class ShareStore : IDisposable
         catch (Exception)
         {
             // 外部事件观察者的异常不得中断分享核心状态机账本。
+        }
+    }
+
+    /// <summary>
+    /// 记录指定活动分享分块已成功写入网络响应流，并在锁外向桌面观察者广播最新拉取进度。
+    /// </summary>
+    public void RecordChunkDelivered(string? offerId, long offset, int length)
+    {
+        if (string.IsNullOrEmpty(offerId) || offset < 0 || length < 0)
+        {
+            return;
+        }
+
+        ShareEntry? entry;
+        lock (_stateGate)
+        {
+            entry = _active;
+            if (entry is null || !string.Equals(entry.Offer.OfferId, offerId, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
+
+        var status = entry.RecordChunkDelivered(offset, length);
+        if (status is not null)
+        {
+            NotifyTransferProgress(status);
+        }
+    }
+
+    /// <summary>
+    /// 对 0 字节空文件分享在客户端拉取详情后标记传输完成。
+    /// </summary>
+    public void RecordZeroByteOfferDelivered(string? offerId)
+    {
+        if (string.IsNullOrEmpty(offerId))
+        {
+            return;
+        }
+
+        ShareEntry? entry;
+        lock (_stateGate)
+        {
+            entry = _active;
+            if (entry is null || !string.Equals(entry.Offer.OfferId, offerId, StringComparison.Ordinal) ||
+                entry.Offer.Size != 0)
+            {
+                return;
+            }
+        }
+
+        var status = entry.MarkZeroByteCompleted();
+        if (status is not null)
+        {
+            NotifyTransferProgress(status);
+        }
+    }
+
+    private void NotifyTransferProgress(ShareStatus status)
+    {
+        try
+        {
+            TransferProgressChanged?.Invoke(status);
+        }
+        catch (Exception)
+        {
+            // UI 进度观察者异常不得中断数据面传输。
         }
     }
 
@@ -601,9 +676,15 @@ public sealed class ShareStore : IDisposable
     private sealed class ShareEntry : IDisposable
     {
         private readonly object _handleGate = new();
+        private readonly object _progressGate = new();
+        private readonly bool[] _deliveredChunks;
         private SafeFileHandle? _handle;
         private int _readers;
         private bool _retired;
+        private long _transferredBytes;
+        private int _deliveredCount;
+        private bool _transferStarted;
+        private bool _transferCompleted;
 
         public ShareEntry(ShareOffer offer, ShareOffer detailedOffer, string sourcePath,
             DateTime lastWriteTimeUtc, byte[][] chunkDigests, string[] chunkDigestHex, SafeFileHandle handle)
@@ -614,7 +695,87 @@ public sealed class ShareStore : IDisposable
             LastWriteTimeUtc = lastWriteTimeUtc;
             ChunkDigests = chunkDigests;
             ChunkDigestHex = chunkDigestHex;
+            _deliveredChunks = chunkDigests.Length > 0 ? new bool[chunkDigests.Length] : [];
             _handle = handle;
+        }
+
+        public ShareStatus ToStatusSnapshot()
+        {
+            lock (_progressGate)
+            {
+                return ShareStatus.Active(
+                    Offer,
+                    _transferredBytes,
+                    _transferStarted && !_transferCompleted,
+                    _transferCompleted);
+            }
+        }
+
+        public ShareStatus? RecordChunkDelivered(long offset, int length)
+        {
+            if (Offer.ChunkSize <= 0 || _deliveredChunks.Length == 0)
+            {
+                return null;
+            }
+
+            var indexLong = offset / Offer.ChunkSize;
+            if (indexLong < 0 || indexLong >= _deliveredChunks.Length)
+            {
+                return null;
+            }
+
+            var index = (int)indexLong;
+            lock (_progressGate)
+            {
+                if (_retired)
+                {
+                    return null;
+                }
+
+                // 若上一轮已全部下载完成且手机重新从第 0 块发起新一轮下载，则自动重置计数以显示新一轮进度。
+                if (_transferCompleted && index == 0)
+                {
+                    Array.Clear(_deliveredChunks);
+                    _transferredBytes = 0;
+                    _deliveredCount = 0;
+                    _transferCompleted = false;
+                }
+
+                _transferStarted = true;
+                if (!_deliveredChunks[index])
+                {
+                    _deliveredChunks[index] = true;
+                    _transferredBytes = Math.Min(Offer.Size, _transferredBytes + length);
+                    _deliveredCount++;
+                    if (_deliveredCount >= _deliveredChunks.Length)
+                    {
+                        _transferredBytes = Offer.Size;
+                        _transferCompleted = true;
+                    }
+                }
+
+                return ShareStatus.Active(
+                    Offer,
+                    _transferredBytes,
+                    _transferStarted && !_transferCompleted,
+                    _transferCompleted);
+            }
+        }
+
+        public ShareStatus? MarkZeroByteCompleted()
+        {
+            lock (_progressGate)
+            {
+                if (_retired || Offer.Size != 0)
+                {
+                    return null;
+                }
+
+                _transferStarted = true;
+                _transferCompleted = true;
+                _transferredBytes = 0;
+                return ShareStatus.Active(Offer, 0, false, true);
+            }
         }
 
         public ShareOffer Offer { get; }
