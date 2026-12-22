@@ -196,7 +196,7 @@ sequenceDiagram
     Win->>Win: 用户点击「开启 2 分钟免扫码配对窗口」(默认关闭)
     HM->>HM: HUKS TEE 内生成不可导出 ECDSA P-256 密钥对，生成随机 Np
     HM->>Win: POST /v1/pair/requests (clientInstanceId, SPKI公钥, Commit=SHA256(Np))
-    Win-->>HM: 201 Created (requestId, Ns, pollToken; 单窗跨源硬上限 3 次 Ns 发放)
+    Win-->>HM: 201 Created (requestId, Ns, pollToken；单窗跨源硬上限 3 次 Ns 发放)
     HM->>Win: POST /v1/pair/requests/{id}/reveal (揭示 Np)
     Win->>Win: 恒定时间核验 SHA256(Np)==Commit (不匹配/替换/取消/拒绝满3次立即熔断关窗)
     HM->>User: 独立计算并展示 6 位 SAS 码
@@ -362,7 +362,7 @@ sequenceDiagram
 
 ## 12. 基础版本与本赛事增量贡献
 
-本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、26 项 `xUnit` 自动化测试套件及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
+本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、29 项 `xUnit` 自动化测试套件及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
 
 ---
 

@@ -33,10 +33,10 @@
 
 ### 2.2 编译与基线自检
 
-在仓库根目录执行以下命令，确认工程零警告构建且自动化测试通过（Windows 下 26 项全部通过；Linux 下仅 Windows 专属 Media Foundation 测试标记为 Skipped，即 `25 Passed / 1 Skipped`）：
+在仓库根目录执行以下命令，确认工程零警告构建且自动化测试通过（Windows 下 29 项全部通过；Linux 下仅 Windows 专属 Media Foundation 测试标记为 Skipped，即 `28 Passed / 1 Skipped`）：
 
 ```powershell
-# Windows PowerShell（编译全解决方案并运行全部 26 项 xUnit 测试）
+# Windows PowerShell（编译全解决方案并运行全部 29 项 xUnit 测试）
 dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 ```

@@ -57,7 +57,7 @@
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
 | `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
 | `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
-| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**26 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
+| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**29 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
 | `windows/scripts/` · `windows/installer/` | 自包含发布打包脚本（`package-release.ps1`）与 Inno Setup 6 安装器脚本（`HongChuangLink.iss`，含防火墙限定放行与卸载数据清理提示） |
 | `.github/workflows/` · `.gitlab-ci.yml` | GitHub Actions Linux + Windows 双平台 CI（含 UTF-8 BOM 门禁）、Windows 最小权限草稿发版流水线及 GitLab CI 配置 |
 | `protocol/` | 跨操作系统线级通信协议规范分册与跨端共享密码学测试向量（`protocol/test-vectors/auth-and-sas-v1.json`） |
@@ -76,7 +76,7 @@
 # 1. 全解决方案 Release 零警告构建（0 warnings, 0 errors）
 dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 
-# 2. 运行全套 26 项标准 xUnit 集成与跨端测试向量套件
+# 2. 运行全套 29 项标准 xUnit 集成与跨端测试向量套件
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
 # 3. 一键复现 5 轮 E1–E11 性能、崩溃快照检验与 2 Mbps 弱网流控基准

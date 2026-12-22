@@ -47,7 +47,7 @@
 - [x] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md`、`README.md` 与 `docs/design-document.md` 中团队实名分工、基础版本归属、应用图标来源（Gemini 生成）及百度网盘视频链接已全部填实，全仓已无残留待填标记。
 - [x] 全套标准 `xUnit` 测试（`dotnet test`）与 Windows 6 工程 Release `-warnaserror` 零警告编译通过，除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外其余全部受控文件无 UTF-8 BOM；PR #6 与 PR #8（含 `BackgroundTransferService.ets`）的 HarmonyOS `hvigorw assembleHap` 编译验收均已通过。
 - [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档；演示视频已确认采用 240fps 录制并上传百度网盘（如需在基准文档列出 E6 抽帧量化毫秒读数，可从成片抽帧补录）。
-- [ ] 执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab，并在网页端无痕窗口核对 `README.md` 链接与百度网盘视频可正常打开；提交平台仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
+- [x] 已执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab；提交平台前请人工无痕核对 `README.md` 与百度网盘视频链接可正常打开，并仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 
 ---
 
