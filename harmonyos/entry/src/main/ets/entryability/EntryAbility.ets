@@ -7,6 +7,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { setPairingFilesDir } from '../pairing/PairingAsset';
+import { applyAppThemeMode, loadAppThemeMode } from '../discovery/DeviceSettingsStore';
 import { setAbilityInBackground } from '../services/BackgroundTransferService';
 import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
 import { captureIncomingShareWant, notifyAbilityForeground, notifyWindowFocusActive } from '../services/SystemShareBridge';
@@ -24,6 +25,9 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     setPairingFilesDir(this.context.filesDir);
     setAbilityInBackground(false);
+    loadAppThemeMode(this.context).then((mode) => {
+      applyAppThemeMode(this.context, mode);
+    }).catch(() => {});
     captureIncomingShareWant(want).catch(() => {});
   }
 

@@ -6,7 +6,7 @@
  * 一致性：upsert/remove 保留 needsRepairing 语义，401/吊销后由上层置位为需重新配对。
  * 安全边界：仅在 /v1/devices/self 通过 CA+PIN 校验后才更新端点，不信任明文广播来源。
  */
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import {
   activateDefaultPairingByDevice,
@@ -19,6 +19,8 @@ import { isWindowsEndpoint, PairingCredential, PairingPreview } from '../pairing
 import { invalidateSessionToken } from '../pairing/DeviceKeyAuth';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
+
+export type AppThemeMode = 'system' | 'light' | 'dark';
 
 export interface PairedComputerRecord {
   deviceId: string;
@@ -46,6 +48,7 @@ const clientInstanceIdKey = 'local-client-instance-id-v1';
 const autoCopyForegroundTextKey = 'auto-copy-foreground-text-v1';
 const autoSendClipboardKey = 'auto-send-clipboard-on-foreground-v1';
 const lastPasteboardChangeCountKey = 'last-pasteboard-change-count-v1';
+const appThemeModeKey = 'app-theme-mode-v1';
 let cachedAutoSendClipboard: boolean = false;
 let cachedAutoSendClipboardLoaded: boolean = false;
 let cachedLastPasteboardChangeCount: number = -1;
@@ -158,6 +161,47 @@ export async function saveAutoConnectMode(context: common.Context, mode: AutoCon
   const store = await openStore(context);
   await store.put(autoConnectKey, normalizeMode(mode));
   await store.flush();
+}
+
+export function normalizeAppThemeMode(mode: string): AppThemeMode {
+  if (mode === 'light' || mode === 'dark') {
+    return mode;
+  }
+  return 'system';
+}
+
+export function applyAppThemeMode(context: common.Context, mode: AppThemeMode): void {
+  try {
+    const appCtx = context.getApplicationContext();
+    if (mode === 'dark') {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+    } else if (mode === 'light') {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
+    } else {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    }
+  } catch (_) {
+  }
+}
+
+export async function loadAppThemeMode(context: common.Context): Promise<AppThemeMode> {
+  try {
+    const store = await openStore(context);
+    const value = await store.get(appThemeModeKey, 'system');
+    if (typeof value === 'string') {
+      return normalizeAppThemeMode(value);
+    }
+  } catch (_) {
+  }
+  return 'system';
+}
+
+export async function saveAppThemeMode(context: common.Context, mode: AppThemeMode): Promise<void> {
+  const normalized = normalizeAppThemeMode(mode);
+  const store = await openStore(context);
+  await store.put(appThemeModeKey, normalized);
+  await store.flush();
+  applyAppThemeMode(context, normalized);
 }
 
 export async function loadAutoCopyForegroundText(context: common.Context): Promise<boolean> {

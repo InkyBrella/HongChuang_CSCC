@@ -11,6 +11,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { StoredPairing, loadStoredPairingByDevice } from '../pairing/PairingAsset';
+import { loadPairedComputerRecords, PairedComputerRecord } from '../discovery/DeviceSettingsStore';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 
 /** 消息首选项存储名称。 */
@@ -22,6 +23,9 @@ const pendingOutboundKey: string = 'pending-outbound-v1';
 /** 已收电脑消息列表键名。 */
 const inboundMessagesKey: string = 'inbound-messages-v1';
 
+/** 本机已发送到电脑的消息历史键名。 */
+const sentOutboundMessagesKey: string = 'sent-outbound-v1';
+
 /** 单条消息内容的 UTF-8 字节数协议上限。 */
 export const maxMessageUtf8Bytes: number = 65536;
 
@@ -30,6 +34,9 @@ const maxPendingOutbound: number = 50;
 
 /** 已收电脑消息列表最大保留条数。 */
 const maxRetainedInbound: number = 50;
+
+/** 本机已发送消息历史最大保留条数。 */
+const maxRetainedSent: number = 50;
 
 /** 每台电脑最多记录的近期事件 ID 数量。 */
 const maxRecentEventIds: number = 64;
@@ -73,6 +80,24 @@ export interface InboundComputerMessage {
   seq: number;
 }
 
+/** 本机已成功发送至电脑的消息记录。 */
+export interface SentComputerMessage {
+  /** 消息唯一标识（或请求 ID）。 */
+  messageId: string;
+  /** 目标电脑设备 ID。 */
+  deviceId: string;
+  /** 目标电脑名称。 */
+  deviceName: string;
+  /** 内容类型。 */
+  kind: MessageContentKind;
+  /** 消息标题。 */
+  title: string;
+  /** 消息正文。 */
+  content: string;
+  /** 发送时间戳（毫秒）。 */
+  createdAtMs: number;
+}
+
 /** 发送消息的结果。 */
 export interface SendMessageOutcome {
   /** 发送结果状态。 */
@@ -113,6 +138,17 @@ interface InboundMessagePayload {
   content: string;
   createdAtMs: number;
   seq: number;
+}
+
+/** 已发消息原始载荷（持久化 JSON 结构）。 */
+interface SentMessagePayload {
+  messageId: string;
+  deviceId: string;
+  deviceName: string;
+  kind: string;
+  title: string;
+  content: string;
+  createdAtMs: number;
 }
 
 /** 消息发送请求体。 */
@@ -339,6 +375,98 @@ function parseInboundItems(text: string): InboundComputerMessage[] {
     result.push(item);
   }
   return result;
+}
+
+function parseSentItems(text: string): SentComputerMessage[] {
+  const result: SentComputerMessage[] = [];
+  let parsed: SentMessagePayload[] | null = null;
+  try {
+    parsed = JSON.parse(text) as SentMessagePayload[] | null;
+  } catch (_) {
+    return result;
+  }
+  if (parsed === null || !Array.isArray(parsed)) {
+    return result;
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const record = parsed[i];
+    if (record === null || typeof record.messageId !== 'string' || record.messageId.length === 0 ||
+      typeof record.deviceId !== 'string' ||
+      typeof record.deviceName !== 'string' ||
+      (record.kind !== 'text' && record.kind !== 'link') ||
+      typeof record.title !== 'string' || typeof record.content !== 'string' ||
+      typeof record.createdAtMs !== 'number') {
+      continue;
+    }
+    result.push({
+      messageId: record.messageId,
+      deviceId: record.deviceId,
+      deviceName: record.deviceName.length > 0 ? record.deviceName : 'Windows 电脑',
+      kind: record.kind === 'link' ? 'link' : 'text',
+      title: record.title,
+      content: record.content,
+      createdAtMs: record.createdAtMs
+    });
+  }
+  return result;
+}
+
+async function resolveComputerDisplayName(context: common.Context, deviceId: string): Promise<string> {
+  if (deviceId.length > 0) {
+    try {
+      const records: PairedComputerRecord[] = await loadPairedComputerRecords(context);
+      for (let i = 0; i < records.length; i++) {
+        if (records[i].deviceId === deviceId && records[i].deviceName.length > 0) {
+          return records[i].deviceName;
+        }
+      }
+    } catch (_) {
+    }
+  }
+  return 'Windows 电脑';
+}
+
+async function readSentMessages(context: common.Context): Promise<SentComputerMessage[]> {
+  const store = await getMessageStore(context);
+  const raw = await store.get(sentOutboundMessagesKey, '[]');
+  const text = typeof raw === 'string' ? raw : '[]';
+  return parseSentItems(text);
+}
+
+async function recordSentMessageInternal(
+  context: common.Context,
+  messageId: string,
+  deviceId: string,
+  kind: MessageContentKind,
+  title: string,
+  content: string,
+  createdAtMs: number
+): Promise<void> {
+  const peerName = await resolveComputerDisplayName(context, deviceId);
+  const effectiveId = messageId.length > 0 ? messageId : ('sent-' + String(createdAtMs));
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const items = await readSentMessages(context);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].messageId === effectiveId) {
+        return;
+      }
+    }
+    items.unshift({
+      messageId: effectiveId,
+      deviceId: deviceId,
+      deviceName: peerName,
+      kind: kind,
+      title: title,
+      content: content,
+      createdAtMs: createdAtMs
+    });
+    while (items.length > maxRetainedSent) {
+      items.pop();
+    }
+    const store = await getMessageStore(context);
+    await store.put(sentOutboundMessagesKey, JSON.stringify(items));
+    await store.flush();
+  });
 }
 
 /**
@@ -612,6 +740,16 @@ export async function sendOrQueueMessage(context: common.Context, pairing: Store
       }
     }
     const remainingCount: number = await removePendingByRequestId(context, requestId);
+    await recordSentMessageInternal(
+      context,
+      messageId.length > 0 ? messageId : requestId,
+      pairing.deviceId,
+      kind,
+      title,
+      rawContent,
+      createdAtMs
+    ).catch((): void => {});
+    notifyQueueChanged();
     flushPendingMessages(context, pairing.deviceId).catch((): void => {
     });
     const sentOutcome: SendMessageOutcome = {
@@ -692,6 +830,15 @@ export async function flushPendingMessages(context: common.Context, deviceId: st
       }
       if (response.responseCode === 200 || response.responseCode === 201) {
         await removePendingByRequestId(context, item.requestId);
+        await recordSentMessageInternal(
+          context,
+          item.requestId,
+          item.deviceId,
+          item.kind,
+          item.title,
+          item.content,
+          item.createdAtMs
+        ).catch((): void => {});
         deliveredCount += 1;
         continue;
       }
@@ -808,6 +955,25 @@ export async function clearInboundComputerMessages(context: common.Context): Pro
   await runMessageStoreExclusive(async (): Promise<void> => {
     const store = await getMessageStore(context);
     await store.put(inboundMessagesKey, '[]');
+    await store.flush();
+  });
+  notifyQueueChanged();
+}
+
+/**
+ * 读取本机已发送至电脑的消息历史列表（最新在前）。
+ */
+export async function loadSentComputerMessages(context: common.Context): Promise<SentComputerMessage[]> {
+  return await readSentMessages(context);
+}
+
+/**
+ * 清空本机已发送至电脑的消息历史列表。
+ */
+export async function clearSentComputerMessages(context: common.Context): Promise<void> {
+  await runMessageStoreExclusive(async (): Promise<void> => {
+    const store = await getMessageStore(context);
+    await store.put(sentOutboundMessagesKey, '[]');
     await store.flush();
   });
   notifyQueueChanged();
