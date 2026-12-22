@@ -1,6 +1,6 @@
 # 实验 E1–E11 全量实测基准与可复现验证报告
 
-本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集：可单机复现实验（E1、E2、E3、E4、E5、E7、E8、E10、E11）及真机采样（`p2-e1`/`p2-huks-probe`/`p2-key-tier`/`p2-trust-tier`）原始 JSON 归档于 [docs/benchmarks/data/](data/)，真机 E9 8 步矩阵脱敏对照摘要与负责任披露状态归档于 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，E6 为真机联调 HUD 瞬时采样读数（240fps 物理秒表读数待补拍归档），**严禁任何手工杜撰或估算数字**。
+本报告汇总 **鸿窗互联（HongChuang-Link）** 在实体鸿蒙手机与 Windows 11 物理主机上的全部 11 组实验（E1–E11）实测数据。所有指标均由真实编译产物运行采集：可单机复现实验（E1、E2、E3、E4、E5、E7、E8、E10、E11）及真机采样（`p2-e1`/`p2-huks-probe`/`p2-key-tier`/`p2-trust-tier`）原始 JSON 归档于 [docs/benchmarks/data/](data/)，真机 E9 8 步矩阵脱敏对照摘要与负责任披露状态归档于 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)，E6 含真机联调 HUD 瞬时采样读数与演示视频慢动作双屏秒表抽帧读数（`1080p · 239.76 fps`，`HUAWEI Mate 60 Pro`，`720×1280 @ 30fps` 档；`11` 点等间隔抽样 `P50 = 66 ms`、均值 `73.0 ms`、范围 `51–165 ms`，另有 `t ≈ 12.1 s` 短时抖动峰值 `198 ms`），**严禁任何手工杜撰或估算数字**。
 
 ---
 
@@ -111,7 +111,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 - **真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 联调瞬时采样）**：
   - **`720 × 1280 @ 30 fps` 档位**：采集→编码 Surface 直通零 CPU 像素拷贝，Windows 端 Media Foundation 解码 **`1.28 ms`**，`NV12→BGRA` 转换 **`1.59 ms`**，WinUI 位图呈现 **`6.32 ms`**（桌面端单帧解码+转换+呈现合计仅 **`9.19 ms`**，远低于 `33.33 ms` 帧周期预算）；
   - **`1088 × 1920 @ 30 fps` 高清档位**：稳态接收 **`31.4 fps`** / 呈现 **`31.4 fps`**，手机降级等级 `L0 正常`，在途未确认帧 `0`，Windows 端解码 **`4.03 ms`**，`NV12→BGRA` 转换 **`2.92 ms`**，呈现 **`9.84 ms`**（合计 **`16.79 ms`**，稳态满帧 30 fps）。
-  - *测量口径说明*：上述分跳耗时采自联调稳态时 `ScreenShareWindow` HUD 瞬时观测读数（未导出原始逐帧 JSON）；手机画面已内置**毫秒级电子秒表**，供 240fps 慢动作录像同框标定物理“玻璃到玻璃”延迟（待补拍实测数据后增补归档）。
+  - *测量口径说明*：上述分跳耗时采自联调稳态时 `ScreenShareWindow` HUD 瞬时观测读数（未导出原始逐帧 JSON）；另已通过手机内置**毫秒级电子秒表**在演示视频中完成 `1080p · 239.76 fps`（约 `240fps`，帧间隔 `4.17 ms`）慢动作双屏同框物理“玻璃到玻璃”延迟标定（`HUAWEI Mate 60 Pro`，`720×1280 @ 30 fps`，未导出独立原始 JSON）：`0–20 s` **11 点等间隔抽样**测得 **`P50 = 66 ms`**、均值 **`73.0 ms`**、范围 **`51–165 ms`**（代表性样本帧 `t ≈ 6.2 s`：手机 `94037 ms` − 电脑 `93973 ms` = `64 ms`）；另于 `t ≈ 12.1 s` 如实记录到一次网络/渲染短时抖动峰值 **`198 ms`**（`t = 12.4 s` 恢复至 `65 ms`）。
 
 ### 7.2 Windows 11 主机流式解码与 SSE2 SIMD `NV12→BGRA` 5 轮微秒基准（E7）
 
