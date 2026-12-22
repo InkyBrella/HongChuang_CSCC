@@ -110,6 +110,21 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     /// </summary>
     public event Action<UploadCompletedNotification>? FileUploadCompleted;
 
+    /// <summary>
+    /// 手机端文件上传分块进度推进、完成或取消时触发。
+    /// </summary>
+    public event Action<UploadProgressNotification>? FileUploadProgressChanged;
+
+    /// <summary>
+    /// 手机端主动取消未完成的文件上传任务时触发。
+    /// </summary>
+    public event Action<UploadCancelledNotification>? FileUploadCancelled;
+
+    /// <summary>
+    /// 反向文件分享状态或手机端下载拉取进度变化时触发。
+    /// </summary>
+    public event Action<ShareStatus>? ReverseShareStateChanged;
+
     public bool AutoScanEnabled => ReadDeviceStore(store => store.AutoScanEnabled, true);
 
     public string AutoConnectMode => ReadDeviceStore(store => store.AutoConnectMode, DeviceStore.ModeDefaultOnly);
@@ -259,7 +274,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         Messages = messageStore,
                         StorageRoot = storageRoot,
                         Pairing = pairing,
-                        OnUploadCompleted = OnFileUploadCompleted
+                        OnUploadCompleted = OnFileUploadCompleted,
+                        OnUploadProgressChanged = OnFileUploadProgressChanged,
+                        OnUploadCancelled = OnFileUploadCancelled
                     };
                     var newApp = ProbeHost.BuildForPersistent(address, port, hostContext);
                     discovery = new LanDiscoveryService(identity.ServerId, _deviceName, port,
@@ -274,6 +291,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
                     pairRequests.WindowStateChanged += RaiseDevicesStateChanged;
+                    shareStore.Changed += OnReverseShareChanged;
+                    shareStore.TransferProgressChanged += OnReverseShareChanged;
                     messageStore.MessageReceived += OnInboundMessageReceived;
                     messageStore.Changed += RaiseMessagesStateChanged;
                     SubscribeScreenMedia(hostContext.ScreenMedia);
@@ -317,6 +336,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 if (pairRequests is not null)
                 {
                     pairRequests.WindowStateChanged -= RaiseDevicesStateChanged;
+                }
+
+                if (shareStore is not null)
+                {
+                    shareStore.Changed -= OnReverseShareChanged;
+                    shareStore.TransferProgressChanged -= OnReverseShareChanged;
                 }
 
                 if (messageStore is not null)
@@ -641,6 +666,42 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         catch (Exception)
         {
             // UI 观察者异常不得影响文件上传完成回调。
+        }
+    }
+
+    private void OnFileUploadProgressChanged(UploadProgressNotification notice)
+    {
+        try
+        {
+            FileUploadProgressChanged?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响分块上传吞吐。
+        }
+    }
+
+    private void OnFileUploadCancelled(UploadCancelledNotification notice)
+    {
+        try
+        {
+            FileUploadCancelled?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响上传取消回调。
+        }
+    }
+
+    private void OnReverseShareChanged(ShareStatus status)
+    {
+        try
+        {
+            ReverseShareStateChanged?.Invoke(status);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响反向分享传输。
         }
     }
 
@@ -1042,7 +1103,6 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task UpdateAppThemeModeAsync(string themeMode, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -1052,16 +1112,16 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             }
             else
             {
-                using var store = new DeviceStore();
+                using var store = new DeviceStore(_stateDirectory);
                 store.UpdateAppThemeMode(themeMode);
             }
-
-            RaiseDevicesStateChanged();
         }
         finally
         {
             _gate.Release();
         }
+
+        RaiseDevicesStateChanged();
     }
 
     public async Task ScanNowAsync(CancellationToken cancellationToken = default)
@@ -1226,6 +1286,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         if (discovery is not null)
         {
             discovery.DiscoveredChanged -= RaiseDevicesStateChanged;
+        }
+
+        if (shareStore is not null)
+        {
+            shareStore.Changed -= OnReverseShareChanged;
+            shareStore.TransferProgressChanged -= OnReverseShareChanged;
         }
 
         if (messageStore is not null)

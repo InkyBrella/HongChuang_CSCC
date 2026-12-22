@@ -40,6 +40,10 @@ public sealed partial class MainWindow : Window
     private Action? _connectionNoticeActionCallback;
     private Action? _connectionNoticeSecondaryActionCallback;
     private string _currentNavSection = "devices";
+    private UploadProgressNotification? _activeUploadProgress;
+    private string? _lastNotifiedIncomingUploadId;
+    private bool _uploadProgressUiQueued;
+    private bool _reverseShareProgressUiQueued;
     private string? _pendingShareFilePath;
     private string _pendingShareFileName = string.Empty;
     private long _pendingShareFileSize;
@@ -59,6 +63,8 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<string, (string Name, bool IsOnline)> _previousDeviceStates = new(StringComparer.Ordinal);
     private bool _deviceStatesInitialized;
     private readonly DispatcherTimer _connectionNoticeTimer = new();
+    private readonly DispatcherTimer _cancelledUploadTimer = new();
+    private int _cancelledUploadRemainingSeconds;
     private readonly DispatcherTimer _discoveryPruneTimer = new();
     private readonly DispatcherTimer _sasWindowTimer = new();
     private bool _sasWindowBusy;
@@ -75,6 +81,9 @@ public sealed partial class MainWindow : Window
 
         _connectionNoticeTimer.Interval = TimeSpan.FromSeconds(4);
         _connectionNoticeTimer.Tick += OnConnectionNoticeTimerTick;
+
+        _cancelledUploadTimer.Interval = TimeSpan.FromSeconds(1);
+        _cancelledUploadTimer.Tick += OnCancelledUploadTimerTick;
 
         _discoveryPruneTimer.Interval = TimeSpan.FromSeconds(4);
         _discoveryPruneTimer.Tick += OnDiscoveryPruneTimerTick;
@@ -113,6 +122,9 @@ public sealed partial class MainWindow : Window
         _diagnostics.InboundMessageReceived += OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged += OnMessagesStateChanged;
         _diagnostics.FileUploadCompleted += OnFileUploadCompleted;
+        _diagnostics.FileUploadProgressChanged += OnFileUploadProgressChanged;
+        _diagnostics.FileUploadCancelled += OnFileUploadCancelled;
+        _diagnostics.ReverseShareStateChanged += OnReverseShareStateChanged;
         AttachScreenShareHandlers();
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
@@ -798,6 +810,7 @@ public sealed partial class MainWindow : Window
 
         var isDark = IsEffectiveDarkTheme();
         ApplyNoticeBannerThemeBrush();
+        ApplyCancelledUploadThemeBrush();
         WindowTitleBarThemeHelper.Apply(this, isDark);
 
         // 清空缓存的动态设备卡片引用并重绘各页代码生成的文本/边框画刷，确保浅色与深色切换即时同步。
@@ -828,6 +841,23 @@ public sealed partial class MainWindow : Window
 
         ConnectionNoticeTitleText.Foreground = PrimaryTextBrush();
         ConnectionNoticeDetailText.Foreground = SecondaryTextBrush();
+    }
+
+    private void ApplyCancelledUploadThemeBrush()
+    {
+        // 与鸿蒙端 DownloadPanel 的 status_danger_* 语义色保持完全一致。
+        if (IsEffectiveDarkTheme())
+        {
+            CancelledUploadPanel.Background = BrushOf(0x3A, 0x1B, 0x1B);
+            CancelledUploadPanel.BorderBrush = BrushOf(0x5E, 0x28, 0x28);
+            CancelledUploadNoticeText.Foreground = BrushOf(0xF8, 0x71, 0x71);
+        }
+        else
+        {
+            CancelledUploadPanel.Background = BrushOf(0xFD, 0xE8, 0xE4);
+            CancelledUploadPanel.BorderBrush = BrushOf(0xFF, 0xCC, 0xC7);
+            CancelledUploadNoticeText.Foreground = BrushOf(0xD9, 0x30, 0x26);
+        }
     }
 
     private void ShowConnectionNotice(
@@ -1957,16 +1987,61 @@ public sealed partial class MainWindow : Window
         {
             var sizeVal = shareStatus.Size ?? 0L;
             var chunkVal = shareStatus.ChunkSize ?? 0;
+            var transferred = Math.Clamp(shareStatus.TransferredBytes, 0L, Math.Max(0L, sizeVal));
+            var percent = sizeVal <= 0
+                ? (shareStatus.IsTransferCompleted ? 100.0 : 0.0)
+                : Math.Clamp(transferred * 100.0 / sizeVal, 0.0, 100.0);
             ActiveShareFileNameText.Text = $"正在分享：{shareStatus.FileName}";
             ActiveShareMetaText.Text = $"大小：{FormatFileSize(sizeVal)}（{sizeVal:N0} 字节）  ·  分块大小：{FormatFileSize(chunkVal)}";
             ActiveShareShaText.Text = $"SHA-256：{shareStatus.Sha256}";
             CancelShareButton.IsEnabled = !_shareBusy;
+
+            if (shareStatus.IsTransferActive || shareStatus.IsTransferCompleted)
+            {
+                ActiveShareProgressBar.Value = percent;
+                ActiveShareProgressBar.Visibility = Visibility.Visible;
+                ActiveShareProgressText.Visibility = Visibility.Visible;
+                if (shareStatus.IsTransferCompleted)
+                {
+                    ActiveShareProgressText.Text = $"手机已接收全部文件数据：{FormatFileSize(sizeVal)} / {FormatFileSize(sizeVal)}（100%）";
+                    ActiveShareProgressText.Foreground = BrushOf(0x1E, 0x8E, 0x3E);
+                }
+                else
+                {
+                    ActiveShareProgressText.Text = $"手机正在接收：{FormatFileSize(transferred)} / {FormatFileSize(sizeVal)}（{percent:F0}%）";
+                    ActiveShareProgressText.Foreground = BrushOf(0x0A, 0x59, 0xF7);
+                }
+            }
+            else
+            {
+                ActiveShareProgressBar.Value = 0;
+                ActiveShareProgressBar.Visibility = Visibility.Collapsed;
+                ActiveShareProgressText.Text = string.Empty;
+                ActiveShareProgressText.Visibility = Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            ActiveShareProgressBar.Value = 0;
+            ActiveShareProgressBar.Visibility = Visibility.Collapsed;
+            ActiveShareProgressText.Text = string.Empty;
+            ActiveShareProgressText.Visibility = Visibility.Collapsed;
         }
 
         // 顶部状态徽章
         if (_shareBusy)
         {
             SetShareBadge("处理中…", BrushOf(0x0A, 0x59, 0xF7), new SolidColorBrush(Colors.White));
+        }
+        else if (shareStatus.IsActive && shareStatus.IsTransferCompleted)
+        {
+            SetShareBadge("分享生效中 · 手机已接收完成", BrushOf(0x15, 0x80, 0x3D), new SolidColorBrush(Colors.White));
+        }
+        else if (shareStatus.IsActive && shareStatus.IsTransferActive)
+        {
+            var sizeVal = shareStatus.Size ?? 0L;
+            var pct = sizeVal > 0 ? Math.Clamp((int)(shareStatus.TransferredBytes * 100L / sizeVal), 0, 99) : 0;
+            SetShareBadge($"手机正在接收 ({pct}%)", BrushOf(0x0A, 0x59, 0xF7), new SolidColorBrush(Colors.White));
         }
         else if (shareStatus.IsActive)
         {
@@ -2247,6 +2322,10 @@ public sealed partial class MainWindow : Window
         StopProbeButton.IsEnabled = false;
         StopSessionQuickButton.IsEnabled = false;
         await _diagnostics.StopHostAsync();
+        _activeUploadProgress = null;
+        _lastNotifiedIncomingUploadId = null;
+        HideCancelledUploadNotice();
+        RefreshActiveUploadUi();
         _hadActiveShareLastRefresh = false;
         _reverseShareNotice = "连接会话已停止，配对凭证与当前文件分享已一并关闭。";
         _reverseShareNoticeIsError = false;
@@ -2378,6 +2457,122 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnReverseShareStateChanged(ShareStatus _)
+    {
+        if (_isClosingCleanedUp || _reverseShareProgressUiQueued)
+        {
+            return;
+        }
+
+        _reverseShareProgressUiQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _reverseShareProgressUiQueued = false;
+            if (!_isClosingCleanedUp)
+            {
+                RefreshReverseShareUi();
+            }
+        });
+    }
+
+    private void OnFileUploadProgressChanged(UploadProgressNotification notice)
+    {
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        var isReceiving = string.Equals(notice.State, "receiving", StringComparison.OrdinalIgnoreCase);
+        if (isReceiving)
+        {
+            _activeUploadProgress = notice;
+        }
+        else if (_activeUploadProgress is { } current &&
+                 string.Equals(current.UploadId, notice.UploadId, StringComparison.Ordinal))
+        {
+            _activeUploadProgress = null;
+        }
+
+        if (_uploadProgressUiQueued)
+        {
+            return;
+        }
+
+        _uploadProgressUiQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _uploadProgressUiQueued = false;
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            RefreshActiveUploadUi();
+            if (_activeUploadProgress is { } active)
+            {
+                HideCancelledUploadNotice();
+            }
+
+            if (_activeUploadProgress is { } activeNotice &&
+                activeNotice.TotalBytes > 0 &&
+                !string.Equals(_lastNotifiedIncomingUploadId, activeNotice.UploadId, StringComparison.Ordinal))
+            {
+                _lastNotifiedIncomingUploadId = activeNotice.UploadId;
+                if (!string.Equals(_currentNavSection, "transfers", StringComparison.Ordinal))
+                {
+                    var peerName = ResolvePeerNameById(activeNotice.OwnerDeviceId);
+                    ShowConnectionNotice(
+                        "接收中",
+                        BrushOf(0x0A, 0x59, 0xF7),
+                        $"正在接收来自 {peerName} 的文件：{activeNotice.FileName}",
+                        $"总大小：{FormatFileSize(activeNotice.TotalBytes)} · 可前往「传输」查看实时接收进度。",
+                        actionLabel: "查看进度",
+                        actionCallback: () => MainNavView.SelectedItem = NavTransfersItem);
+                }
+            }
+        });
+    }
+
+    private string ResolvePeerNameById(string? deviceId)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceId))
+        {
+            var matched = _pairedDevices.FirstOrDefault(d =>
+                string.Equals(d.DeviceId, deviceId, StringComparison.Ordinal));
+            if (matched is not null && !string.IsNullOrWhiteSpace(matched.DeviceName))
+            {
+                return matched.DeviceName;
+            }
+        }
+
+        return "鸿蒙手机";
+    }
+
+    private void RefreshActiveUploadUi()
+    {
+        if (_activeUploadProgress is not { } active ||
+            !string.Equals(active.State, "receiving", StringComparison.OrdinalIgnoreCase))
+        {
+            ActiveUploadPanel.Visibility = Visibility.Collapsed;
+            InboundUploadBadgeBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var total = Math.Max(0L, active.TotalBytes);
+        var committed = Math.Clamp(active.CommittedBytes, 0L, total);
+        var percent = total > 0 ? Math.Clamp(committed * 100.0 / total, 0.0, 100.0) : 0.0;
+        var peerName = ResolvePeerNameById(active.OwnerDeviceId);
+
+        ActiveUploadTitleText.Text = $"正在接收：{active.FileName}（来自 {peerName}）";
+        ActiveUploadProgressBar.Value = percent;
+        ActiveUploadMetaText.Text = $"已接收 {FormatFileSize(committed)} / {FormatFileSize(total)}（{percent:F0}%）";
+        ActiveUploadPanel.Visibility = Visibility.Visible;
+
+        InboundUploadBadgeText.Text = $"接收中 ({percent:F0}%)";
+        InboundUploadBadgeBorder.Background = BrushOf(0x0A, 0x59, 0xF7);
+        InboundUploadBadgeBorder.Visibility = Visibility.Visible;
+    }
+
     private void OnFileUploadCompleted(UploadCompletedNotification notice)
     {
         TryShowFileReceivedToastNotification(notice);
@@ -2387,6 +2582,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_activeUploadProgress is { } current &&
+            string.Equals(current.UploadId, notice.UploadId, StringComparison.Ordinal))
+        {
+            _activeUploadProgress = null;
+        }
+
         DispatcherQueue.TryEnqueue(() =>
         {
             if (_isClosingCleanedUp)
@@ -2394,6 +2595,8 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            HideCancelledUploadNotice();
+            RefreshActiveUploadUi();
             RefreshReceivedFiles();
             var needNavJump = !string.Equals(_currentNavSection, "transfers", StringComparison.Ordinal) &&
                               !string.Equals(_currentNavSection, "inbox", StringComparison.Ordinal);
@@ -2420,6 +2623,106 @@ public sealed partial class MainWindow : Window
                     actionCallback: () => LaunchReceiveFolder());
             }
         });
+    }
+
+    private void HideCancelledUploadNotice()
+    {
+        _cancelledUploadTimer.Stop();
+        _cancelledUploadRemainingSeconds = 0;
+        CancelledUploadPanel.Visibility = Visibility.Collapsed;
+        DismissCancelledUploadButton.Content = "关闭(10S)";
+    }
+
+    private void OnCancelledUploadTimerTick(object? sender, object e)
+    {
+        if (_isClosingCleanedUp)
+        {
+            _cancelledUploadTimer.Stop();
+            return;
+        }
+
+        _cancelledUploadRemainingSeconds--;
+        if (_cancelledUploadRemainingSeconds <= 0)
+        {
+            HideCancelledUploadNotice();
+            return;
+        }
+
+        DismissCancelledUploadButton.Content = $"关闭({_cancelledUploadRemainingSeconds}S)";
+    }
+
+    private void OnDismissCancelledUploadNoticeClick(object sender, RoutedEventArgs e)
+    {
+        HideCancelledUploadNotice();
+    }
+
+    private void OnFileUploadCancelled(UploadCancelledNotification notice)
+    {
+        TryShowFileCancelledToastNotification(notice);
+
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        if (_activeUploadProgress is { } current &&
+            string.Equals(current.UploadId, notice.UploadId, StringComparison.Ordinal))
+        {
+            _activeUploadProgress = null;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            RefreshActiveUploadUi();
+            var peerName = ResolvePeerNameById(notice.OwnerDeviceId);
+            var progressHint = notice.CommittedBytes > 0 && notice.TotalBytes > 0
+                ? $"传输在 {FormatFileSize(notice.CommittedBytes)} / {FormatFileSize(notice.TotalBytes)} 处取消，未完成的临时分块已清理。"
+                : $"总大小：{FormatFileSize(Math.Max(0L, notice.TotalBytes))} · 手机端已取消本次文件发送，临时数据已清理。";
+
+            ApplyCancelledUploadThemeBrush();
+            CancelledUploadNoticeText.Text =
+                $"发送已取消：「{notice.FileName}」已被 {peerName} 取消发送，未完成的临时分块已自动清理。";
+            _cancelledUploadRemainingSeconds = 10;
+            DismissCancelledUploadButton.Content = "关闭(10S)";
+            CancelledUploadPanel.Visibility = Visibility.Visible;
+            _cancelledUploadTimer.Stop();
+            _cancelledUploadTimer.Start();
+
+            var showTransferJump = !string.Equals(_currentNavSection, "transfers", StringComparison.Ordinal);
+            ShowConnectionNotice(
+                "已取消",
+                BrushOf(0xD9, 0x30, 0x26),
+                $"{peerName} 已取消发送文件：{notice.FileName}",
+                progressHint,
+                actionLabel: showTransferJump ? "查看传输" : null,
+                actionCallback: showTransferJump ? () => MainNavView.SelectedItem = NavTransfersItem : null);
+        });
+    }
+
+    private static void TryShowFileCancelledToastNotification(UploadCancelledNotification notice)
+    {
+        try
+        {
+            var heading = SecurityElement.Escape($"手机已取消发送文件：{notice.FileName}") ?? "手机已取消文件发送";
+            var detailText = notice.CommittedBytes > 0 && notice.TotalBytes > 0
+                ? $"传输在 {FormatFileSize(notice.CommittedBytes)} / {FormatFileSize(notice.TotalBytes)} 处取消，临时数据已清理。"
+                : "手机端已主动取消本次文件发送任务。";
+            var detail = SecurityElement.Escape(detailText) ?? string.Empty;
+            var toastXml =
+                $"<toast><visual><binding template=\"ToastGeneric\"><text>{heading}</text><text>{detail}</text></binding></visual></toast>";
+            var xml = new XmlDocument();
+            xml.LoadXml(toastXml);
+            ToastNotificationManager.CreateToastNotifier("HongChuangLink").Show(new ToastNotification(xml));
+        }
+        catch (Exception)
+        {
+            // 未打包桌面会话缺少已注册 AUMID 时静默回退至窗口内通知浮层。
+        }
     }
 
     private static void TryShowFileReceivedToastNotification(UploadCompletedNotification notice)
@@ -2465,8 +2768,10 @@ public sealed partial class MainWindow : Window
         TransfersInboxSummaryText.Text = summary;
 
         ReceivedFilesCardsHost.Children.Clear();
+        TransfersRecentFilesHost.Children.Clear();
         if (files.Length == 0)
         {
+            TransfersRecentFilesHost.Visibility = Visibility.Collapsed;
             var empty = CreateCardBorder();
             empty.Child = new TextBlock
             {
@@ -2479,9 +2784,15 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        foreach (var file in files)
+        TransfersRecentFilesHost.Visibility = Visibility.Visible;
+        for (var idx = 0; idx < files.Length; idx++)
         {
+            var file = files[idx];
             ReceivedFilesCardsHost.Children.Add(CreateReceivedFileCard(file));
+            if (idx < 5)
+            {
+                TransfersRecentFilesHost.Children.Add(CreateReceivedFileCard(file));
+            }
         }
     }
 
@@ -2568,11 +2879,15 @@ public sealed partial class MainWindow : Window
 
         _isClosingCleanedUp = true;
         _connectionNoticeTimer.Stop();
+        _cancelledUploadTimer.Stop();
         _discoveryPruneTimer.Stop();
         _sasWindowTimer.Stop();
         _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
         _diagnostics.FileUploadCompleted -= OnFileUploadCompleted;
+        _diagnostics.FileUploadProgressChanged -= OnFileUploadProgressChanged;
+        _diagnostics.FileUploadCancelled -= OnFileUploadCancelled;
+        _diagnostics.ReverseShareStateChanged -= OnReverseShareStateChanged;
         DetachScreenShareHandlers();
         args.Handled = true;
         try

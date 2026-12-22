@@ -435,7 +435,7 @@
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <StackPanel Spacing="4">
+                                        <StackPanel Spacing="6">
                                             <TextBlock x:Name="ActiveShareFileNameText"
                                                        FontWeight="SemiBold"
                                                        TextTrimming="CharacterEllipsis"
@@ -443,6 +443,16 @@
                                             <TextBlock x:Name="ActiveShareMetaText"
                                                        FontSize="12"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <ProgressBar x:Name="ActiveShareProgressBar"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="0"
+                                                         Height="6"
+                                                         Visibility="Collapsed" />
+                                            <TextBlock x:Name="ActiveShareProgressText"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       Visibility="Collapsed" />
                                             <TextBlock x:Name="ActiveShareShaText"
                                                        FontSize="11"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
@@ -466,29 +476,92 @@
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Spacing="4">
-                                    <TextBlock Text="手机 → 电脑文件接收" FontWeight="SemiBold" />
-                                    <TextBlock x:Name="TransfersInboxSummaryText"
-                                               Text="接收目录暂无文件。配对后从鸿蒙手机发送的文件将保存在此处。"
-                                               FontSize="13"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                               TextWrapping="Wrap" />
-                                </StackPanel>
-                                <Button Grid.Column="1"
-                                        VerticalAlignment="Center"
-                                        Content="查看收件箱"
-                                        Click="OnGoToInboxClick" />
-                                <Button Grid.Column="2"
-                                        VerticalAlignment="Center"
-                                        Content="打开接收目录"
-                                        Click="OnOpenSaveFolderClick" />
-                            </Grid>
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Spacing="4">
+                                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                            <TextBlock Text="手机 → 电脑文件接收" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                            <Border x:Name="InboundUploadBadgeBorder"
+                                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                    CornerRadius="4"
+                                                    Padding="8,2"
+                                                    Visibility="Collapsed"
+                                                    VerticalAlignment="Center">
+                                                <TextBlock x:Name="InboundUploadBadgeText" Text="接收中" FontSize="11" Foreground="White" />
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock x:Name="TransfersInboxSummaryText"
+                                                   Text="接收目录暂无文件。配对后从鸿蒙手机发送的文件将保存在此处。"
+                                                   FontSize="13"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1"
+                                            VerticalAlignment="Center"
+                                            Content="查看全部收件箱"
+                                            Click="OnGoToInboxClick" />
+                                    <Button Grid.Column="2"
+                                            VerticalAlignment="Center"
+                                            Content="打开接收目录"
+                                            Click="OnOpenSaveFolderClick" />
+                                </Grid>
+
+                                <!-- 实时接收手机上传进度面板 -->
+                                <Border x:Name="ActiveUploadPanel"
+                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                        CornerRadius="8"
+                                        Padding="14,12"
+                                        Visibility="Collapsed">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock x:Name="ActiveUploadTitleText"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   MaxLines="1" />
+                                        <ProgressBar x:Name="ActiveUploadProgressBar"
+                                                     Minimum="0"
+                                                     Maximum="100"
+                                                     Value="0"
+                                                     Height="6" />
+                                        <TextBlock x:Name="ActiveUploadMetaText"
+                                                   FontSize="12"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- 手机端主动取消文件发送时的内嵌提示条（与手机接收页被取消分享提示配色对称） -->
+                                <Border x:Name="CancelledUploadPanel"
+                                        Background="#FFFDE8E4"
+                                        BorderBrush="#FFFFCCC7"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        Padding="14,10"
+                                        Visibility="Collapsed">
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="CancelledUploadNoticeText"
+                                                   FontSize="13"
+                                                   Foreground="#FFD93026"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap" />
+                                        <Button x:Name="DismissCancelledUploadButton"
+                                                Grid.Column="1"
+                                                Content="关闭(10S)"
+                                                VerticalAlignment="Center"
+                                                Click="OnDismissCancelledUploadNoticeClick" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- 传输页近期已接收文件快捷列表（最近 5 条） -->
+                                <StackPanel x:Name="TransfersRecentFilesHost" Spacing="8" Visibility="Collapsed" />
+                            </StackPanel>
                         </Border>
                     </StackPanel>
 
