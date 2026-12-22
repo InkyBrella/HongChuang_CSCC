@@ -47,7 +47,8 @@ public sealed record ConnectionPreferencesSnapshot(
     bool HasAuthorizedPairedDevice,
     bool AutoScanEnabled,
     string AutoConnectMode,
-    bool AutoCopyInboundText = false);
+    bool AutoCopyInboundText = false,
+    string AppThemeMode = DeviceStore.ThemeSystem);
 
 /// <summary>
 /// 桥接宿主服务（<see cref="DiagnosticsHostService"/>）与 WinUI 3 设备管理界面的轻量无状态门面，
@@ -72,7 +73,8 @@ public static class DiscoveryControlBridge
             host.HasSavedPairedDevice,
             host.AutoScanEnabled,
             mode,
-            host.AutoCopyInboundText);
+            host.AutoCopyInboundText,
+            DeviceStore.NormalizeThemeMode(host.AppThemeMode));
     }
 
     public static bool TrySubscribeStateChanged(DiagnosticsHostService host, Action callback)
@@ -205,6 +207,16 @@ public static class DiscoveryControlBridge
     {
         ArgumentNullException.ThrowIfNull(host);
         await host.UpdateAutoCopyInboundTextAsync(enabled, cancellationToken);
+        return true;
+    }
+
+    public static async Task<bool> UpdateAppThemeModeAsync(
+        DiagnosticsHostService host,
+        string themeMode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        await host.UpdateAppThemeModeAsync(themeMode, cancellationToken);
         return true;
     }
 

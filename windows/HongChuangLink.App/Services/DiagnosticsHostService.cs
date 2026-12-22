@@ -116,6 +116,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public bool AutoCopyInboundText => ReadDeviceStore(store => store.AutoCopyInboundText, false);
 
+    public string AppThemeMode => ReadDeviceStore(store => store.AppThemeMode, DeviceStore.ThemeSystem);
+
     public event Action? DevicesStateChanged;
 
     /// <summary>
@@ -1036,6 +1038,30 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         }
 
         RaiseDevicesStateChanged();
+    }
+
+    public async Task UpdateAppThemeModeAsync(string themeMode, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_deviceStore is not null)
+            {
+                _deviceStore.UpdateAppThemeMode(themeMode);
+            }
+            else
+            {
+                using var store = new DeviceStore();
+                store.UpdateAppThemeMode(themeMode);
+            }
+
+            RaiseDevicesStateChanged();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     public async Task ScanNowAsync(CancellationToken cancellationToken = default)

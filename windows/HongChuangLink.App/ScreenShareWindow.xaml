@@ -5,7 +5,12 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="鸿窗互联 · 手机投屏">
 
-    <Grid x:Name="RootGrid" Background="#10141C" KeyDown="OnRootKeyDown" IsTabStop="True">
+    <Grid x:Name="RootGrid"
+          RequestedTheme="Dark"
+          Background="#10141C"
+          KeyDown="OnRootKeyDown"
+          IsTabStop="True"
+          KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Escape" Invoked="OnEscapeInvoked" />
             <KeyboardAccelerator Key="D" Modifiers="Control,Shift" Invoked="OnToggleHudInvoked" />

@@ -38,6 +38,8 @@ public sealed partial class MainWindow : Window
     private bool _confirmDialogOpen;
     private bool _suppressNetworkInterfaceEvents;
     private Action? _connectionNoticeActionCallback;
+    private Action? _connectionNoticeSecondaryActionCallback;
+    private string _currentNavSection = "devices";
     private string? _pendingShareFilePath;
     private string _pendingShareFileName = string.Empty;
     private long _pendingShareFileSize;
@@ -93,7 +95,15 @@ public sealed partial class MainWindow : Window
             "仅默认连接设备自动连接（推荐）",
             "所有已配对设备均自动连接",
         };
+        AppThemeComboBox.ItemsSource = new[]
+        {
+            "跟随系统主题（默认）",
+            "浅色（白天）",
+            "深色（黑夜）",
+        };
 
+        RootLayout.Loaded += (_, _) => OnEffectiveThemeChanged();
+        RootLayout.ActualThemeChanged += (_, _) => OnEffectiveThemeChanged();
         Closed += OnMainWindowClosed;
         MainNavView.SelectedItem = NavDevicesItem;
         RefreshReceivedFiles();
@@ -108,6 +118,8 @@ public sealed partial class MainWindow : Window
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
         RefreshDiscoveryUi();
         RefreshDiscoverySettingsUi();
+        ApplyRequestedAppTheme(_connectionPreferences.AppThemeMode);
+        OnEffectiveThemeChanged();
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!_isClosingCleanedUp && _connectionPreferences.AutoScanEnabled)
@@ -141,6 +153,7 @@ public sealed partial class MainWindow : Window
 
     public void SelectNavSection(string tag)
     {
+        _currentNavSection = tag;
         DevicesSection.Visibility = tag == "devices" ? Visibility.Visible : Visibility.Collapsed;
         TransfersSection.Visibility = tag == "transfers" ? Visibility.Visible : Visibility.Collapsed;
         InboxSection.Visibility = tag == "inbox" ? Visibility.Visible : Visibility.Collapsed;
@@ -754,14 +767,80 @@ public sealed partial class MainWindow : Window
     private static string ResolveDeviceName(PairedDeviceSnapshot device) =>
         string.IsNullOrWhiteSpace(device.DeviceName) ? "鸿蒙手机" : device.DeviceName;
 
+    private bool IsEffectiveDarkTheme() =>
+        RootLayout.RequestedTheme switch
+        {
+            ElementTheme.Dark => true,
+            ElementTheme.Light => false,
+            _ => RootLayout.IsLoaded
+                ? RootLayout.ActualTheme == ElementTheme.Dark
+                : Application.Current.RequestedTheme == ApplicationTheme.Dark,
+        };
+
+    private void ApplyRequestedAppTheme(string? themeMode)
+    {
+        var targetTheme = DeviceStore.NormalizeThemeMode(themeMode) switch
+        {
+            DeviceStore.ThemeLight => ElementTheme.Light,
+            DeviceStore.ThemeDark => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+        RootLayout.RequestedTheme = targetTheme;
+        OnEffectiveThemeChanged();
+    }
+
+    private void OnEffectiveThemeChanged()
+    {
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        var isDark = IsEffectiveDarkTheme();
+        ApplyNoticeBannerThemeBrush();
+        WindowTitleBarThemeHelper.Apply(this, isDark);
+
+        // 清空缓存的动态设备卡片引用并重绘各页代码生成的文本/边框画刷，确保浅色与深色切换即时同步。
+        _pairedCardCache.Clear();
+        PairedDevicesHost.Children.Clear();
+        _lastNearbySignature = "<theme-refresh>";
+
+        RenderDiscoveredDevices();
+        RenderPairedDevices();
+        RefreshSasWindowUi();
+        RefreshReverseShareUi();
+        RefreshReceivedFiles();
+        RefreshMessagesUi();
+    }
+
+    private void ApplyNoticeBannerThemeBrush()
+    {
+        if (IsEffectiveDarkTheme())
+        {
+            ConnectionNoticeBanner.Background = BrushOf(0x26, 0x2B, 0x35);
+            ConnectionNoticeBanner.BorderBrush = BrushOf(0x47, 0x51, 0x63);
+        }
+        else
+        {
+            ConnectionNoticeBanner.Background = BrushOf(0xFF, 0xFF, 0xFF);
+            ConnectionNoticeBanner.BorderBrush = BrushOf(0xCB, 0xD5, 0xE1);
+        }
+
+        ConnectionNoticeTitleText.Foreground = PrimaryTextBrush();
+        ConnectionNoticeDetailText.Foreground = SecondaryTextBrush();
+    }
+
     private void ShowConnectionNotice(
         string badge,
         SolidColorBrush badgeColor,
         string title,
         string detail,
         string? actionLabel = null,
-        Action? actionCallback = null)
+        Action? actionCallback = null,
+        string? secondaryActionLabel = null,
+        Action? secondaryActionCallback = null)
     {
+        ApplyNoticeBannerThemeBrush();
         ConnectionNoticeBadgeText.Text = badge;
         ConnectionNoticeBadgeBorder.Background = badgeColor;
         ConnectionNoticeTitleText.Text = title;
@@ -780,12 +859,26 @@ public sealed partial class MainWindow : Window
             ConnectionNoticeActionButton.Visibility = Visibility.Collapsed;
         }
 
+        if (!string.IsNullOrWhiteSpace(secondaryActionLabel) && secondaryActionCallback is not null)
+        {
+            _connectionNoticeSecondaryActionCallback = secondaryActionCallback;
+            ConnectionNoticeSecondaryActionButton.Content = secondaryActionLabel;
+            ConnectionNoticeSecondaryActionButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _connectionNoticeSecondaryActionCallback = null;
+            ConnectionNoticeSecondaryActionButton.Content = string.Empty;
+            ConnectionNoticeSecondaryActionButton.Visibility = Visibility.Collapsed;
+        }
+
         ConnectionNoticeBanner.Visibility = Visibility.Visible;
 
         _connectionNoticeTimer.Stop();
-        _connectionNoticeTimer.Interval = _connectionNoticeActionCallback is not null
-            ? TimeSpan.FromSeconds(6)
-            : TimeSpan.FromSeconds(4);
+        _connectionNoticeTimer.Interval =
+            (_connectionNoticeActionCallback is not null || _connectionNoticeSecondaryActionCallback is not null)
+                ? TimeSpan.FromSeconds(6)
+                : TimeSpan.FromSeconds(4);
         _connectionNoticeTimer.Start();
     }
 
@@ -793,6 +886,17 @@ public sealed partial class MainWindow : Window
     {
         var callback = _connectionNoticeActionCallback;
         _connectionNoticeActionCallback = null;
+        _connectionNoticeSecondaryActionCallback = null;
+        _connectionNoticeTimer.Stop();
+        ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
+        callback?.Invoke();
+    }
+
+    private void OnConnectionNoticeSecondaryActionClick(object sender, RoutedEventArgs e)
+    {
+        var callback = _connectionNoticeSecondaryActionCallback;
+        _connectionNoticeActionCallback = null;
+        _connectionNoticeSecondaryActionCallback = null;
         _connectionNoticeTimer.Stop();
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
         callback?.Invoke();
@@ -802,6 +906,7 @@ public sealed partial class MainWindow : Window
     {
         _connectionNoticeTimer.Stop();
         _connectionNoticeActionCallback = null;
+        _connectionNoticeSecondaryActionCallback = null;
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
     }
 
@@ -819,6 +924,7 @@ public sealed partial class MainWindow : Window
     {
         _connectionNoticeTimer.Stop();
         _connectionNoticeActionCallback = null;
+        _connectionNoticeSecondaryActionCallback = null;
         ConnectionNoticeBanner.Visibility = Visibility.Collapsed;
     }
 
@@ -1390,6 +1496,7 @@ public sealed partial class MainWindow : Window
                 var confirmDialog = new ContentDialog
                 {
                     XamlRoot = xamlRoot,
+                    RequestedTheme = RootLayout.RequestedTheme,
                     Title = "删除配对并撤销授权",
                     Content = $"确认撤销「{displayName}」的连接授权？撤销后该手机将立即断开连接，后续需重新扫码或核验配对。",
                     PrimaryButtonText = "确认撤销",
@@ -1607,6 +1714,12 @@ public sealed partial class MainWindow : Window
                 "allPaired" => 2,
                 _ => 1,
             };
+            AppThemeComboBox.SelectedIndex = _connectionPreferences.AppThemeMode switch
+            {
+                DeviceStore.ThemeLight => 1,
+                DeviceStore.ThemeDark => 2,
+                _ => 0,
+            };
         }
         finally
         {
@@ -1616,6 +1729,7 @@ public sealed partial class MainWindow : Window
         AutoScanToggleSwitch.IsEnabled = true;
         AutoCopyInboundTextToggleSwitch.IsEnabled = true;
         AutoConnectModeComboBox.IsEnabled = true;
+        AppThemeComboBox.IsEnabled = true;
         DiscoverySettingsHintText.Text = "已启用局域网自动发现与自动连接设置，改动会立即保存。";
         DiscoverySettingsHintText.Visibility = Visibility.Visible;
     }
@@ -1705,6 +1819,47 @@ public sealed partial class MainWindow : Window
         await SaveDiscoveryPreferencesAsync(AutoScanToggleSwitch.IsOn, ModeFromIndex(AutoConnectModeComboBox.SelectedIndex));
     }
 
+    private async void OnAppThemeSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressDiscoverySettingsEvents || AppThemeComboBox.SelectedIndex < 0 || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        var selectedTheme = AppThemeComboBox.SelectedIndex switch
+        {
+            1 => DeviceStore.ThemeLight,
+            2 => DeviceStore.ThemeDark,
+            _ => DeviceStore.ThemeSystem,
+        };
+        ApplyRequestedAppTheme(selectedTheme);
+
+        if (_discoveryBusy)
+        {
+            return;
+        }
+
+        _discoveryBusy = true;
+        try
+        {
+            await DiscoveryControlBridge.UpdateAppThemeModeAsync(_diagnostics, selectedTheme);
+            _connectionPreferences = _connectionPreferences with { AppThemeMode = selectedTheme };
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosingCleanedUp)
+            {
+                ApplyRequestedAppTheme(_connectionPreferences.AppThemeMode);
+                RefreshDiscoverySettingsUi();
+                ShowConnectionNotice("保存失败", BrushOf(0xD9, 0x30, 0x26), "未能保存界面主题设置", ex.Message);
+            }
+        }
+        finally
+        {
+            _discoveryBusy = false;
+        }
+    }
+
     private static string ModeFromIndex(int index) => index switch
     {
         0 => "never",
@@ -1759,7 +1914,8 @@ public sealed partial class MainWindow : Window
             _connectionPreferences.HasAuthorizedPairedDevice,
             autoScanEnabled,
             mode,
-            _connectionPreferences.AutoCopyInboundText);
+            _connectionPreferences.AutoCopyInboundText,
+            _connectionPreferences.AppThemeMode);
         RefreshDiscoverySettingsUi();
         RefreshDiscoveryUi();
     }
@@ -2239,13 +2395,30 @@ public sealed partial class MainWindow : Window
             }
 
             RefreshReceivedFiles();
-            ShowConnectionNotice(
-                "新文件",
-                BrushOf(0x1E, 0x8E, 0x3E),
-                $"已接收手机文件：{notice.FinalName}",
-                $"文件大小：{FormatFileSize(notice.Size)} · SHA-256 完整性校验通过，已存入收件目录。",
-                actionLabel: "打开目录",
-                actionCallback: () => LaunchReceiveFolder());
+            var needNavJump = !string.Equals(_currentNavSection, "transfers", StringComparison.Ordinal) &&
+                              !string.Equals(_currentNavSection, "inbox", StringComparison.Ordinal);
+            if (needNavJump)
+            {
+                ShowConnectionNotice(
+                    "新文件",
+                    BrushOf(0x1E, 0x8E, 0x3E),
+                    $"已接收手机文件：{notice.FinalName}",
+                    $"文件大小：{FormatFileSize(notice.Size)} · SHA-256 完整性校验通过，已存入收件目录。",
+                    actionLabel: "查看文件",
+                    actionCallback: () => MainNavView.SelectedItem = NavTransfersItem,
+                    secondaryActionLabel: "打开目录",
+                    secondaryActionCallback: () => LaunchReceiveFolder());
+            }
+            else
+            {
+                ShowConnectionNotice(
+                    "新文件",
+                    BrushOf(0x1E, 0x8E, 0x3E),
+                    $"已接收手机文件：{notice.FinalName}",
+                    $"文件大小：{FormatFileSize(notice.Size)} · SHA-256 完整性校验通过，已存入收件目录。",
+                    actionLabel: "打开目录",
+                    actionCallback: () => LaunchReceiveFolder());
+            }
         });
     }
 
@@ -2461,26 +2634,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static Border CreateCardBorder() => new()
+    private Border CreateCardBorder() => new()
     {
-        Background = Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
+        Background = CardBackgroundBrush(),
         CornerRadius = new CornerRadius(10),
-        BorderBrush = Application.Current.Resources["CardStrokeColorDefaultBrush"] as Brush,
+        BorderBrush = CardStrokeBrush(),
         BorderThickness = new Thickness(1),
         Padding = new Thickness(16),
     };
 
-    private static Brush SecondaryTextBrush() =>
-        Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush
-        ?? new SolidColorBrush(Color.FromArgb(255, 150, 160, 175));
+    private Brush CardBackgroundBrush() =>
+        IsEffectiveDarkTheme()
+            ? new SolidColorBrush(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF))
+            : BrushOf(0xFF, 0xFF, 0xFF);
 
-    private static Brush PrimaryTextBrush() =>
-        Application.Current.Resources["TextFillColorPrimaryBrush"] as Brush
-        ?? SecondaryTextBrush();
+    private Brush SecondaryTextBrush() =>
+        IsEffectiveDarkTheme()
+            ? BrushOf(0x9E, 0xAB, 0xBD)
+            : BrushOf(0x52, 0x5E, 0x70);
 
-    private static Brush CardStrokeBrush() =>
-        Application.Current.Resources["CardStrokeColorDefaultBrush"] as Brush
-        ?? new SolidColorBrush(Color.FromArgb(40, 128, 128, 128));
+    private Brush PrimaryTextBrush() =>
+        IsEffectiveDarkTheme()
+            ? BrushOf(0xF1, 0xF5, 0xF9)
+            : BrushOf(0x18, 0x24, 0x31);
+
+    private Brush CardStrokeBrush() =>
+        IsEffectiveDarkTheme()
+            ? new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x24, 0x0F, 0x17, 0x2A));
 
     private static Border CreateBadge(string text, SolidColorBrush bg, SolidColorBrush fg) =>
         CreateBadge(new TextBlock { Text = text, FontSize = 11, Foreground = fg }, bg);

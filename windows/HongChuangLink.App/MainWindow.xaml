@@ -5,7 +5,9 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="鸿窗互联">
 
-    <Grid x:Name="RootLayout" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <Grid x:Name="RootLayout"
+          Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+          KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnNavShortcut1" />
             <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnNavShortcut2" />
@@ -637,6 +639,28 @@
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
+                            <StackPanel Spacing="12">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="外观与主题" FontWeight="SemiBold" />
+                                    <TextBlock Text="切换桌面端白天（浅色）、黑夜（深色）或跟随 Windows 系统外观设置；改动立即生效并自动保存。"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <ComboBox x:Name="AppThemeComboBox"
+                                          Header="界面主题"
+                                          HorizontalAlignment="Stretch"
+                                          AutomationProperties.Name="选择界面外观主题"
+                                          SelectionChanged="OnAppThemeSelectionChanged" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="10"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
                             <StackPanel Spacing="14">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="局域网发现与自动连接" FontWeight="SemiBold" />
@@ -756,24 +780,29 @@
             </ScrollViewer>
         </NavigationView>
 
-        <!-- 全局连接与文件接收通知浮层卡片：右上角覆盖展示，不挤压主体导航区域高度 -->
+        <!-- 全局连接与文件接收通知浮层卡片：右上角覆盖展示，使用 100% 不透明实色画刷与立体阴影彻底杜绝透底 -->
         <Border x:Name="ConnectionNoticeBanner"
                 Grid.Row="1"
                 Visibility="Collapsed"
                 HorizontalAlignment="Right"
                 VerticalAlignment="Top"
-                MaxWidth="460"
+                MaxWidth="500"
                 Margin="0,14,24,0"
                 Canvas.ZIndex="20"
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Translation="0,0,32"
+                Background="#FF282D37"
+                BorderBrush="#FF464F5E"
                 BorderThickness="1"
                 CornerRadius="10"
                 Padding="16,12">
-            <Grid ColumnSpacing="12">
+            <Border.Shadow>
+                <ThemeShadow />
+            </Border.Shadow>
+            <Grid ColumnSpacing="10">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
@@ -805,12 +834,19 @@
 
                 <Button x:Name="ConnectionNoticeActionButton"
                         Grid.Column="2"
+                        Style="{StaticResource AccentButtonStyle}"
                         Visibility="Collapsed"
                         VerticalAlignment="Center"
                         Click="OnConnectionNoticeActionClick" />
 
-                <Button x:Name="DismissConnectionNoticeButton"
+                <Button x:Name="ConnectionNoticeSecondaryActionButton"
                         Grid.Column="3"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Center"
+                        Click="OnConnectionNoticeSecondaryActionClick" />
+
+                <Button x:Name="DismissConnectionNoticeButton"
+                        Grid.Column="4"
                         Content="关闭"
                         VerticalAlignment="Center"
                         AutomationProperties.Name="关闭连接提醒"

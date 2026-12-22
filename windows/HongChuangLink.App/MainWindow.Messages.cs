@@ -363,6 +363,7 @@ public sealed partial class MainWindow
                 var confirmDialog = new ContentDialog
                 {
                     XamlRoot = xamlRoot,
+                    RequestedTheme = RootLayout.RequestedTheme,
                     Title = "清空消息记录",
                     Content = "确认清空全部收发文本与链接消息记录？此操作不可撤销。",
                     PrimaryButtonText = "确认清空",
@@ -456,6 +457,7 @@ public sealed partial class MainWindow
                 }
 
                 var preview = CompactMessagePreview(record.Content, 72);
+                var showInboxJump = !string.Equals(_currentNavSection, "inbox", StringComparison.Ordinal);
                 ShowConnectionNotice(
                     isLink ? "新链接" : "新文本",
                     BrushOf(0x0A, 0x59, 0xF7),
@@ -464,7 +466,9 @@ public sealed partial class MainWindow
                         : !string.IsNullOrEmpty(copyError)
                             ? $"收到来自 {record.DeviceName} 的{kindText}（自动复制失败：{copyError}）"
                             : $"收到来自 {record.DeviceName} 的{kindText}",
-                    preview);
+                    preview,
+                    actionLabel: showInboxJump ? "查看收件箱" : null,
+                    actionCallback: showInboxJump ? () => MainNavView.SelectedItem = NavInboxItem : null);
             }
             catch (Exception)
             {

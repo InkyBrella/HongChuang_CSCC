@@ -168,6 +168,7 @@ public static class PairingQrDialogBuilder
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
+            RequestedTheme = (xamlRoot.Content as FrameworkElement)?.RequestedTheme ?? ElementTheme.Default,
             Title = "配对二维码",
             CloseButtonText = "关闭",
             Content = contentPanel
