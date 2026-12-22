@@ -171,7 +171,8 @@ jobs:
           if ($viewExit -eq 0) {
             $releaseMeta = ($viewOutput -join "`n") | ConvertFrom-Json
             if (-not $releaseMeta.isDraft) {
-              throw "Refusing to overwrite or revert already-published release '$env:TAG_NAME' back to draft."
+              Write-Host "::warning::Release '$env:TAG_NAME' is already published; skipping draft update to avoid overwriting published assets."
+              exit 0
             }
             $releaseExists = $true
           } else {
