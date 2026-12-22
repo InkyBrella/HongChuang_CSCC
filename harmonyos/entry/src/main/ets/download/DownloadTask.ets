@@ -21,6 +21,7 @@ import {
   updateTransferKeepAliveProgress
 } from '../services/BackgroundTransferService';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
+import { recordFileTransferHistory } from '../services/TransferHistoryStore';
 import { downloadBlock, DownloadOffer, downloadPairing, OfferChangedError, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
 const preferenceName = 'hongchuang-link-download';
@@ -320,6 +321,14 @@ async function runActiveDownloadEntry(context: common.Context, entry: ActiveDown
     });
     if (directSavedName !== undefined && directSavedName.length > 0) {
       // 文件已通过原子重命名真实落盘至下载目录，如实回报成功而非误报「已取消」。
+      await recordFileTransferHistory(
+        context,
+        'received',
+        directSavedName,
+        entry.draft.offer.size,
+        entry.deviceId,
+        '已保存至手机下载目录 · SHA-256 校验通过'
+      ).catch((): void => {});
       entry.status = entry.control.cancelled
         ? 'SHA-256 校验通过，取消前已保存至下载目录：' + directSavedName
         : 'SHA-256 校验通过，已直接保存至下载目录：' + directSavedName;

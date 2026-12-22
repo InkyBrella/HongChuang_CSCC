@@ -10,7 +10,9 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
+  AppThemeMode,
   isAutoCopyForegroundTextLoaded,
+  loadAppThemeMode,
   loadAutoConnectMode,
   loadAutoCopyForegroundText,
   loadAutoScanEnabled,
@@ -23,6 +25,7 @@ import {
   peekLastSelfWrittenPasteboardText,
   recordSelfWrittenPasteboard,
   removePairedComputerRecord,
+  saveAppThemeMode,
   saveAutoConnectMode,
   saveAutoCopyForegroundText,
   saveAutoScanEnabled,
@@ -63,6 +66,29 @@ import { pairedTransferRequest } from '../pairing/PairingConnection';
 import { isAbilityInBackground } from './BackgroundTransferService';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
+export { AppThemeMode };
+
+export interface TargetComputerSummary {
+  hasPairing: boolean;
+  deviceId: string;
+  deviceName: string;
+  endpoint: string;
+  isOnline: boolean;
+  isDefault: boolean;
+  needsRepairing: boolean;
+}
+
+export type ActionModalTargetRoute = 'ReceiveShare' | 'SendConfirm' | 'DevicesTab';
+
+export interface ActionModalPrompt {
+  visible: boolean;
+  title: string;
+  detail: string;
+  confirmLabel: string;
+  targetRoute: ActionModalTargetRoute;
+}
+
+export type ActionModalPromptCallback = (prompt: ActionModalPrompt) => void;
 
 export interface NearbyComputerItem {
   instanceId: string;
@@ -236,6 +262,47 @@ export function unsubscribeForegroundClipboardPrompt(cb: ForegroundClipboardProm
 }
 
 const clipboardToastListeners: ClipboardToastCallback[] = [];
+const actionModalListeners: ActionModalPromptCallback[] = [];
+let currentActionModal: ActionModalPrompt = {
+  visible: false,
+  title: '',
+  detail: '',
+  confirmLabel: '',
+  targetRoute: 'ReceiveShare'
+};
+
+function dispatchActionModalPrompt(prompt: ActionModalPrompt): void {
+  currentActionModal = prompt;
+  for (let i = 0; i < actionModalListeners.length; i++) {
+    actionModalListeners[i](prompt);
+  }
+}
+
+export function subscribeActionModalPrompt(cb: ActionModalPromptCallback): void {
+  if (actionModalListeners.indexOf(cb) < 0) {
+    actionModalListeners.push(cb);
+  }
+  if (currentActionModal.visible) {
+    cb(currentActionModal);
+  }
+}
+
+export function unsubscribeActionModalPrompt(cb: ActionModalPromptCallback): void {
+  const index: number = actionModalListeners.indexOf(cb);
+  if (index >= 0) {
+    actionModalListeners.splice(index, 1);
+  }
+}
+
+export function dismissActionModalPrompt(): void {
+  dispatchActionModalPrompt({
+    visible: false,
+    title: '',
+    detail: '',
+    confirmLabel: '',
+    targetRoute: 'ReceiveShare'
+  });
+}
 
 function dispatchClipboardToast(message: string): void {
   for (let i = 0; i < clipboardToastListeners.length; i++) {
@@ -277,8 +344,14 @@ const onlineTransitionListener = (deviceId: string, deviceName: string, online: 
   dispatchConnectionNotice('offline', '与电脑的控制连接已断开：' + deviceName);
 };
 
-const revokedNoticeListener = (deviceId: string): void => {
-  dispatchConnectionNotice('revoked', '电脑端凭证已失效，记录已标记为「需重新配对」（可在列表中重新配对或手动删除）。');
+const revokedNoticeListener = (_deviceId: string): void => {
+  dispatchActionModalPrompt({
+    visible: true,
+    title: '电脑端授权凭证已失效',
+    detail: '该电脑记录已标记为「需重新配对」，可前往设备列表重新配对或手动删除。',
+    confirmLabel: '前往设备页',
+    targetRoute: 'DevicesTab'
+  });
 };
 
 function dispatchConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
@@ -464,6 +537,60 @@ export async function loadPairedComputers(context?: common.Context): Promise<Pai
     items.push(recordToPairedItem(records[index]));
   }
   return items;
+}
+
+export async function resolvePrimaryTargetComputer(context?: common.Context): Promise<TargetComputerSummary> {
+  const items = await loadPairedComputers(context);
+  if (items.length > 0) {
+    let chosen: PairedComputerItem = items[0];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].isDefault) {
+        chosen = items[i];
+        break;
+      }
+    }
+    return {
+      hasPairing: true,
+      deviceId: chosen.deviceId,
+      deviceName: chosen.deviceName.length > 0 ? chosen.deviceName : 'Windows 电脑',
+      endpoint: chosen.endpoint,
+      isOnline: chosen.isOnline,
+      isDefault: chosen.isDefault,
+      needsRepairing: chosen.needsRepairing
+    };
+  }
+  try {
+    const summary = await loadPairingSummary();
+    if (summary !== undefined) {
+      return {
+        hasPairing: true,
+        deviceId: summary.deviceId,
+        deviceName: 'Windows 电脑',
+        endpoint: summary.address + ':' + summary.port,
+        isOnline: controlChannelManager().isComputerOnline(summary.deviceId),
+        isDefault: true,
+        needsRepairing: false
+      };
+    }
+  } catch (_) {
+  }
+  return {
+    hasPairing: false,
+    deviceId: '',
+    deviceName: '',
+    endpoint: '',
+    isOnline: false,
+    isDefault: false,
+    needsRepairing: false
+  };
+}
+
+export async function loadThemePreference(context: common.Context): Promise<AppThemeMode> {
+  return await loadAppThemeMode(context);
+}
+
+export async function saveThemePreference(context: common.Context, mode: AppThemeMode): Promise<void> {
+  await saveAppThemeMode(context, mode);
 }
 
 export async function scanNearbyComputers(context: common.Context): Promise<ScanComputersResult> {
@@ -887,6 +1014,7 @@ export function suspendControlForBackground(): void {
   clearFocusRetryTimer();
   awaitingOnlineForForegroundClipboard = false;
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+  dismissActionModalPrompt();
   controlChannelManager().suspendForBackground();
 }
 
@@ -1147,6 +1275,15 @@ async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealti
   }
   if (copied) {
     dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '（已复制到剪贴板）：' + preview);
+  } else if (isRealtime && !isAbilityInBackground()) {
+    const peerLabel: string = msg.deviceName.length > 0 ? msg.deviceName : '已配对电脑';
+    dispatchActionModalPrompt({
+      visible: true,
+      title: '收到来自 ' + peerLabel + ' 的' + kindLabel,
+      detail: preview.length > 0 ? preview : '点击「查看消息」打开文本与剪贴板记录。',
+      confirmLabel: '查看消息',
+      targetRoute: 'SendConfirm'
+    });
   } else {
     dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '：' + preview);
   }
@@ -1173,7 +1310,17 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
   });
   manager.onOfferChanged((notice: ControlOfferNotice) => {
     if (notice.active && notice.fileName.length > 0) {
-      dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+      if (!isAbilityInBackground()) {
+        dispatchActionModalPrompt({
+          visible: true,
+          title: '电脑端分享了文件：「' + notice.fileName + '」',
+          detail: '是否立即前往文件接收页面查看并下载？',
+          confirmLabel: '前往接收',
+          targetRoute: 'ReceiveShare'
+        });
+      } else {
+        dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+      }
     }
     notifyControlEvents();
   });

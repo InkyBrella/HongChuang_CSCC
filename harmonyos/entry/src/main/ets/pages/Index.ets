@@ -1,12 +1,18 @@
 /**
- * @file 应用主页面：状态编排、配对流程、控制通道事件与双端文件/消息协同入口。
+ * @file 应用主页面：状态编排、配对与目标电脑信息聚合、底部 5 秒模态跳转弹窗与统一导航路由。
  */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
-import { ScreenShareView } from '../components/PairingAndShareViews';
+import { QrPairView, ScreenShareView } from '../components/PairingAndShareViews';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
-import { DeviceDetailView, DevicesTabView, ReceiveShareView, TransfersTabView } from '../components/TabsAndDetailViews';
+import {
+  DeviceDetailView,
+  DevicesTabView,
+  ReceiveShareView,
+  SendFileView,
+  TransfersTabView
+} from '../components/TabsAndDetailViews';
 import { DiagnosticsView } from '../diagnostics/DiagnosticsView';
 import {
   loadPairingSummary,
@@ -18,11 +24,14 @@ import {
   classifyTextOrLink,
   clearInboundComputerMessages,
   clearPendingMessages,
+  clearSentComputerMessages,
   flushPendingMessages,
   InboundComputerMessage,
   loadInboundComputerMessages,
   loadPendingMessages,
+  loadSentComputerMessages,
   sendOrQueueMessage,
+  SentComputerMessage,
   subscribeMessageQueueChanged,
   unsubscribeMessageQueueChanged,
   utf8ByteLength
@@ -38,23 +47,29 @@ import {
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
 import {
+  ActionModalPrompt,
   clearForegroundClipboardTimers,
   ClipboardToastCallback,
   confirmForegroundClipboardQuickSend,
   ConnectionNoticeKind,
+  dismissActionModalPrompt,
   dismissForegroundClipboardPrompt,
   ForegroundClipboardPrompt,
   getComputerClockSync,
   markAppPasteboardWrite,
+  resolvePrimaryTargetComputer,
   resumeControlOnForeground,
   scheduleForegroundClipboardCheck,
   stopDiscoveryResponder,
+  subscribeActionModalPrompt,
   subscribeClipboardToast,
   subscribeConnectionNotices,
   subscribeControlEvents,
   subscribeForegroundClipboardPrompt,
   syncDiscoveryResponder,
   suspendControlForBackground,
+  TargetComputerSummary,
+  unsubscribeActionModalPrompt,
   unsubscribeClipboardToast,
   unsubscribeConnectionNotices,
   unsubscribeControlEvents,
@@ -86,24 +101,31 @@ struct Index {
   @State private shareStatus: ScreenShareStatus = 'idle';
   @State private shareReason: string = '';
   @State private savedPairing: SavedPairingSummary | undefined = undefined;
+  @State private targetComputer: TargetComputerSummary = {
+    hasPairing: false,
+    deviceId: '',
+    deviceName: '',
+    endpoint: '',
+    isOnline: false,
+    isDefault: false,
+    needsRepairing: false
+  };
   @State private loadingPairing: boolean = false;
-  @State private noticeVisible: boolean = false;
-  @State private noticeMessage: string = '';
-  @State private noticeKind: ConnectionNoticeKind = 'online_manual';
   @State private pendingMessageCount: number = 0;
   @State private inboundMessages: InboundComputerMessage[] = [];
+  @State private sentMessages: SentComputerMessage[] = [];
   @State private clockSyncText: string = '';
-  private noticeHideTimer: number = -1;
   private handlingShareFile: boolean = false;
 
   private controlEventHandler: () => void = () => {};
   private connectionNoticeHandler: (kind: ConnectionNoticeKind, message: string) => void =
-    (kind: ConnectionNoticeKind, message: string) => {};
+    (_kind: ConnectionNoticeKind, _message: string) => {};
   private messageQueueHandler: () => void = () => {};
   private incomingShareHandler: (payload: IncomingSharePayload) => void =
-    (payload: IncomingSharePayload) => {};
+    (_payload: IncomingSharePayload) => {};
   private abilityForegroundHandler: () => void = () => {};
-  private screenStateListener: ScreenStateListener = (state: ScreenSessionUiState) => {};
+  private screenStateListener: ScreenStateListener = (_state: ScreenSessionUiState) => {};
+
   @State private clipboardPrompt: ForegroundClipboardPrompt = {
     visible: false,
     targetDeviceId: '',
@@ -111,10 +133,23 @@ struct Index {
     changeCount: 0
   };
   private clipboardPromptHandler: (prompt: ForegroundClipboardPrompt) => void =
-    (prompt: ForegroundClipboardPrompt) => {};
+    (_prompt: ForegroundClipboardPrompt) => {};
   @State private clipboardCountdownSec: number = 5;
-  @State private isDebug: boolean = false;
   private clipboardCountdownTimer: number = -1;
+
+  @State private actionModal: ActionModalPrompt = {
+    visible: false,
+    title: '',
+    detail: '',
+    confirmLabel: '',
+    targetRoute: 'ReceiveShare'
+  };
+  private actionModalHandler: (prompt: ActionModalPrompt) => void =
+    (_prompt: ActionModalPrompt) => {};
+  @State private actionModalCountdownSec: number = 5;
+  private actionModalTimer: number = -1;
+
+  @State private isDebug: boolean = false;
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
 
@@ -129,8 +164,8 @@ struct Index {
       this.refreshSavedPairing();
       this.refreshMessageState();
     };
-    this.connectionNoticeHandler = (kind: ConnectionNoticeKind, message: string) => {
-      this.showConnectionNotice(kind, message);
+    this.connectionNoticeHandler = (_kind: ConnectionNoticeKind, message: string) => {
+      this.showSimpleToastNotice(message);
     };
     this.messageQueueHandler = () => {
       this.refreshMessageState();
@@ -159,6 +194,24 @@ struct Index {
         this.clearClipboardCountdownTimer();
       }
     };
+    this.actionModalHandler = (prompt: ActionModalPrompt) => {
+      if (!prompt.visible) {
+        this.clearActionModalTimer();
+        this.actionModal = prompt;
+        return;
+      }
+      const topRoute = this.currentTopRoute();
+      if ((prompt.targetRoute === 'ReceiveShare' && topRoute === 'ReceiveShare') ||
+        (prompt.targetRoute === 'SendConfirm' && topRoute === 'SendConfirm') ||
+        (prompt.targetRoute === 'DevicesTab' && topRoute.length === 0 && this.currentTab === 0)) {
+        // 用户已处于目标页面，仅弹轻量非模态提示，不遮挡当前操作。
+        this.getUIContext().getPromptAction().showToast({ message: prompt.title, duration: 2500 });
+        dismissActionModalPrompt();
+        return;
+      }
+      this.actionModal = prompt;
+      this.startActionModalCountdown();
+    };
     this.clipboardToastHandler = (message: string) => {
       this.getUIContext().getPromptAction().showToast({ message: message, duration: 2500 });
     };
@@ -183,6 +236,7 @@ struct Index {
     subscribeIncomingShare(this.incomingShareHandler);
     subscribeAbilityForeground(this.abilityForegroundHandler);
     subscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
+    subscribeActionModalPrompt(this.actionModalHandler);
     subscribeClipboardToast(this.clipboardToastHandler);
     subscribeWindowFocusActive(this.windowFocusHandler);
     this.triggerAutoConnect();
@@ -202,6 +256,7 @@ struct Index {
     stopDiscoveryResponder();
     suspendControlForBackground();
     this.clearClipboardCountdownTimer();
+    this.clearActionModalTimer();
   }
 
   aboutToDisappear(): void {
@@ -213,14 +268,17 @@ struct Index {
     unsubscribeIncomingShare(this.incomingShareHandler);
     unsubscribeAbilityForeground(this.abilityForegroundHandler);
     unsubscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
+    unsubscribeActionModalPrompt(this.actionModalHandler);
     unsubscribeClipboardToast(this.clipboardToastHandler);
     this.clearClipboardCountdownTimer();
+    this.clearActionModalTimer();
     unsubscribeWindowFocusActive(this.windowFocusHandler);
     stopDiscoveryResponder();
-    if (this.noticeHideTimer >= 0) {
-      clearTimeout(this.noticeHideTimer);
-      this.noticeHideTimer = -1;
-    }
+  }
+
+  private currentTopRoute(): string {
+    const names = this.navStack.getAllPathName();
+    return names.length > 0 ? names[names.length - 1] : '';
   }
 
   private clearClipboardCountdownTimer(): void {
@@ -256,48 +314,61 @@ struct Index {
     }, 1000);
   }
 
-  private showConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
-    this.noticeKind = kind;
-    this.noticeMessage = message;
-    this.noticeVisible = true;
-    this.getUIContext().getPromptAction().showToast({ message: message, duration: 2800 });
+  private clearActionModalTimer(): void {
+    if (this.actionModalTimer >= 0) {
+      clearInterval(this.actionModalTimer);
+      this.actionModalTimer = -1;
+    }
+  }
+
+  private cancelActionModal(): void {
+    this.clearActionModalTimer();
+    dismissActionModalPrompt();
+  }
+
+  private confirmActionModalJump(): void {
+    const target = this.actionModal.targetRoute;
+    this.clearActionModalTimer();
+    dismissActionModalPrompt();
+    if (target === 'DevicesTab') {
+      this.goManageDevicesTab();
+      return;
+    }
+    const top = this.currentTopRoute();
+    if (top === target) {
+      this.navStack.replacePathByName(target, '', false);
+    } else {
+      this.navStack.pushPathByName(target, '');
+    }
+  }
+
+  private startActionModalCountdown(): void {
+    this.clearActionModalTimer();
+    this.actionModalCountdownSec = 5;
+    this.actionModalTimer = setInterval(() => {
+      if (!this.actionModal.visible) {
+        this.clearActionModalTimer();
+        return;
+      }
+      if (this.actionModalCountdownSec <= 1) {
+        this.cancelActionModal();
+        return;
+      }
+      this.actionModalCountdownSec -= 1;
+    }, 1000);
+  }
+
+  private showSimpleToastNotice(message: string): void {
+    this.getUIContext().getPromptAction().showToast({ message: message, duration: 2600 });
     this.refreshSavedPairing();
-    if (this.noticeHideTimer >= 0) {
-      clearTimeout(this.noticeHideTimer);
-      this.noticeHideTimer = -1;
-    }
-    this.noticeHideTimer = setTimeout(() => {
-      this.noticeVisible = false;
-      this.noticeHideTimer = -1;
-    }, 5000);
   }
 
-  private dismissConnectionNotice(): void {
-    this.noticeVisible = false;
-    if (this.noticeHideTimer >= 0) {
-      clearTimeout(this.noticeHideTimer);
-      this.noticeHideTimer = -1;
+  private goManageDevicesTab(): void {
+    if (this.navStack.getAllPathName().length > 0) {
+      this.navStack.clear();
     }
-  }
-
-  private noticeColor(): string {
-    if (this.noticeKind === 'revoked') {
-      return '#D93026';
-    }
-    if (this.noticeKind === 'offline') {
-      return '#5B6B82';
-    }
-    return '#15803D';
-  }
-
-  private noticeBackground(): string {
-    if (this.noticeKind === 'revoked') {
-      return '#FDE8E4';
-    }
-    if (this.noticeKind === 'offline') {
-      return '#EEF2F7';
-    }
-    return '#E8F8EC';
+    this.currentTab = 0;
+    this.refreshSavedPairing();
   }
 
   private hostContext(): common.Context | undefined {
@@ -321,6 +392,8 @@ struct Index {
     }
     this.loadingPairing = true;
     try {
+      const ctx = this.hostContext();
+      this.targetComputer = await resolvePrimaryTargetComputer(ctx);
       this.savedPairing = await loadPairingSummary();
     } catch (_) {
       this.savedPairing = undefined;
@@ -338,17 +411,19 @@ struct Index {
       const pending = await loadPendingMessages(context);
       this.pendingMessageCount = pending.length;
       this.inboundMessages = await loadInboundComputerMessages(context);
+      this.sentMessages = await loadSentComputerMessages(context);
     } catch (_) {
     }
     this.refreshClockSyncText();
   }
 
   private refreshClockSyncText(): void {
-    if (this.savedPairing === undefined) {
+    const devId = this.pairedDeviceId();
+    if (devId.length === 0) {
       this.clockSyncText = '';
       return;
     }
-    const snap = getComputerClockSync(this.savedPairing.deviceId);
+    const snap = getComputerClockSync(devId);
     if (snap === undefined || snap === null || snap.sampleCount <= 0) {
       this.clockSyncText = '';
       return;
@@ -360,11 +435,12 @@ struct Index {
 
   private async retryPendingQueue(): Promise<void> {
     const context = this.hostContext();
-    if (context === undefined || this.savedPairing === undefined) {
+    const devId = this.pairedDeviceId();
+    if (context === undefined || devId.length === 0) {
       return;
     }
     try {
-      await flushPendingMessages(context, this.savedPairing.deviceId);
+      await flushPendingMessages(context, devId);
     } catch (_) {
     }
     this.refreshMessageState();
@@ -393,14 +469,14 @@ struct Index {
     this.refreshMessageState();
   }
 
-  private async clearInboundHistory(): Promise<void> {
+  private async clearAllMessageHistory(): Promise<void> {
     const context = this.hostContext();
     if (context === undefined) {
       return;
     }
     const res = await this.getUIContext().getPromptAction().showDialog({
-      title: '确认清空接收记录',
-      message: '清空后所有已接收的电脑消息记录将被删除，且无法恢复。',
+      title: '确认清空收发消息记录',
+      message: '清空后所有已接收与已发送的文本及链接记录将被删除，且无法恢复。',
       buttons: [
         { text: '取消', color: '#666666' },
         { text: '确认清空', color: '#D93026' }
@@ -411,6 +487,7 @@ struct Index {
     }
     try {
       await clearInboundComputerMessages(context);
+      await clearSentComputerMessages(context);
     } catch (_) {
     }
     this.refreshMessageState();
@@ -433,8 +510,29 @@ struct Index {
     }
   }
 
+  private hasActiveTargetPairing(): boolean {
+    return this.targetComputer.hasPairing || this.savedPairing !== undefined;
+  }
+
   private pairedEndpoint(): string {
+    if (this.targetComputer.endpoint.length > 0) {
+      return this.targetComputer.endpoint;
+    }
     return this.savedPairing !== undefined ? `${this.savedPairing.address}:${this.savedPairing.port}` : '';
+  }
+
+  private pairedDeviceId(): string {
+    if (this.targetComputer.deviceId.length > 0) {
+      return this.targetComputer.deviceId;
+    }
+    return this.savedPairing !== undefined ? this.savedPairing.deviceId : '';
+  }
+
+  private pairedComputerName(): string {
+    if (this.targetComputer.deviceName.length > 0) {
+      return this.targetComputer.deviceName;
+    }
+    return this.hasActiveTargetPairing() ? 'Windows 电脑' : '';
   }
 
   private requestScreenShare(): void {
@@ -452,13 +550,9 @@ struct Index {
     });
   }
 
-  private pairedDeviceId(): string {
-    return this.savedPairing !== undefined ? this.savedPairing.deviceId : '';
-  }
-
   private openRoute(route: string): void {
     if (route === 'ScanConfirm') {
-      this.navStack.pushPathByName('PairAndUpload', '');
+      this.navStack.pushPathByName('QrPair', '');
       return;
     }
     this.navStack.pushPathByName(route, '');
@@ -478,7 +572,7 @@ struct Index {
           sizeText: `${text.length} 字符`,
           sourceLabel: '系统剪贴板',
           sendStatus: 'ready',
-          statusMessage: '已读取剪贴板草稿，请核对内容后点「确认发送」。'
+          statusMessage: '已读取剪贴板草稿，核对无误后点击「发送到电脑」。'
         };
       } else {
         this.draft = {
@@ -510,9 +604,10 @@ struct Index {
       this.draft.statusMessage = '草稿为空，请先粘贴或手工输入内容。';
       return;
     }
-    if (this.savedPairing === undefined) {
+    const targetDevId = this.pairedDeviceId();
+    if (!this.hasActiveTargetPairing() || targetDevId.length === 0) {
       this.draft.sendStatus = 'failed';
-      this.draft.statusMessage = '尚未配对电脑，请先完成扫码配对。';
+      this.draft.statusMessage = '尚未配对电脑，请先完成电脑配对。';
       return;
     }
     if (this.draft.sendStatus === 'sending') {
@@ -527,13 +622,13 @@ struct Index {
     this.draft.sendStatus = 'sending';
     this.draft.statusMessage = '正在发送文本到电脑…';
     try {
-      let pairing = await loadStoredPairingByDevice(this.savedPairing.deviceId);
+      let pairing = await loadStoredPairingByDevice(targetDevId);
       if (pairing === undefined) {
         pairing = await loadStoredPairing();
       }
       if (pairing === undefined) {
         this.draft.sendStatus = 'failed';
-        this.draft.statusMessage = '配对信息已失效，请重新扫码配对后再发送。';
+        this.draft.statusMessage = '配对信息已失效，请前往设备页重新配对后再发送。';
         return;
       }
       const outcome = await sendOrQueueMessage(context, pairing, this.draft.content, this.draft.title);
@@ -542,7 +637,11 @@ struct Index {
       this.pendingMessageCount = outcome.queuedCount;
       if (outcome.status === 'sent') {
         this.draft.content = '';
-        this.getUIContext().getPromptAction().showToast({ message: '已发送到电脑收件箱', duration: 2000 });
+        this.refreshMessageState();
+        this.getUIContext().getPromptAction().showToast({
+          message: `已发送至 ${this.pairedComputerName()}`,
+          duration: 2000
+        });
       } else if (outcome.status === 'queued') {
         this.draft.content = '';
         this.refreshMessageState();
@@ -563,7 +662,7 @@ struct Index {
         sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
         sourceLabel: '系统分享',
         sendStatus: 'ready',
-        statusMessage: '已接收系统分享内容，请核对后点击「确认发送」。'
+        statusMessage: '已接收系统分享内容，请核对后点击「发送到电脑」。'
       };
       const names = this.navStack.getAllPathName();
       if (names.length === 0 || names[names.length - 1] !== 'SendConfirm') {
@@ -582,23 +681,19 @@ struct Index {
       this.handlingShareFile = true;
       try {
         const context = this.hostContext();
-        let summary: SavedPairingSummary | undefined = undefined;
-        try {
-          summary = await loadPairingSummary();
-        } catch (_) {
-          summary = undefined;
-        }
-        if (context !== undefined && summary !== undefined) {
+        const targetSummary = await resolvePrimaryTargetComputer(context);
+        const targetDevId = targetSummary.deviceId;
+        if (context !== undefined && targetSummary.hasPairing && targetDevId.length > 0) {
           const navigateToUploadPage = (replaceIfPresent: boolean): void => {
             const names = this.navStack.getAllPathName();
             const top = names.length > 0 ? names[names.length - 1] : '';
-            if (replaceIfPresent && (top === 'PairAndUpload' || top === 'Diagnostics')) {
-              this.navStack.replacePathByName('PairAndUpload', '', false);
-            } else if (top !== 'PairAndUpload' && top !== 'Diagnostics') {
-              this.navStack.pushPathByName('PairAndUpload', '');
+            if (replaceIfPresent && top === 'SendFile') {
+              this.navStack.replacePathByName('SendFile', '', false);
+            } else if (top !== 'SendFile') {
+              this.navStack.pushPathByName('SendFile', '');
             }
           };
-          if (hasActiveUpload(summary.deviceId)) {
+          if (hasActiveUpload(targetDevId)) {
             navigateToUploadPage(false);
             this.getUIContext().getPromptAction().showToast({
               message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
@@ -607,18 +702,15 @@ struct Index {
             return;
           }
           try {
-            // 载入新分享文件前，尽力取消该设备滞留的非活动旧上传任务。
             try {
-              const prevDraft = await loadUploadDraft(context, summary.deviceId);
-              if (prevDraft !== undefined && prevDraft.createAttempted && !hasActiveUpload(summary.deviceId)) {
+              const prevDraft = await loadUploadDraft(context, targetDevId);
+              if (prevDraft !== undefined && prevDraft.createAttempted && !hasActiveUpload(targetDevId)) {
                 await cancelUpload(prevDraft);
               }
             } catch (_) {
-              // 旧任务取消失败不阻塞新分享文件的载入。
             }
-            const uploadDraft = await prepareUpload(payload.fileUri, summary.deviceId);
-            // 哈希计算耗时较长，落盘前再次复核是否已有进行中的上传，避免 TOCTOU 覆盖活动草稿。
-            if (hasActiveUpload(summary.deviceId)) {
+            const uploadDraft = await prepareUpload(payload.fileUri, targetDevId);
+            if (hasActiveUpload(targetDevId)) {
               navigateToUploadPage(false);
               this.getUIContext().getPromptAction().showToast({
                 message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
@@ -633,13 +725,13 @@ struct Index {
           }
           navigateToUploadPage(true);
           this.getUIContext().getPromptAction().showToast({
-            message: '已载入系统分享文件，请点击「上传到 Windows」确认发送',
+            message: '已载入系统分享文件，请点击「开始发送到电脑」确认发送',
             duration: 2800
           });
         } else {
           const names = this.navStack.getAllPathName();
-          if (names.length === 0 || names[names.length - 1] !== 'PairAndUpload') {
-            this.navStack.pushPathByName('PairAndUpload', '');
+          if (names.length === 0 || names[names.length - 1] !== 'SendFile') {
+            this.navStack.pushPathByName('SendFile', '');
           }
           this.getUIContext().getPromptAction().showToast({
             message: '请先与电脑完成配对后再发送分享文件',
@@ -653,20 +745,23 @@ struct Index {
   }
 
   private routeTitle(name: string): string {
-    if (name === 'PairAndUpload') {
-      return '配对与文件互传';
+    if (name === 'SendFile') {
+      return '发送文件到电脑';
     }
     if (name === 'ReceiveShare') {
       return '接收电脑分享';
+    }
+    if (name === 'QrPair' || name === 'PairAndUpload') {
+      return '扫码配对电脑';
     }
     if (name === 'DeviceDetail') {
       return '设备详情';
     }
     if (name === 'SendConfirm') {
-      return '发送确认';
+      return '文本与剪贴板';
     }
     if (name === 'ScreenShare') {
-      return '共享屏幕';
+      return '共享手机屏幕';
     }
     if (name === 'Settings') {
       return '设置与隐私';
@@ -680,7 +775,7 @@ struct Index {
       Text(title)
         .fontSize(15)
         .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Normal)
-        .fontColor(this.currentTab === idx ? '#0A59F7' : '#5B6777')
+        .fontColor(this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
     }
     .id(testId)
     .width('100%')
@@ -691,21 +786,43 @@ struct Index {
   @Builder
   PageRouter(name: string) {
     NavDestination() {
-      if (name === 'Diagnostics' || name === 'PairAndUpload') {
-        DiagnosticsView({ pairingOnly: name === 'PairAndUpload' || !this.isDebug })
+      if (name === 'Diagnostics') {
+        DiagnosticsView({ pairingOnly: !this.isDebug })
       } else {
         Scroll() {
           if (name === 'ReceiveShare') {
             ReceiveShareView({
-              hasPairing: this.savedPairing !== undefined,
-              pairedEndpoint: this.pairedEndpoint(),
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
               pairedDeviceId: this.pairedDeviceId(),
-              onOpenPair: () => { this.openRoute('PairAndUpload'); },
-              onRefreshPairing: () => { this.refreshSavedPairing(); }
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); }
+            })
+          } else if (name === 'SendFile') {
+            SendFileView({
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
+              pairedDeviceId: this.pairedDeviceId(),
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); }
+            })
+          } else if (name === 'QrPair' || name === 'PairAndUpload') {
+            QrPairView({
+              hasPairing: this.hasActiveTargetPairing(),
+              currentComputerName: this.pairedComputerName(),
+              onPairedSuccess: () => {
+                this.refreshSavedPairing();
+                this.navStack.pop();
+              }
             })
           } else if (name === 'DeviceDetail') {
             DeviceDetailView({
-              hasPairing: this.savedPairing !== undefined,
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
               pairedEndpoint: this.pairedEndpoint(),
               pairedDeviceId: this.pairedDeviceId(),
               onOpenRoute: (r: string) => { this.openRoute(r); }
@@ -713,12 +830,17 @@ struct Index {
           } else if (name === 'SendConfirm') {
             SendConfirmView({
               draft: this.draft,
-              hasPairing: this.savedPairing !== undefined,
-              pairedEndpoint: this.pairedEndpoint(),
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
               pairedDeviceId: this.pairedDeviceId(),
               pendingQueueCount: this.pendingMessageCount,
               inboundMessages: this.inboundMessages,
+              sentMessages: this.sentMessages,
               clockSyncSummary: this.clockSyncText,
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); },
               onPasteSuccess: () => { this.handlePasteSuccess(); },
               onPasteDeny: () => {
                 this.draft.statusMessage = '粘贴授权未通过，未读取剪贴板；可直接在下方手工输入草稿。';
@@ -733,14 +855,18 @@ struct Index {
               onRetryQueue: () => { this.retryPendingQueue(); },
               onClearQueue: () => { this.clearPendingQueue(); },
               onCopyInbound: (content: string) => { this.copyTextToSystemPasteboard(content); },
-              onClearInbound: () => { this.clearInboundHistory(); }
+              onClearAllHistory: () => { this.clearAllMessageHistory(); }
             })
           } else if (name === 'ScreenShare') {
             ScreenShareView({
-              hasPairing: this.savedPairing !== undefined,
-              pairedEndpoint: this.pairedEndpoint(),
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
               shareStatus: this.shareStatus,
               shareReason: this.shareReason,
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); },
               onRequestShare: () => {
                 this.requestScreenShare();
               },
@@ -750,10 +876,11 @@ struct Index {
             })
           } else if (name === 'Settings') {
             SettingsPrivacyView({
-              hasPairing: this.savedPairing !== undefined,
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
               pairedEndpoint: this.pairedEndpoint(),
               pairedDeviceId: this.pairedDeviceId(),
-              onOpenPair: () => { this.openRoute('PairAndUpload'); },
+              onOpenQrPair: () => { this.openRoute('QrPair'); },
               onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
             })
           }
@@ -764,112 +891,159 @@ struct Index {
       }
     }
     .title(this.routeTitle(name))
-    .backgroundColor('#F5F7FB')
+    .backgroundColor($r('app.color.page_bg'))
     .onShown(() => { this.refreshSavedPairing(); this.refreshMessageState(); })
   }
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
       Navigation(this.navStack) {
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          Image($r('app.media.app_icon'))
-            .width(28)
-            .height(28)
-            .objectFit(ImageFit.Contain)
-            .draggable(false)
-          Text('鸿窗互联')
-            .fontSize(22)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#182431')
-          Blank()
-          Button('设置')
-            .id('open-settings')
-            .fontSize(12)
-            .height(30)
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
-            .onClick(() => { this.openRoute('Settings'); })
-        }
-        .width('100%')
-        .padding({ left: 16, right: 16, top: 12 })
-
-        if (this.noticeVisible) {
-          Column() {
-            Row({ space: 10 }) {
-              Text(this.noticeMessage)
-                .id('connection-notice-text')
-                .fontSize(13)
-                .fontColor(this.noticeColor())
-                .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-              Button('关闭')
-                .id('connection-notice-dismiss')
-                .fontSize(12)
-                .height(26)
-                .backgroundColor('#FFFFFF')
-                .fontColor(this.noticeColor())
-                .onClick(() => { this.dismissConnectionNotice(); })
-            }
-            .id('connection-notice-banner')
-            .width('100%')
-            .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-            .borderRadius(10)
-            .backgroundColor(this.noticeBackground())
-            .border({ width: 1, color: this.noticeColor() })
+        Column({ space: 8 }) {
+          Row({ space: 8 }) {
+            Image($r('app.media.app_icon'))
+              .width(28)
+              .height(28)
+              .objectFit(ImageFit.Contain)
+              .draggable(false)
+            Text('鸿窗互联')
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
+            Button('设置')
+              .id('open-settings')
+              .fontSize(12)
+              .height(30)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .onClick(() => { this.openRoute('Settings'); })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, top: 4 })
-        }
+          .padding({ left: 16, right: 16, top: 12 })
 
-        Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
-          TabContent() {
-            Scroll() {
-              DevicesTabView({
-                hasPairing: this.savedPairing !== undefined,
-                pairedEndpoint: this.pairedEndpoint(),
-                pairedDeviceId: this.pairedDeviceId(),
-                onOpenRoute: (r: string) => { this.openRoute(r); },
-                onRefreshPairing: () => { this.refreshSavedPairing(); }
-              })
+          Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
+            TabContent() {
+              Scroll() {
+                DevicesTabView({
+                  hasPairing: this.hasActiveTargetPairing(),
+                  pairedEndpoint: this.pairedEndpoint(),
+                  pairedDeviceId: this.pairedDeviceId(),
+                  onOpenRoute: (r: string) => { this.openRoute(r); },
+                  onRefreshPairing: () => { this.refreshSavedPairing(); }
+                })
+              }
+              .width('100%')
+              .height('100%')
+              .align(Alignment.Top)
             }
-            .width('100%')
-            .height('100%')
-            .align(Alignment.Top)
-          }
-          .tabBar(this.TabBuilder('设备', 0, 'tab-devices'))
+            .tabBar(this.TabBuilder('设备', 0, 'tab-devices'))
 
-          TabContent() {
-            Scroll() {
-              TransfersTabView({
-                hasPairing: this.savedPairing !== undefined,
-                pairedEndpoint: this.pairedEndpoint(),
-                onOpenRoute: (r: string) => { this.openRoute(r); }
-              })
+            TabContent() {
+              Scroll() {
+                TransfersTabView({
+                  hasPairing: this.hasActiveTargetPairing(),
+                  targetComputerName: this.pairedComputerName(),
+                  isTargetOnline: this.targetComputer.isOnline,
+                  needsRepairing: this.targetComputer.needsRepairing,
+                  shareStatus: this.shareStatus,
+                  pendingMessageCount: this.pendingMessageCount,
+                  onOpenRoute: (r: string) => { this.openRoute(r); },
+                  onGoDevicesTab: () => { this.currentTab = 0; }
+                })
+              }
+              .width('100%')
+              .height('100%')
+              .align(Alignment.Top)
             }
-            .width('100%')
-            .height('100%')
-            .align(Alignment.Top)
+            .tabBar(this.TabBuilder('传输', 1, 'tab-transfers'))
           }
-          .tabBar(this.TabBuilder('传输', 1, 'tab-transfers'))
-        }
-        .layoutWeight(1)
-        .onChange((idx: number) => {
-          this.currentTab = idx;
-          if (idx === 0) {
+          .layoutWeight(1)
+          .onChange((idx: number) => {
+            this.currentTab = idx;
             this.refreshSavedPairing();
-          }
-        })
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor($r('app.color.page_bg'))
       }
-      .width('100%')
-      .height('100%')
-      .backgroundColor('#F5F7FB')
-    }
-    .mode(NavigationMode.Stack)
-    .hideTitleBar(true)
-    .onNavBarStateChange((isVisible: boolean) => { if (isVisible) { this.refreshSavedPairing(); } })
-    .navDestination(this.PageRouter)
+      .mode(NavigationMode.Stack)
+      .hideTitleBar(true)
+      .onNavBarStateChange((isVisible: boolean) => { if (isVisible) { this.refreshSavedPairing(); } })
+      .navDestination(this.PageRouter)
 
+      // 底部 5 秒模态弹窗 A：收到电脑文件分享 / 新消息 / 凭证失效时提供一键跳转，5 秒无操作自动取消
+      if (this.actionModal.visible && !this.clipboardPrompt.visible) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('#66000000')
+            .onClick(() => {
+              this.cancelActionModal();
+            })
+
+          Column() {
+            Column({ space: 14 }) {
+              Text(this.actionModal.title)
+                .id('action-modal-title')
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary'))
+                .lineHeight(22)
+                .width('100%')
+
+              if (this.actionModal.detail.length > 0) {
+                Text(this.actionModal.detail)
+                  .id('action-modal-detail')
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+                  .lineHeight(19)
+                  .maxLines(3)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+              }
+
+              Row({ space: 12 }) {
+                Button('取消 (' + String(this.actionModalCountdownSec) + 's)')
+                  .id('action-modal-dismiss')
+                  .layoutWeight(1)
+                  .height(40)
+                  .fontSize(15)
+                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .fontColor($r('app.color.btn_secondary_text'))
+                  .onClick(() => {
+                    this.cancelActionModal();
+                  })
+
+                Button(this.actionModal.confirmLabel)
+                  .id('action-modal-confirm')
+                  .layoutWeight(1)
+                  .height(40)
+                  .fontSize(15)
+                  .backgroundColor($r('app.color.brand_primary'))
+                  .fontColor('#FFFFFF')
+                  .onClick(() => {
+                    this.confirmActionModalJump();
+                  })
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(20)
+            .borderRadius(20)
+            .backgroundColor($r('app.color.modal_card_bg'))
+            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, bottom: 24 })
+        }
+        .width('100%')
+        .height('100%')
+        .zIndex(95)
+      }
+
+      // 底部 5 秒模态弹窗 B：前台剪贴板快捷发送确认弹窗（带 PasteButton 安全控件）
       if (this.clipboardPrompt.visible) {
         Stack({ alignContent: Alignment.Bottom }) {
           Column()
@@ -888,7 +1062,7 @@ struct Index {
                 .id('foreground-clipboard-modal-title')
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#182431')
+                .fontColor($r('app.color.text_primary'))
                 .lineHeight(22)
                 .width('100%')
 
@@ -898,8 +1072,8 @@ struct Index {
                   .layoutWeight(1)
                   .height(40)
                   .fontSize(15)
-                  .backgroundColor('#F0F2F5')
-                  .fontColor('#182431')
+                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => {
                     this.cancelClipboardModal();
                   })
@@ -910,7 +1084,7 @@ struct Index {
                     .width('100%')
                     .height(40)
                     .fontSize(15)
-                    .backgroundColor('#0A59F7')
+                    .backgroundColor($r('app.color.brand_primary'))
                     .fontColor('#FFFFFF')
                     .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                       if (result === PasteButtonOnClickResult.SUCCESS) {
@@ -934,7 +1108,7 @@ struct Index {
             .width('100%')
             .padding(20)
             .borderRadius(20)
-            .backgroundColor('#FFFFFF')
+            .backgroundColor($r('app.color.modal_card_bg'))
             .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
           }
           .width('100%')

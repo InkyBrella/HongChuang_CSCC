@@ -413,26 +413,28 @@ export struct DiagnosticsView {
             Text('发送文件到电脑（鸿蒙 → Windows）')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
             UploadPanel({ deviceId: this.savedPairing.deviceId, pairingBusy: this.isPairing || this.isDownloading,
               working: this.isUploading })
           }
           .width('100%')
           .padding(16)
           .borderRadius(12)
-          .backgroundColor('#FFFFFF')
+          .backgroundColor($r('app.color.card_bg'))
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
             Text('接收电脑分享（Windows → 鸿蒙）')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
             DownloadPanel({ deviceId: this.savedPairing.deviceId, blocked: this.isPairing || this.isUploading,
               working: this.isDownloading })
           }
           .width('100%')
           .padding(16)
           .borderRadius(12)
-          .backgroundColor('#FFFFFF')
+          .backgroundColor($r('app.color.card_bg'))
           .alignItems(HorizontalAlign.Start)
 
           if (!this.pairingOnly) {

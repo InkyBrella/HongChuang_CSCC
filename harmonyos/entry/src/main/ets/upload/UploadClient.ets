@@ -19,6 +19,7 @@ import {
 import { loadStoredPairing, loadStoredPairingByDevice, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest as uploadRequest } from '../pairing/PairingConnection';
 import { saveUploadDraft } from './UploadDraftStore';
+import { recordFileTransferHistory } from '../services/TransferHistoryStore';
 import { isUploadIdentifier, readUploadChunk, sha256ChunkHex, tryActivateReadPermission, UploadDraft, validTransferChunkSize } from './UploadFile';
 
 const uploadsPath = '/v1/uploads';
@@ -254,6 +255,14 @@ async function runActiveUploadEntry(context: common.Context, entry: ActiveUpload
     }, traceChunks, context, entry.control);
     // sendUpload 返回文件名即表示 Windows 已完成校验并落盘收件箱，即使末尾点击了取消也必须如实报告已完成。
     await safeClearUploadDraft(context, entry.draft.deviceId);
+    await recordFileTransferHistory(
+      context,
+      'sent',
+      fileName,
+      entry.draft.metadata.size,
+      entry.deviceId,
+      '已送达电脑收件箱 · SHA-256 校验通过'
+    ).catch((): void => {});
     entry.status = entry.control.cancelled
       ? `Windows 已完成校验并保存 ${fileName}（取消前已完成落盘）。`
       : `Windows 已校验并保存 ${fileName}。`;
@@ -646,7 +655,11 @@ export async function cancelUpload(draft: UploadDraft): Promise<void> {
   if (status.state === 'cancelled') {
     return;
   }
-  const response = await uploadRequest(pairing, http.RequestMethod.DELETE, `${uploadsPath}/${draft.uploadId}`);
+  let response = await uploadRequest(pairing, http.RequestMethod.DELETE, `${uploadsPath}/${draft.uploadId}`);
+  for (let retry = 0; retry < 2 && response.responseCode === 409 && uploadErrorCode(response) === 'upload_busy'; retry++) {
+    await delayMsInterruptible(250);
+    response = await uploadRequest(pairing, http.RequestMethod.DELETE, `${uploadsPath}/${draft.uploadId}`);
+  }
   if (response.responseCode === 404) {
     return;
   }

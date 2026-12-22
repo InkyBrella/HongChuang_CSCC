@@ -1,41 +1,60 @@
 /**
- * @file 文本/文件发送交互视图与默认折叠开发者诊断区的设置页
+ * @file 统一模板的文本/剪贴板协同视图与支持白天/黑夜主题切换的设置隐私页。
  */
 import { common } from '@kit.AbilityKit';
 import { AutoConnectOption, createAutoConnectOptions, SendDraft } from '../model/FrontendModels';
-import { InboundComputerMessage } from '../messages/MessageClient';
+import { InboundComputerMessage, SentComputerMessage } from '../messages/MessageClient';
+import { TargetComputerHeaderCard } from './TabsAndDetailViews';
 import {
+  AppThemeMode,
   AutoConnectMode,
   loadDiscoveryPreferences,
   loadForegroundAutoCopySetting,
   loadForegroundAutoSendClipboardSetting,
+  loadThemePreference,
   saveDiscoveryPreferences,
   saveForegroundAutoCopySetting,
-  saveForegroundAutoSendClipboardSetting
+  saveForegroundAutoSendClipboardSetting,
+  saveThemePreference
 } from '../services/DiscoveryUiBridge';
 
-function formatInboundTime(ms: number): string {
-  const date = new Date(ms);
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
-  const hours = date.getHours();
-  const minutes = date.getMinutes();
-  const monthText = month < 10 ? '0' + String(month) : String(month);
-  const dayText = day < 10 ? '0' + String(day) : String(day);
-  const hourText = hours < 10 ? '0' + String(hours) : String(hours);
-  const minuteText = minutes < 10 ? '0' + String(minutes) : String(minutes);
-  return monthText + '-' + dayText + ' ' + hourText + ':' + minuteText;
+interface CombinedMessageRow {
+  key: string;
+  isInbound: boolean;
+  kind: string;
+  deviceName: string;
+  content: string;
+  createdAtMs: number;
 }
 
+interface ThemeSegmentOption {
+  mode: AppThemeMode;
+  label: string;
+}
+
+function formatMessageTime(ms: number): string {
+  const date = new Date(ms);
+  const pad = (n: number): string => (n < 10 ? '0' + String(n) : String(n));
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * 子页面 3：文本与剪贴板协同专页（统一三段式模板：目标电脑头部 -> 粘贴/输入草稿 -> 双向文本收发记录）。
+ */
 @Component
 export struct SendConfirmView {
   @Link draft: SendDraft;
   @Prop hasPairing: boolean = false;
-  @Prop pairedEndpoint: string = '';
+  @Prop targetComputerName: string = '';
+  @Prop isTargetOnline: boolean = false;
+  @Prop needsRepairing: boolean = false;
   @Prop pairedDeviceId: string = '';
   @Prop pendingQueueCount: number = 0;
   @Prop inboundMessages: InboundComputerMessage[] = [];
+  @Prop sentMessages: SentComputerMessage[] = [];
   @Prop clockSyncSummary: string = '';
+  onGoManageDevices: () => void = () => {};
+  onGoQrPair: () => void = () => {};
   onPasteSuccess: () => void = () => {};
   onPasteDeny: () => void = () => {};
   onSendDraft: () => void = () => {};
@@ -43,177 +62,252 @@ export struct SendConfirmView {
   onRetryQueue: () => void = () => {};
   onClearQueue: () => void = () => {};
   onCopyInbound: (content: string) => void = () => {};
-  onClearInbound: () => void = () => {};
+  onClearAllHistory: () => void = () => {};
 
-  private draftStatusColor(): string {
+  private draftStatusColor(): ResourceColor {
     if (this.draft.sendStatus === 'failed') {
-      return '#D93026';
+      return $r('app.color.status_danger_fg');
     }
     if (this.draft.sendStatus === 'sent') {
-      return '#15803D';
+      return $r('app.color.status_success_fg');
     }
     if (this.draft.sendStatus === 'queued') {
-      return '#D97706';
+      return $r('app.color.status_warning_fg');
     }
-    return '#0A59F7';
+    return $r('app.color.brand_primary');
+  }
+
+  private buildCombinedMessages(): CombinedMessageRow[] {
+    const merged: CombinedMessageRow[] = [];
+    for (let i = 0; i < this.inboundMessages.length; i++) {
+      const m = this.inboundMessages[i];
+      merged.push({
+        key: 'in-' + m.messageId,
+        isInbound: true,
+        kind: m.kind,
+        deviceName: m.deviceName.length > 0 ? m.deviceName : '电脑',
+        content: m.content,
+        createdAtMs: m.createdAtMs
+      });
+    }
+    for (let i = 0; i < this.sentMessages.length; i++) {
+      const s = this.sentMessages[i];
+      merged.push({
+        key: 'out-' + s.messageId,
+        isInbound: false,
+        kind: s.kind,
+        deviceName: s.deviceName.length > 0 ? s.deviceName : '电脑',
+        content: s.content,
+        createdAtMs: s.createdAtMs
+      });
+    }
+    merged.sort((a: CombinedMessageRow, b: CombinedMessageRow): number => b.createdAtMs - a.createdAtMs);
+    if (merged.length > 60) {
+      return merged.slice(0, 60);
+    }
+    return merged;
   }
 
   build() {
     Column({ space: 12 }) {
-      Text(this.hasPairing ? '目标电脑：' + this.pairedEndpoint : '尚未配对电脑，请先完成扫码配对')
-        .fontSize(14)
-        .fontColor(this.hasPairing ? '#333333' : '#D93026')
-        .width('100%')
-      PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-        .id('send-confirm-paste')
-        .padding({ left: 16, right: 16, top: 10, bottom: 10 })
-        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-          if (result === PasteButtonOnClickResult.SUCCESS) {
-            this.onPasteSuccess();
-          } else {
-            this.onPasteDeny();
-          }
-        })
-      Column({ space: 6 }) {
-        Text('来源：' + (this.draft.sourceLabel.length > 0 ? this.draft.sourceLabel : '未选择')).fontSize(12).fontColor('#666666').width('100%')
-        Text('标题：' + (this.draft.title.length > 0 ? this.draft.title : '暂无草稿')).fontSize(13).fontColor('#333333').width('100%')
-        if (this.draft.sizeText.length > 0) {
-          Text('大小：' + this.draft.sizeText).fontSize(12).fontColor('#666666').width('100%')
+      TargetComputerHeaderCard({
+        hasPairing: this.hasPairing,
+        computerName: this.targetComputerName,
+        isOnline: this.isTargetOnline,
+        needsRepairing: this.needsRepairing,
+        onGoManageDevices: () => this.onGoManageDevices(),
+        onGoQrPair: () => this.onGoQrPair()
+      })
+
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Text('发送文本或剪贴板')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+            .layoutWeight(1)
+          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+            .id('send-confirm-paste')
+            .height(32)
+            .fontSize(13)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .padding({ left: 12, right: 12 })
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.onPasteSuccess();
+              } else {
+                this.onPasteDeny();
+              }
+            })
         }
-        TextArea({ text: this.draft.content, placeholder: '在此输入或编辑要发送的文本内容' })
+        .width('100%')
+
+        if (this.draft.sourceLabel.length > 0 || this.draft.sizeText.length > 0) {
+          Text(`草稿来源：${this.draft.sourceLabel.length > 0 ? this.draft.sourceLabel : '手工输入'}` +
+            (this.draft.sizeText.length > 0 ? ` · ${this.draft.sizeText}` : ''))
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+        }
+
+        TextArea({ text: this.draft.content, placeholder: '在此输入文本或链接，或点击右上角粘贴手机剪贴板…' })
           .id('send-confirm-input')
-          .fontSize(13)
-          .height(90)
+          .fontSize(14)
+          .fontColor($r('app.color.text_primary'))
+          .backgroundColor($r('app.color.card_subtle_bg'))
+          .height(104)
           .width('100%')
           .onChange((value: string) => {
             this.draft.content = value;
             this.draft.sendStatus = value.trim().length > 0 ? 'ready' : 'empty';
           })
+
         if (this.draft.statusMessage.length > 0) {
           Text(this.draft.statusMessage)
             .fontSize(12)
             .fontColor(this.draftStatusColor())
             .width('100%')
         }
-      }
-      .width('100%')
-      .padding(10)
-      .borderRadius(8)
-      .backgroundColor('#F7F8FA')
-      Row({ space: 8 }) {
-        Button('清空草稿').fontSize(13).layoutWeight(1).backgroundColor('#E8EAED').fontColor('#333333').onClick(() => { this.onClearDraft(); })
-        Button(this.draft.sendStatus === 'sending' ? '发送中…' : '确认发送')
-          .id('send-confirm-submit')
-          .fontSize(13)
-          .layoutWeight(1)
-          .enabled(this.draft.sendStatus !== 'sending')
-          .onClick(() => { this.onSendDraft(); })
-      }
-      .width('100%')
-      if (this.pendingQueueCount > 0) {
-        Row({ space: 8 }) {
-          Text('离线待发队列：' + String(this.pendingQueueCount) + ' 条消息等待送达（连接恢复后自动幂等重发）')
-            .fontSize(12)
-            .fontColor('#D97706')
+
+        Row({ space: 10 }) {
+          Button('清空草稿')
+            .fontSize(13)
+            .height(38)
             .layoutWeight(1)
-          Button('立即重发')
-            .id('send-queue-flush')
-            .fontSize(11)
-            .height(28)
-            .backgroundColor('#FDEBD2')
-            .fontColor('#D97706')
-            .onClick(() => { this.onRetryQueue(); })
-          Button('清空队列')
-            .id('send-queue-clear')
-            .fontSize(11)
-            .height(28)
-            .backgroundColor('#FDE8E4')
-            .fontColor('#D93026')
-            .onClick(() => { this.onClearQueue(); })
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => { this.onClearDraft(); })
+          Button(this.draft.sendStatus === 'sending' ? '发送中…' : '发送到电脑')
+            .id('send-confirm-submit')
+            .fontSize(13)
+            .height(38)
+            .layoutWeight(1)
+            .backgroundColor(this.hasPairing ? $r('app.color.brand_primary') : $r('app.color.btn_disabled_bg'))
+            .fontColor(this.hasPairing ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
+            .enabled(this.hasPairing && this.draft.sendStatus !== 'sending')
+            .onClick(() => { this.onSendDraft(); })
         }
         .width('100%')
-        .padding(10)
-        .borderRadius(8)
-        .backgroundColor('#FEF6E7')
+
+        if (this.pendingQueueCount > 0) {
+          Row({ space: 8 }) {
+            Text(`离线待发：${this.pendingQueueCount} 条消息等待电脑上线自动送达`)
+              .fontSize(12)
+              .fontColor($r('app.color.status_warning_fg'))
+              .layoutWeight(1)
+            Button('立即重发')
+              .id('send-queue-flush')
+              .fontSize(11)
+              .height(28)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .onClick(() => { this.onRetryQueue(); })
+            Button('清空')
+              .id('send-queue-clear')
+              .fontSize(11)
+              .height(28)
+              .backgroundColor($r('app.color.status_danger_bg'))
+              .fontColor($r('app.color.status_danger_fg'))
+              .onClick(() => { this.onClearQueue(); })
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(8)
+          .backgroundColor($r('app.color.status_warning_bg'))
+        }
       }
-      Column({ space: 8 }) {
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 10 }) {
         Row() {
-          Text('电脑发来的文本与链接')
-            .fontSize(14)
-            .fontColor('#333333')
+          Text('文本与链接收发记录')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
             .layoutWeight(1)
-          if (this.inboundMessages.length > 0) {
+          if (this.inboundMessages.length > 0 || this.sentMessages.length > 0) {
             Button('清空记录')
               .id('inbound-msg-clear')
-              .fontSize(11)
-              .height(26)
-              .backgroundColor('#E8EAED')
-              .fontColor('#333333')
-              .onClick(() => { this.onClearInbound(); })
+              .fontSize(12)
+              .height(28)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .onClick(() => { this.onClearAllHistory(); })
           }
         }
         .width('100%')
-        if (this.inboundMessages.length === 0) {
-          Text('暂无电脑发来的消息。电脑端在收件箱发送的文本与链接（含后台期间离线消息）会自动补拉并显示在此处。')
-            .fontSize(12)
-            .fontColor('#666666')
+
+        if (this.inboundMessages.length === 0 && this.sentMessages.length === 0) {
+          Text('暂无收发消息记录。发往电脑的文本以及电脑发来的文本与链接（含后台离线补拉）均会显示在此处。')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
             .width('100%')
         } else {
-          ForEach(this.inboundMessages, (item: InboundComputerMessage) => {
+          ForEach(this.buildCombinedMessages(), (item: CombinedMessageRow) => {
             Column({ space: 6 }) {
               Row({ space: 6 }) {
-                Text(item.kind === 'link' ? '链接' : '文本')
+                Text(item.isInbound
+                  ? (item.kind === 'link' ? '电脑发来 · 链接' : '电脑发来 · 文本')
+                  : (item.kind === 'link' ? '发往电脑 · 链接' : '发往电脑 · 文本'))
                   .fontSize(10)
-                  .fontColor(item.kind === 'link' ? '#0A59F7' : '#5B6B82')
-                  .backgroundColor(item.kind === 'link' ? '#E8F1FF' : '#EEF2F7')
+                  .fontColor(item.isInbound ? $r('app.color.brand_primary') : $r('app.color.status_success_fg'))
+                  .backgroundColor(item.isInbound ? $r('app.color.brand_soft_bg') : $r('app.color.status_success_bg'))
                   .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                   .borderRadius(4)
-                Text(item.deviceName + ' · ' + formatInboundTime(item.createdAtMs))
+                Text(`${item.deviceName} · ${formatMessageTime(item.createdAtMs)}`)
                   .fontSize(11)
-                  .fontColor('#666666')
+                  .fontColor($r('app.color.text_secondary'))
                   .layoutWeight(1)
                 Button('复制')
-                  .id('inbound-copy-' + item.messageId)
+                  .id('inbound-copy-' + item.key)
                   .fontSize(11)
                   .height(24)
-                  .backgroundColor('#E8EAED')
-                  .fontColor('#333333')
+                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => { this.onCopyInbound(item.content); })
               }
               .width('100%')
               Text(item.content)
                 .fontSize(13)
-                .fontColor('#333333')
+                .fontColor($r('app.color.text_primary'))
                 .width('100%')
                 .copyOption(CopyOptions.LocalDevice)
             }
             .width('100%')
-            .padding(8)
+            .padding(12)
             .borderRadius(8)
-            .backgroundColor('#FFFFFF')
+            .backgroundColor($r('app.color.card_subtle_bg'))
             .alignItems(HorizontalAlign.Start)
-          }, (item: InboundComputerMessage) => item.messageId)
+          }, (item: CombinedMessageRow) => item.key)
         }
       }
       .width('100%')
-      .padding(12)
-      .borderRadius(8)
-      .backgroundColor('#F7F8FA')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .padding(12)
+    .padding(16)
+    .alignItems(HorizontalAlign.Start)
   }
 }
 
 @Component
 export struct SettingsPrivacyView {
   @Prop hasPairing: boolean = false;
+  @Prop targetComputerName: string = '';
   @Prop pairedEndpoint: string = '';
   @Prop pairedDeviceId: string = '';
-  onOpenPair: () => void = () => {};
+  onOpenQrPair: () => void = () => {};
   onOpenDiagnostics: () => void = () => {};
 
+  @State private themeMode: AppThemeMode = 'system';
   @State private autoScanEnabled: boolean = true;
   @State private autoConnectMode: string = 'defaultOnly';
   @State private autoConnectOptions: AutoConnectOption[] = [];
@@ -229,6 +323,12 @@ export struct SettingsPrivacyView {
   private discoveryStatusTimer: number = -1;
   private autoCopyStatusTimer: number = -1;
 
+  private readonly themeOptions: ThemeSegmentOption[] = [
+    { mode: 'system', label: '跟随系统' },
+    { mode: 'light', label: '浅色（白天）' },
+    { mode: 'dark', label: '深色（黑夜）' }
+  ];
+
   aboutToAppear(): void {
     try {
       const context = this.hostContext();
@@ -237,7 +337,7 @@ export struct SettingsPrivacyView {
       this.isDebug = false;
     }
     this.autoConnectOptions = createAutoConnectOptions();
-    this.loadDiscovery();
+    this.loadAllSettings();
   }
 
   aboutToDisappear(): void {
@@ -263,16 +363,33 @@ export struct SettingsPrivacyView {
     return this.getUIContext().getHostContext();
   }
 
-  private async loadDiscovery(): Promise<void> {
+  private async loadAllSettings(): Promise<void> {
     const context = this.hostContext();
     if (context === undefined) {
       return;
     }
+    this.themeMode = await loadThemePreference(context);
     const prefs = await loadDiscoveryPreferences(context);
     this.autoScanEnabled = prefs.autoScanEnabled;
     this.autoConnectMode = prefs.autoConnectMode;
     this.autoCopyForegroundText = await loadForegroundAutoCopySetting(context);
     this.autoSendForegroundClipboard = await loadForegroundAutoSendClipboardSetting(context);
+  }
+
+  private async switchTheme(nextMode: AppThemeMode): Promise<void> {
+    if (this.themeMode === nextMode) {
+      return;
+    }
+    this.themeMode = nextMode;
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await saveThemePreference(context, nextMode);
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: '保存外观主题设置失败', duration: 2000 });
+    }
   }
 
   private async persistAutoCopy(enabled: boolean): Promise<void> {
@@ -348,12 +465,28 @@ export struct SettingsPrivacyView {
   }
 
   @Builder
+  ThemeSegment(option: ThemeSegmentOption) {
+    Text(option.label)
+      .id(`theme-mode-${option.mode}`)
+      .fontSize(12)
+      .fontColor(this.themeMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
+      .backgroundColor(this.themeMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
+      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+      .borderRadius(8)
+      .layoutWeight(1)
+      .textAlign(TextAlign.Center)
+      .onClick(() => {
+        this.switchTheme(option.mode);
+      })
+  }
+
+  @Builder
   ModeSegment(option: AutoConnectOption) {
     Text(option.label)
       .id(`auto-connect-${option.mode}`)
       .fontSize(12)
-      .fontColor(this.autoConnectMode === option.mode ? '#FFFFFF' : '#182431')
-      .backgroundColor(this.autoConnectMode === option.mode ? '#0A59F7' : '#F0F2F5')
+      .fontColor(this.autoConnectMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
+      .backgroundColor(this.autoConnectMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
       .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       .borderRadius(8)
       .layoutWeight(1)
@@ -369,37 +502,87 @@ export struct SettingsPrivacyView {
 
   build() {
     Column({ space: 12 }) {
-      Text('已配对设备').fontSize(14).fontColor('#666666').width('100%')
-      if (!this.hasPairing) {
-        Text('暂无已保存的配对电脑。').fontSize(13).fontColor('#666666').width('100%')
-        Button('去扫码配对')
-          .fontSize(13)
-          .height(34)
+      Column({ space: 10 }) {
+        Text('外观与主题')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
           .width('100%')
-          .onClick(() => { this.onOpenPair(); })
-      } else {
-        Column({ space: 6 }) {
-          Text('Windows 电脑').fontSize(14).fontColor('#333333').width('100%')
-          Text(this.pairedEndpoint).fontSize(11).fontColor('#666666').width('100%')
-          Text('设备 ID：' + this.pairedDeviceId).fontSize(11).fontColor('#666666').width('100%')
-          Button('重新扫码更换')
-            .fontSize(12)
-            .height(30)
-            .backgroundColor('#FDE8E4')
-            .fontColor('#D93026')
-            .onClick(() => { this.onOpenPair(); })
+        Text('切换白天（浅色）、黑夜（深色）或跟随鸿蒙系统深色模式设置。')
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+        Row({ space: 8 }) {
+          ForEach(this.themeOptions, (option: ThemeSegmentOption) => {
+            this.ThemeSegment(option)
+          }, (option: ThemeSegmentOption) => option.mode + '|' + (this.themeMode === option.mode ? '1' : '0'))
         }
         .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding({ top: 6, bottom: 6 })
       }
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
+      .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
-        Text('设备发现与自动连接').fontSize(14).fontColor('#666666').width('100%')
+        Text('当前默认电脑')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        if (!this.hasPairing) {
+          Text('暂无已保存的配对电脑。')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+          Button('去扫码配对')
+            .fontSize(13)
+            .height(36)
+            .width('100%')
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .onClick(() => { this.onOpenQrPair(); })
+        } else {
+          Text(this.targetComputerName.length > 0 ? this.targetComputerName : 'Windows 电脑')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .width('100%')
+          Text(`端点：${this.pairedEndpoint}`)
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+          Button('扫码添加或更换电脑')
+            .fontSize(12)
+            .height(32)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => { this.onOpenQrPair(); })
+        }
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 10 }) {
+        Text('设备发现与自动连接')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
         Row() {
           Column({ space: 2 }) {
-            Text('进入应用自动扫描局域网电脑').fontSize(14).fontColor('#333333').width('100%')
-            Text('关闭后仍可手动点击「扫描附近电脑」。').fontSize(11).fontColor('#666666').width('100%')
+            Text('进入应用自动扫描局域网电脑')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
+            Text('关闭后仍可手动点击「扫描附近电脑」。')
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -412,7 +595,10 @@ export struct SettingsPrivacyView {
         }
         .width('100%')
 
-        Text('自动连接方式').fontSize(13).fontColor('#333333').width('100%')
+        Text('自动连接方式')
+          .fontSize(13)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
         Row({ space: 8 }) {
           ForEach(this.autoConnectOptions, (option: AutoConnectOption) => {
             this.ModeSegment(option)
@@ -425,23 +611,30 @@ export struct SettingsPrivacyView {
           : '仅默认连接设备：仅当默认连接设备在线时自动连接。')
           .id('discovery-settings-status')
           .fontSize(11)
-          .fontColor(this.discoveryFailed ? '#D93026' : '#666666')
+          .fontColor(this.discoveryFailed ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))
           .width('100%')
       }
       .width('100%')
-      .padding(12)
-      .borderRadius(8)
-      .backgroundColor('#F7F8FA')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
-        Text('消息与剪贴板').fontSize(14).fontColor('#666666').width('100%')
+        Text('消息与剪贴板')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
         Row() {
           Column({ space: 2 }) {
-            Text('前台收到电脑文本自动复制到剪贴板').fontSize(14).fontColor('#333333').width('100%')
+            Text('前台收到电脑文本自动复制到剪贴板')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
             Text('开启后，应用处于前台时收到电脑发来的文本或链接将自动写入本机剪贴板（不跨设备同步）。')
               .fontSize(11)
-              .fontColor('#666666')
+              .fontColor($r('app.color.text_secondary'))
               .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
@@ -459,10 +652,13 @@ export struct SettingsPrivacyView {
         .width('100%')
         Row() {
           Column({ space: 2 }) {
-            Text('剪贴板更新后进入前台自动发送至电脑').fontSize(14).fontColor('#333333').width('100%')
+            Text('剪贴板更新后进入前台自动发送至电脑')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
             Text('在外部复制新文本再进入本应用前台时，若电脑在线或自动连接成功，将在底部弹出 5 秒确认弹窗（仅在点击后读取剪贴板，疑似验证码/密码将跳过发送）。')
               .fontSize(11)
-              .fontColor('#666666')
+              .fontColor($r('app.color.text_secondary'))
               .width('100%')
           }
           .alignItems(HorizontalAlign.Start)
@@ -482,31 +678,44 @@ export struct SettingsPrivacyView {
           Text(this.autoCopyStatus)
             .id('auto-copy-settings-status')
             .fontSize(11)
-            .fontColor(this.autoCopyFailed ? '#D93026' : '#666666')
+            .fontColor(this.autoCopyFailed ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))
             .width('100%')
         }
       }
       .width('100%')
-      .padding(12)
-      .borderRadius(8)
-      .backgroundColor('#F7F8FA')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
       .alignItems(HorizontalAlign.Start)
 
-      Text('隐私说明').fontSize(14).fontColor('#666666').width('100%')
-      Text('本应用仅在局域网内传输数据；剪贴板双向自动同步默认均关闭，仅在你主动开启对应开关且应用处于前台时生效；不收集、不上传任何内容。')
-        .fontSize(12)
-        .fontColor('#666666')
-        .width('100%')
+      Column({ space: 6 }) {
+        Text('隐私与本地直连说明')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Text('本应用全程仅在局域网内 TLS 1.3 直连传输数据；剪贴板双向同步默认均关闭，仅在您主动开启对应开关且应用处于前台时生效；不经过任何云端中转。')
+          .fontSize(12)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      }
+      .width('100%')
+      .padding(16)
+      .borderRadius(12)
+      .backgroundColor($r('app.color.card_bg'))
+      .alignItems(HorizontalAlign.Start)
+
       if (this.isDebug) {
         Column({ space: 8 }) {
           Row() {
             Text('开发者与实验诊断')
-              .fontSize(13)
-              .fontColor('#333333')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
               .layoutWeight(1)
             Text(this.devSectionExpanded ? '收起 ▲' : '展开 ▼')
               .fontSize(12)
-              .fontColor('#666666')
+              .fontColor($r('app.color.text_secondary'))
           }
           .width('100%')
           .onClick(() => { this.devSectionExpanded = !this.devSectionExpanded; })
@@ -514,25 +723,26 @@ export struct SettingsPrivacyView {
           if (this.devSectionExpanded) {
             Text('用于网络连通性自检、信任上下文验证与吞吐量基准实验（仅 Debug 构建可见）。')
               .fontSize(12)
-              .fontColor('#666666')
+              .fontColor($r('app.color.text_secondary'))
               .width('100%')
             Button('进入开发者与实验诊断')
               .id('settings-open-diagnostics')
               .fontSize(13)
               .width('100%')
-              .backgroundColor('#E8EAED')
-              .fontColor('#333333')
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
               .onClick(() => { this.onOpenDiagnostics(); })
           }
         }
         .width('100%')
-        .padding(12)
-        .borderRadius(8)
-        .backgroundColor('#F7F8FA')
+        .padding(16)
+        .borderRadius(12)
+        .backgroundColor($r('app.color.card_bg'))
         .alignItems(HorizontalAlign.Start)
       }
     }
     .width('100%')
-    .padding(12)
+    .padding(16)
+    .alignItems(HorizontalAlign.Start)
   }
 }

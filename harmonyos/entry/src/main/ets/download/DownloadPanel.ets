@@ -6,6 +6,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { DownloadOffer, findDownloadOffer } from './DownloadConnection';
+import { formatTransferBytes, recordFileTransferHistory } from '../services/TransferHistoryStore';
 import {
   acquireDirectDownloadDirectory,
   ActiveDownloadSnapshot,
@@ -43,6 +44,7 @@ function formatOfferBytes(bytes: number): string {
 export struct DownloadPanel {
   @Prop @Watch('restoreDownload') deviceId: string = '';
   @Prop blocked: boolean = false;
+  @Prop autoFindOnAppear: boolean = false;
   @Link working: boolean;
   @State private draft: DownloadDraft | undefined = undefined;
   @State private offer: DownloadOffer | undefined = undefined;
@@ -175,6 +177,10 @@ export struct DownloadPanel {
     } finally {
       if (!this.disposed && this.deviceId === device) {
         this.loading = false;
+        if (this.autoFindOnAppear && !this.blocked && !this.working &&
+          this.offer === undefined && this.draft === undefined && device.length > 0) {
+          this.findShare();
+        }
       }
     }
   }
@@ -361,6 +367,14 @@ export struct DownloadPanel {
       }
       this.status = '正在保存已校验的文件…';
       await saveDownloadedFile(context, draft, selected[0]);
+      await recordFileTransferHistory(
+        context,
+        'received',
+        draft.offer.fileName,
+        draft.offer.size,
+        draft.deviceId,
+        '已另存至手机指定位置 · SHA-256 校验通过'
+      ).catch((): void => {});
       await clearDownload(context, this.draft);
       this.reset();
       this.status = '已保存文件。';
@@ -397,27 +411,30 @@ export struct DownloadPanel {
   build() {
     Column({ space: 10 }) {
       if (this.offer === undefined) {
-        Button('查找 Windows 分享')
+        Button(this.working ? '正在查找电脑分享…' : '查找电脑当前分享')
           .id('download-find')
           .width('100%')
+          .height(40)
+          .backgroundColor($r('app.color.brand_primary'))
+          .fontColor('#FFFFFF')
           .enabled(!this.working && !this.blocked && !this.loading)
           .onClick(() => { this.findShare(); })
       } else {
         Row({ space: 8 }) {
           Text(this.stateBadgeLabel())
             .fontSize(11)
-            .fontColor('#0A59F7')
-            .backgroundColor('#DCE8FF')
+            .fontColor($r('app.color.brand_primary'))
+            .backgroundColor($r('app.color.brand_soft_bg'))
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
             .borderRadius(4)
           Blank()
           if (this.draft === undefined && !this.verified) {
-            Button('重新查找')
+            Button('刷新分享')
               .id('download-refresh')
               .fontSize(12)
               .height(28)
-              .backgroundColor('#E6E8EB')
-              .fontColor('#182431')
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
               .enabled(!this.working && !this.blocked && !this.loading)
               .onClick(() => { this.findShare(); })
           }
@@ -428,40 +445,52 @@ export struct DownloadPanel {
           .id('download-file-name')
           .fontSize(16)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#182431')
+          .fontColor($r('app.color.text_primary'))
 
         Text(`文件大小：${formatOfferBytes(this.offer.size)}`)
           .id('download-file-size')
           .fontSize(13)
-          .fontColor('#465367')
+          .fontColor($r('app.color.text_secondary'))
 
-        if (this.draft !== undefined) {
+        if (this.draft !== undefined || this.downloading || this.verified) {
           Progress({ value: this.progressPercent(this.offer.size), total: 100 })
             .width('100%')
-          Text(`手机已保存 ${this.savedBytes} / ${this.offer.size} 字节（${this.progressPercent(this.offer.size)}%）`)
+            .color($r('app.color.brand_primary'))
+          Text(`手机已接收 ${formatTransferBytes(this.savedBytes)} / ${formatTransferBytes(this.offer.size)}（${this.progressPercent(this.offer.size)}%）`)
             .id('download-progress')
             .fontSize(13)
-            .fontColor('#465367')
+            .fontColor($r('app.color.text_secondary'))
         }
-        Row({ space: 12 }) {
+        Row({ space: 10 }) {
           if (this.verified) {
             Button('选择保存位置')
               .id('download-save')
+              .layoutWeight(1)
+              .height(38)
+              .backgroundColor($r('app.color.brand_primary'))
+              .fontColor('#FFFFFF')
               .enabled(!this.working && !this.blocked)
               .onClick(() => { this.chooseDestination(); })
           } else {
-            Button(this.draft === undefined ? '下载到手机' : '继续下载')
+            Button(this.downloading ? '正在下载…' : (this.draft === undefined ? '下载到手机' : '继续下载'))
               .id('download-start')
+              .layoutWeight(1)
+              .height(38)
+              .backgroundColor($r('app.color.brand_primary'))
+              .fontColor('#FFFFFF')
               .enabled(!this.working && !this.blocked)
               .onClick(() => { this.startDownload(); })
           }
-          Button(this.draft === undefined && !this.downloading ? '放弃此次分享' : '取消下载')
+          Button(this.draft === undefined && !this.downloading ? '暂不接收' : '取消下载')
             .id('download-cancel')
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .enabled((this.downloading && !this.cancelling) || (!this.working && !this.blocked))
             .onClick(() => { this.cancelDownload(); })
         }
+        .width('100%')
       }
       if (this.status.length > 0) {
         Column() {
@@ -469,17 +498,17 @@ export struct DownloadPanel {
             .id('download-status')
             .fontSize(this.statusKind === 'info' ? 13 : 14)
             .fontWeight(this.statusKind === 'info' ? FontWeight.Normal : FontWeight.Medium)
-            .fontColor(this.statusKind === 'warning' ? '#D93026'
-              : (this.statusKind === 'success' ? '#15803D' : '#465367'))
+            .fontColor(this.statusKind === 'warning' ? $r('app.color.status_danger_fg')
+              : (this.statusKind === 'success' ? $r('app.color.status_success_fg') : $r('app.color.text_secondary')))
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
         .padding(12)
         .borderRadius(8)
-        .backgroundColor(this.statusKind === 'warning' ? '#FFF2F0'
-          : (this.statusKind === 'success' ? '#F0FDF4' : '#F5F7FB'))
-        .border(this.statusKind === 'warning' ? { width: 1, color: '#FFCCC7' }
-          : (this.statusKind === 'success' ? { width: 1, color: '#BBF7D0' }
+        .backgroundColor(this.statusKind === 'warning' ? $r('app.color.status_danger_bg')
+          : (this.statusKind === 'success' ? $r('app.color.status_success_bg') : $r('app.color.card_subtle_bg')))
+        .border(this.statusKind === 'warning' ? { width: 1, color: $r('app.color.status_danger_border') }
+          : (this.statusKind === 'success' ? { width: 1, color: $r('app.color.status_success_border') }
             : { width: 0, color: '#00000000' }))
       }
     }

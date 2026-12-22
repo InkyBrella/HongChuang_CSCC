@@ -14,6 +14,7 @@ import {
   subscribeActiveUpload
 } from './UploadClient';
 import { loadUploadDraft, saveUploadDraft } from './UploadDraftStore';
+import { formatTransferBytes } from '../services/TransferHistoryStore';
 import { prepareUpload, resumeUploadFromReselectedFile, UploadDraft } from './UploadFile';
 
 /** 上传面板：以 draft / attempted / offsetKnown 等状态驱动断点续传交互、传输中取消与页面重建自动附着。 */
@@ -247,40 +248,125 @@ export struct UploadPanel {
     }
   }
 
+  private progressPercent(): number {
+    if (this.draft === undefined || this.draft.metadata.size <= 0) {
+      return 0;
+    }
+    if (!this.offsetKnown) {
+      return 0;
+    }
+    return Math.min(100, Math.max(0, Math.floor((this.confirmed * 100) / this.draft.metadata.size)));
+  }
+
+  private stateBadgeLabel(): string {
+    if (this.cancelling) {
+      return '正在取消';
+    }
+    if (this.uploading) {
+      return `正在上传 · ${this.progressPercent()}%`;
+    }
+    if (this.attempted) {
+      return '上传暂停 · 可断点续传';
+    }
+    return '待确认上传';
+  }
+
   build() {
     Column({ space: 10 }) {
       if (this.draft === undefined) {
-        Button('选择上传文件')
+        Button('选择要发送的文件')
           .id('upload-choose')
+          .width('100%')
+          .height(40)
+          .backgroundColor($r('app.color.brand_primary'))
+          .fontColor('#FFFFFF')
           .enabled(!this.working && !this.pairingBusy && !this.restoring)
           .onClick(() => { this.chooseFile(); })
       } else {
+        Row({ space: 8 }) {
+          Text(this.stateBadgeLabel())
+            .fontSize(11)
+            .fontColor($r('app.color.brand_primary'))
+            .backgroundColor($r('app.color.brand_soft_bg'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(4)
+          Blank()
+          if (!this.uploading && !this.cancelling) {
+            Button('重选新文件')
+              .fontSize(12)
+              .height(28)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .enabled(!this.working && !this.pairingBusy && !this.restoring)
+              .onClick(() => { this.chooseFile(); })
+          }
+        }
+        .width('100%')
+
         Text(this.draft.metadata.fileName)
           .id('upload-file-name')
+          .fontSize(16)
           .fontWeight(FontWeight.Medium)
-        Text(this.offsetKnown ? `Windows 已确认 ${this.confirmed} / ${this.draft.metadata.size} 字节` :
-          '继续上传时会查询 Windows 的确认进度。')
+          .fontColor($r('app.color.text_primary'))
+
+        Text(`文件大小：${formatTransferBytes(this.draft.metadata.size)}（${this.draft.metadata.size} 字节）`)
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+
+        Progress({ value: this.progressPercent(), total: 100 })
+          .width('100%')
+          .color($r('app.color.brand_primary'))
+
+        Text(this.offsetKnown
+          ? `电脑已确认 ${formatTransferBytes(this.confirmed)} / ${formatTransferBytes(this.draft.metadata.size)}（${this.progressPercent()}%）`
+          : '点击「继续上传」时将自动向电脑对账断点进度。')
           .id('upload-progress')
-        Row({ space: 12 }) {
-          Button(this.uploading ? '正在上传…' : (this.attempted ? '继续上传' : '上传到 Windows'))
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+
+        Row({ space: 10 }) {
+          Button(this.uploading ? '正在上传…' : (this.attempted ? '继续上传' : '开始发送到电脑'))
             .id('upload-send')
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.startUpload(); })
-          Button(this.cancelling ? '正在取消…' : '取消上传')
+          Button(this.cancelling ? '正在取消…' : '取消任务')
             .id('upload-cancel')
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .enabled((this.uploading && !this.cancelling) || (!this.working && !this.pairingBusy && !this.restoring))
             .onClick(() => { this.discardUpload(); })
         }
+        .width('100%')
+
         if (this.attempted && !this.uploading) {
-          Button('重新选择原文件')
+          Button('重新选择原文件核验续传')
             .id('upload-reselect')
+            .width('100%')
+            .height(36)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.chooseFile(this.draft); })
         }
       }
       if (this.status.length > 0) {
-        Text(this.status)
-          .id('upload-status')
+        Column() {
+          Text(this.status)
+            .id('upload-status')
+            .fontSize(13)
+            .fontColor($r('app.color.text_primary'))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(12)
+        .borderRadius(8)
+        .backgroundColor($r('app.color.card_subtle_bg'))
       }
     }
     .width('100%')
