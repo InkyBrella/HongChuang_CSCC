@@ -21,11 +21,12 @@
 
 ```json
 { "type": "hcl_beacon", "version": 1, "instanceId": "<serverId 或临时 ID>", "deviceName": "我的电脑", "platform": "windows", "httpsPort": 8443 }
-{ "type": "hcl_probe", "version": 1 }
-{ "type": "hcl_connect", "version": 1, "serverId": "<电脑 serverId>", "deviceId": "<目标配对 deviceId>" }
+{ "type": "hcl_probe", "version": 1, "instanceId": "<serverId 或临时 ID>", "deviceName": "我的设备", "platform": "windows | harmonyos", "httpsPort": 8443 }
+{ "type": "hcl_connect", "version": 1, "instanceId": "<电脑 serverId>", "serverId": "<电脑 serverId>", "deviceName": "我的电脑", "platform": "windows", "httpsPort": 8443 }
 ```
 
-- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 发送的单播唤醒提示：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）、应用处于后台挂起状态或自动连接策略不允许（`autoConnectMode == "never"`，或 `defaultOnly` 模式下目标非默认电脑）时严格忽略该唤醒帧，直至用户手动恢复连接。
+- 所有 UDP 发现帧均须携带非空 `instanceId`（缺失时服务端静默丢弃；手机端在 `hcl_probe` 中填写随机临时 ID 且 `httpsPort` 为 `0`）。
+- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 单播并同时向接口广播地址发送的唤醒提示（间隔 `120 ms` 连发 `2` 次脉冲以抗丢包）：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）、应用处于后台挂起状态或自动连接策略不允许（`autoConnectMode == "never"`，或 `defaultOnly` 模式下目标非默认电脑）时严格忽略该唤醒帧，直至用户手动恢复连接。
 
 ### 1.3 `GET /v1/discover/info`（未认证引导预览）
 

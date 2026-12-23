@@ -31,13 +31,13 @@ sequenceDiagram
     participant PC as Windows Kestrel TLS 1.3 宿主
     Note over Phone,PC: 1. 免扫码配对 Commit-Reveal SAS 阶段
     Phone->>PC: POST /v1/pair/requests (clientPublicKey, Commit=SHA256(Np))
-    PC-->>Phone: 201 Created (requestId, Ns, pollToken; 单窗上限 3 次 Ns)
+    PC-->>Phone: 201 Created (requestId, Ns, pollToken，单窗上限 3 次 Ns)
     Phone->>PC: POST /v1/pair/requests/{id}/reveal (Np)
     Note over Phone,PC: 双方校验 SHA256(Np)==Commit，独立计算 6 位 SAS 并由用户双端核对确认 → POST .../ack 最终落盘
     Note over Phone,PC: 2. 日常会话双向非对称挑战认证阶段（零长期凭据过网）
     Phone->>PC: POST /v1/auth/challenge (deviceId, Nc)
-    PC-->>Phone: challengeId, Ns, ServerSig(hcl-srv-auth-v1 || 0x00 || deviceId || 0x00 || Nc || Ns)
-    Phone->>PC: POST /v1/auth/session (ClientSig(hcl-cli-auth-v1 || 0x00 || deviceId || 0x00 || Nc || Ns || ServerPin))
+    PC-->>Phone: challengeId, Ns, ServerSig(hcl-srv-auth-v1 ‖ 0x00 ‖ deviceId ‖ 0x00 ‖ Nc ‖ Ns)
+    Phone->>PC: POST /v1/auth/session (ClientSig(hcl-cli-auth-v1 ‖ 0x00 ‖ deviceId ‖ 0x00 ‖ Nc ‖ Ns ‖ ServerPin))
     PC-->>Phone: 短期内存 sessionToken (30m) + 单次即焚 wsTicket (30s)
 ```
 

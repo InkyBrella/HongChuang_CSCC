@@ -40,15 +40,15 @@ $$D_{\text{queue}}(t) \approx \frac{(R_{\text{src}} - R_{\text{link}}) \cdot t}{
 
 ```mermaid
 flowchart TD
-    Enc["30fps H.264 编码帧产出 (KeyFrame / TSVC L0 / TSVC L1 Droppable)"] --> Gate{"在途未确认帧 inFlight < 窗口上限 (4)?"}
-    Gate -- "是 (链路通畅)" --> Send["封装 32B 大端帧头立即发往 WSS 套接字"]
-    Gate -- "否 (链路发生拥塞)" --> Queue["截留在用户态待发队列 (避免积压失控)"]
-    Queue --> Policy{"拥塞卸载策略（虚拟手机简化模型 vs 鸿蒙真机四级状态机）"}
-    Policy -- "轻度: inFlight >= 3 且为可丢弃增强帧" --> DropL1["无状态丢弃 TSVC L1 非参考帧 (解码不断流、不花屏)"]
-    Policy -- "重度: 队列超限或最老帧超时（虚拟手机 300ms / 真机 450ms）" --> DropP["清空待发队列旧非关键帧（真机进一步触发 L3 降级并请求新 IDR）"]
-    Send --> Receiver["Windows 接收（桌面端 MF 解码 + SSE2 NV12→BGRA / 无头基准直接确认）"]
-    Receiver --> Ack["回传累计确认帧 screen.ack(seq)，释放发送端在途窗口配额"]
-    Ack --> Gate
+    Enc["30fps H.264 编码帧<br/>KeyFrame / TSVC L0 / TSVC L1 可丢弃"] --> Gate{"在途未确认帧小于上限 4？"}
+    Gate -->|"是（链路通畅）"| Send["封装 32B 大端帧头<br/>立即发往 WSS 套接字"]
+    Gate -->|"否（链路拥塞）"| Queue["截留在用户态待发队列<br/>避免内核积压失控"]
+    Queue --> Policy{"拥塞卸载策略<br/>虚拟手机 vs 鸿蒙真机"}
+    Policy -->|"轻度拥塞"| DropL1["inFlight 达 3 且为可丢弃增强帧：<br/>无状态丢弃 TSVC L1 非参考帧"]
+    Policy -->|"重度拥塞"| DropP["队列超限或最老帧超时（300ms / 450ms）：<br/>清空旧非关键帧（真机升至 L3 并请求 IDR）"]
+    Send --> Receiver["Windows 接收<br/>MF 解码 + SSE2 转换 / 无头基准直接确认"]
+    Receiver --> Ack["回传累计确认 screen.ack(seq)<br/>释放发送端在途窗口配额"]
+    Ack -.->|"释放配额"| Gate
 ```
 
 通过在应用层引入**接收端回传的 `screen.ack` 在途帧窗口**，当 `inFlight >= 4` 时暂停向套接字写入，使积压**留在应用层可控队列中**，从而能够果断丢弃尚未发出的过时非参考帧/非关键帧，将新鲜画面第一时间送入信道！

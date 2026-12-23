@@ -48,7 +48,7 @@
 | --- | --- | --- |
 | `201 Created` | `{"messageId":"...","requestId":"...","kind":"link","duplicate":false,"receivedAtUtc":"2026-12-13T10:56:00Z"}` | 首次接收该 `(deviceId, requestId)`：原子落盘至收件箱，触发桌面应用内通知与系统 Toast 通知 |
 | `200 OK` | `{"messageId":"...","requestId":"...","kind":"link","duplicate":true,"receivedAtUtc":"2026-12-13T10:56:00Z"}` | 相同 `deviceId` 与 `requestId` 且正文完全一致的重试请求：**不重复入库、不重复弹出通知**，原样返回首次分配的 `messageId` |
-| `400 Bad Request` | `{"code":"invalid_json \| invalid_request_id \| empty_message \| invalid_kind"}` | JSON 语法错误、`requestId` 不合法、正文为空或空白、`kind` 非法 |
+| `400 Bad Request` | `{"code":"invalid_json \| invalid_request_id \| empty_content \| invalid_kind"}` | JSON 语法错误、`requestId` 不合法、正文为空或空白、`kind` 非法 |
 | `401 Unauthorized` | `{"code":"unauthorized"}` | 未携带有效 `sessionToken` 或设备已被撤销 |
 | `409 Conflict` | `{"code":"request_id_conflict"}` | 同一 `deviceId` 复用已有 `requestId`，但提交了不同的 `content` 正文 |
 | `413 Payload Too Large` | `{"code":"message_too_large"}` | `content` 的 UTF-8 编码长度超过 `65536` 字节，或总请求体超过 `262144` 字节 |
