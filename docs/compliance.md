@@ -31,7 +31,7 @@
 | 三.3 | 过程性资料：阶段文档、开发历史、线上仓库提交记录 | `.github/workflows/ci.yml`（Linux + Windows 全解决方案双流水线）、`.gitlab-ci.yml`、`docs/spikes/`、`docs/findings/`、`docs/benchmarks/`、`docs/teaching/` 及线性阶段提交历史 | **✅ 已完成** |
 | 三.3 | 演示视频上传至百度网盘，在设计文档和项目仓库 `README.md` 内双处做链接 | 已在 [README.md](../README.md)（顶部与第 5 节）和 [docs/design-document.md](design-document.md) 首页双处填入百度网盘链接与提取码（PR #7） | **✅ 已填入**（待无痕窗口验链） |
 | 四.1 / 四.2 | 在赛事平台自动创建的 GitLab 项目内使用 HTTPS 推送，提交纯仓库地址 | 已绑定官方希冀 GitLab HTTPS 远端 `gitlab`（不使用 SSH，提交网址不带多余后缀） | **✅ 已绑定远端** |
-| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交）、本地预检与双平台 CI 校验、成员实名分工及人工职责边界 | **✅ 已完成** |
+| 补充规范 | AI 辅助工具使用声明 | [docs/ai-usage.md](ai-usage.md) 如实披露团队实名分工与人工职责边界、本地预检与双平台 CI 校验及 AI 辅助工具链（含前期 `hongchuang-link` 7 笔 Claude 共同署名提交） | **✅ 已完成** |
 
 ## 3. 功能界面外壳清零台账（100% 清零）
 
@@ -46,7 +46,7 @@
 
 - [x] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md`、`README.md` 与 `docs/design-document.md` 中团队实名分工、基础版本归属、应用图标来源（Gemini 生成）及百度网盘视频链接已全部填实，全仓已无残留待填标记。
 - [x] 全套标准 `xUnit` 测试（`dotnet test`）与 Windows 6 工程 Release `-warnaserror` 零警告编译通过，除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外其余全部受控文件无 UTF-8 BOM；PR #6 与 PR #8（含 `BackgroundTransferService.ets`）的 HarmonyOS `hvigorw assembleHap` 编译验收均已通过。
-- [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档；演示视频已确认采用 240fps 录制并上传百度网盘（如需在基准文档列出 E6 抽帧量化毫秒读数，可从成片抽帧补录）。
+- [x] 实验 E1–E5、E7、E8、E10、E11 多轮自动化原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档；演示视频已确认采用 240fps 录制并上传百度网盘（E6 慢动作双屏秒表抽帧读数已回填至基准报告与设计文档）。
 - [x] 已执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab；提交平台前请人工无痕核对 `README.md` 与百度网盘视频链接可正常打开，并仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 
 ---
