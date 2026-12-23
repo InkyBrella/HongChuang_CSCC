@@ -7,10 +7,9 @@
 | 工具 / 模型 | 辅助使用的开发环节 | 产出物的审查与验证方式 |
 | --- | --- | --- |
 | Codex（OpenAI） | 前期 Windows Kestrel 宿主骨架、M0 界面原型与反向分享后端初稿 | 人工代码走查 + `.NET 10` Release 零警告编译 + 集成测试验证 |
-| Gemini（Google） | 多轮迭代架构协调、前后端契约对齐审查、安全与并发缺陷整改实现、xUnit 测试套件与教学实验文档整理 | 逐批次审查 `git diff`、锁序与异常边界核查、26 项 `xUnit` 自动化测试与真机联调复核 |
+| Gemini（Google） | 多轮迭代架构协调、前后端契约对齐审查、安全与并发缺陷整改实现、xUnit 测试套件与教学实验文档整理 | 逐批次审查 `git diff`、锁序与异常边界核查、29 项 `xUnit` 自动化测试与真机联调复核 |
 | OpenCode + DeepSeek 模型 | 前期阶段按明确协议契约与限定文件范围辅助生成部分 Windows 端模块代码 | 模块负责人逐行审阅差异，经 `.NET 10` Release `-warnaserror` 零警告编译与全套测试通过后合入 |
 | DevEco Code CLI + GLM-5.3 模型 | 按明确协议契约与限定文件范围辅助生成及维护 HarmonyOS 端 ArkTS / C++17 NAPI 代码与中文注释 | 逐行审阅差异，经 `hvigorw assembleHap` 编译与 `HUAWEI nova 14 Ultra` / `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`，软件版本 `7.0.0.111(SP10C00E111R5P3patch22)`）实体真机安装验收通过后合入 |
-| Claude（Anthropic） | **前期基础仓库（`InkyBrella/hongchuang-link`）**：经核验 `main` 分支（共 88 笔提交）中有 **7 笔**带 `Co-Authored-By: Claude Fable 5.2` 共同署名的缺陷修复提交（`2026-12-09 UTC` / `12-10 +08:00`：`53224d8`、`a9be6e2`、`794b605`、`f6fac97`、`b0cde82`、`14a5b24`、`7c618f7`，涵盖证书热续期、配对来源限频、重连重叠保活、单设备自撤销、不可读文件保留、免冗余写设备表、非 Windows 保护拷贝）。**本比赛仓库（`HongChuang_CSCC`）**：多视角静态代码与文档对抗评审（安全边界、并发竞态、基准方法学、文档代码一致性核对） | 前期提交均经构建与测试验证后随基础版本导入；评审意见由团队逐条回到源码、官方文档与实测脚本核验真伪，过滤误报并对确认问题实施修复与回归闭环 |
 
 ## 2. 团队开发与人工把关工作流
 
