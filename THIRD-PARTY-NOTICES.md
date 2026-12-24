@@ -15,9 +15,9 @@
 | xunit.runner.visualstudio | 3.0.2 | `dotnet test` VSTest 测试发现与执行适配器（仅测试工程） | Apache-2.0 | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
 | Microsoft.NET.Test.Sdk | 17.13.0 | .NET 标准测试平台宿主 SDK（仅测试工程） | MIT | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
 
-> 说明：`HongChuangLink.Core`、`HongChuangLink.Host` 与 `HongChuangLink.Probe` 均无第三方 NuGet 包引用。
+> 说明：`HongChuangLink.Core` 与 `HongChuangLink.Host` 无第三方 NuGet 包直接引用；`HongChuangLink.Probe` 自身无直接 NuGet 包引用，仅通过项目引用 `HongChuangLink.Media` 传递引入 `Vortice.MediaFoundation`。
 
-## 2. Windows 端传递依赖（NuGet）
+## 2. Windows 端生产工程传递依赖（NuGet，不含仅测试期 `Tests` 子包）
 
 | 组件 | 版本 | 引入来源 | 许可证 |
 | --- | --- | --- | --- |
@@ -40,7 +40,7 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 ## 3. HarmonyOS 端
 
-未引入任何第三方 `ohpm` 包，`harmonyos/oh-package.json5` 与 `harmonyos/entry/oh-package.json5` 的 `dependencies` 均为空。仅调用 HarmonyOS NEXT SDK 提供的系统 Kit 接口，SDK 不随本仓库分发。
+未引入任何第三方 `ohpm` 包：`harmonyos/oh-package.json5` 的 `dependencies` 为空，`harmonyos/entry/oh-package.json5` 的 `dependencies` 仅包含本仓库自研 C++17 NAPI 原生模块 `libhcl_screen.so` 与 `libhcl_screen_spike.so` 的本地路径引用（`file:./src/main/cpp/types/...`）。仅调用 HarmonyOS NEXT SDK 提供的系统 Kit 接口，SDK 不随本仓库分发。
 
 ## 4. 测试数据
 

@@ -113,7 +113,7 @@
 
 ### 4.2 零磁盘 I/O 内存吞吐基线端点
 供客户端与参考探针在同一 TLS 1.3 链路上剥离磁盘读写影响、标定网络传输上限：
-- `POST /v1/diagnostics/throughput-sink`（需 Bearer 认证，单次最大 256 MiB）：服务端以池化 `64 KiB` 缓冲排空请求体，返回 `{"bytes": ..., "elapsedMs": ..., "mbps": ...}`。
+- `POST /v1/diagnostics/throughput-sink`（需 Bearer 认证，单次最大 256 MiB）：服务端以池化 `64 KiB` 缓冲排空请求体，返回 `{"bytes": ..., "elapsedMs": ..., "mbps": ...}`（其中 `mbps` 字段按 `bytes / 1024² / elapsedSec` 计算，实际单位为 **`MiB/s`**）。
 - `GET /v1/diagnostics/throughput-source?bytes=<1..268435456>`（需 Bearer 认证）：服务端循环写出静态内存缓冲直至指定字节数，返回 `application/octet-stream`。
 
 ---

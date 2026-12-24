@@ -8,7 +8,7 @@
 
 | 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
 | --- | --- | --- | --- |
-| **环境 A（实体手机 ↔ 物理电脑）** | 手机：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
+| **环境 A（实体手机 ↔ 物理电脑）** | 手机 1：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；手机 2：**HUAWEI Mate 60 Pro**，HarmonyOS `7.0.0`（`7.0.0.111`）；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活与 240fps 慢动作双屏秒表标定）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
 | **环境 B1（Windows 11 物理主机 · 基线批次）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与真实 NVMe 磁盘（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E5、E7、E10** |
 | **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈四组消融）、E11（真实子进程强杀恢复）** |
 
@@ -49,14 +49,14 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 | **`8`（生产持久化宿主默认值）** | **3** | **6** | **`109.991 ± 11.558 ms`** | **`146.894 ± 17.043 MiB/s`** | **`1232.23 Mbps`** |
 | `16`（每 `16 MiB` 刷盘） | 2 | 5 | `104.834 ± 6.773 ms` | `153.136 ± 9.939 MiB/s` | `1284.60 Mbps` |
 
-- **结论**：将检查点间隔从 `1` 提升至生产默认值 `8`（`8 MiB`）可削减 **82.4%** 的强制磁盘缓存刷新屏障调用，吞吐率提升 **48.3%**（达 `1232 Mbps`，已超过千兆无线局域网物理上限，不再成为传输瓶颈），同时将极端断电后的最大重传窗口严格限制在 `≤ 7 MiB`。
+- **结论**：将检查点间隔从 `1` 提升至生产默认值 `8`（`8 MiB`）可削减 **82.4%** 的强制磁盘缓存刷新屏障调用，吞吐率提升 **48.3%**（达 `1232 Mbps`，已超过千兆无线局域网物理上限，不再成为传输瓶颈），同时将已向客户端返回 `HTTP 200` 确认但尚未到达下一检查点的最大断电重传窗口严格限制在 `≤ 7 MiB`（计入第 8 个在途写入分块则为 `≤ 8 MiB`）。
 
 ---
 
 ## 4. 实验 E3：持久化屏障崩溃快照检验
 
 - **原始数据**：[p5-e3-crash-enumerate.json](data/p5-e3-crash-enumerate.json)
-- **方法**：在确定性崩溃模拟文件系统（`SimulatedCrashFileSystem`）上执行跨分块上传（`2,109,497` 字节），面向四类典型未刷盘刷页重排快照、4 KiB 页头撕裂（`CrashHeadBytes = 4096`）、非原子对半截断、取消路径与二次恢复掉电进行代表性状态枚举；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
+- **方法**：在确定性崩溃模拟文件系统（`SimulatedCrashFileSystem`）上执行跨分块上传（`2,109,497` 字节），面向四类典型未刷盘刷页重排快照、4 KiB 页头撕裂（`CrashHeadBytes = 4096`）、非原子对半截断、取消路径与二次恢复掉电进行代表性快照检验；故障变异通过外部 `MutatingStorageFileSystem` 装饰器注入，生产 `UploadStore` 零内嵌变异分支。
 
 | 存储实现模式 | `interval = 1`（状态数 / 违例数） | `interval = 2`（状态数 / 违例数） | `interval = 8`（状态数 / 违例数） | 检出典型违例特征 |
 | --- | :---: | :---: | :---: | --- |
@@ -161,14 +161,14 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 | 关闭跨平面限流（`enabled = false`） | `1735.400 ± 290.756 Mbps` | `1842.461 Mbps` | `16.797 ± 0.091 ms` |
 | **开启跨平面令牌桶（`8 MiB/s` 自动激活）** | **`76.200 ± 0.310 Mbps`** | **`76.393 Mbps`** | **`16.730 ± 0.074 ms`** |
 
-- **结论与测量口径说明**：一旦媒体中枢登记活跃投屏会话（`ActiveScreenSessions > 0`），`TransferTrafficLimiter` 自动将数据平面吞吐极其稳定地整形在 **`76.20 ± 0.31 Mbps`**（与 `2 MiB` 初始桶 + `8 MiB/s` 持续补充速率的理论值 `76.7 Mbps` 误差 `< 0.7%`），投屏会话结束后自动解除限速恢复全速传输。需要说明的是，由于 `127.0.0.1` 环回链路物理带宽远超 `1.7 Gbps`，关闭限流时环回本身并未产生空口拥塞（两组媒体帧 P95 `16.80 ms` vs `16.73 ms` 均反映 `Task.Delay(5)` 在 Windows 时钟滴答下的唤醒粒度），因此本实验聚焦定量验证跨平面令牌桶的**自动联动与精准限速精度**，无线空口拥塞改善需在受限真实 Wi-Fi 环境下另行度量。
+- **结论与测量口径说明**：一旦媒体中枢登记活跃投屏会话（`ActiveScreenSessions > 0`），`TransferTrafficLimiter` 自动将数据平面吞吐极其稳定地整形在 **`76.20 ± 0.31 Mbps`**（与 `2 MiB` 初始桶 + `8 MiB/s` 持续补充速率的理论值 `76.7 Mbps` 误差 `< 0.7%`），投屏会话结束后自动解除限速恢复全速传输。需要说明的是，由于 `127.0.0.1` 环回链路物理带宽远超 `1.7 Gbps`，关闭限流时环回本身并未产生空口拥塞（两组媒体帧 P95 `16.80 ms` vs `16.73 ms` 均反映 Windows 默认时钟滴答粒度下发送端帧周期异步调度与唤醒开销），因此本实验聚焦定量验证跨平面令牌桶的**自动联动与精准限速精度**，无线空口拥塞改善需在受限真实 Wi-Fi 环境下另行度量。
 
 ---
 
 ## 11. 实验 E11：上传中途真实操作系统子进程强杀（`Process.Kill`）恢复耗时与检查点续传对账
 
 - **原始数据**：[p5-e11-powerloss-resume-5rounds.json](data/p5-e11-powerloss-resume-5rounds.json)（环境 B2，`crashInjectionMethod = os_process_kill_terminate_process_without_dispose`）
-- **方法**：每轮派生真实独立子进程（`HongChuangLink.Probe --e11-crash-worker`），配置 `commitIntervalChunks = 4`，向 `12 MiB` 文件上传至第 7 个 `1 MiB` 分块（第 4 块已提交 `4,194,304 B` 检查点，第 5..7 块已写入 `data.part` 使其达到 `7,340,032 B` = `7 MiB` 但尚未到达第 8 块检查点）并在保持句柄打开、绝不执行 `Dispose()` 的状态下，由父进程直接调用操作系统 **`Process.Kill(entireProcessTree: true)`** 强杀子进程（5 轮被强杀子进程 PID 均记录入库）。父进程断言 `Recover()` 前 `data.part` 确为 `7,340,032 B`，随后启动新 `UploadStore` 测量 `Recover()` 耗时、验证 `data.part` 被精确截断回 `4,194,304 B`，并从 `4 MiB` 续传剩余 `8 MiB` 完成收件箱交付，重复 5 轮。*（方法学区分：E11 实测操作系统级进程强杀与未提交尾部截断恢复；整机突然断电导致的页缓存重排与写入撕裂由实验 E3 崩溃枚举器独立覆盖。）*
+- **方法**：每轮派生真实独立子进程（`HongChuangLink.Probe --e11-crash-worker`），配置 `commitIntervalChunks = 4`，向 `12 MiB` 文件上传至第 7 个 `1 MiB` 分块（第 4 块已提交 `4,194,304 B` 检查点，第 5..7 块已写入 `data.part` 使其达到 `7,340,032 B` = `7 MiB` 但尚未到达第 8 块检查点）并在保持句柄打开、绝不执行 `Dispose()` 的状态下，由父进程直接调用操作系统 **`Process.Kill(entireProcessTree: true)`** 强杀子进程（5 轮被强杀子进程 PID 均记录入库）。父进程断言 `Recover()` 前 `data.part` 确为 `7,340,032 B`，随后启动新 `UploadStore` 测量 `Recover()` 耗时、验证 `data.part` 被精确截断回 `4,194,304 B`，并从 `4 MiB` 续传剩余 `8 MiB` 完成收件箱交付，重复 5 轮。*（方法学区分：E11 实测操作系统级进程强杀与未提交尾部截断恢复；整机突然断电导致的页缓存重排与写入撕裂由实验 E3 崩溃快照检验器独立覆盖。）*
 
 | 测量指标 | 5 轮均值 ± 标准差 | P50 | P95 | 一致性校验结果 |
 | --- | :---: | :---: | :---: | --- |

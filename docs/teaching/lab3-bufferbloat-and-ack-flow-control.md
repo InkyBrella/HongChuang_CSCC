@@ -35,8 +35,7 @@
 
 $$D_{\text{queue}}(t) \approx \frac{(R_{\text{src}} - R_{\text{link}}) \cdot t}{R_{\text{link}}}$$
 
-> [!NOTE]
-> **单机解耦瓶颈代理模型说明**：为了使学生在无 root 权限、无额外路由器的单机 `127.0.0.1` 环回环境中零门槛、且不扭曲因果关系地复现上述排队动力学，基准工具通过独立的全双工 TCP 代理 [`LoopbackBottleneckProxy.cs`](../../windows/HongChuangLink.Probe/LoopbackBottleneckProxy.cs) 在真实 TLS 1.3 字节流之外施加 `2000 kbps` 虚拟线路序列化时钟与 `15 ms` 单向传播延迟（**发送协程 `senderTask` 自身不做任何人工睡眠**），并由无头 `ScreenMediaHub` 在收到二进制帧后回传 `screen.ack(decodeUs=0)`。正因瓶颈与发送协程彻底解耦，无 ACK 窗口时即便开启本地队列丢帧（`queueDropOnly`），帧也会瞬间冲入下游 TCP 代理形成 40 帧在途雪崩；只有开启 ACK 窗口才能把下游拥塞背压真实传回发送端。Linux 环境下具备 `root`/`CAP_NET_ADMIN` 权限的同学亦可在拓展任务中用 `tc qdisc` 对比内核级队列。
+> **说明 — 单机解耦瓶颈代理模型**：为了使学生在无 root 权限、无额外路由器的单机 `127.0.0.1` 环回环境中零门槛、且不扭曲因果关系地复现上述排队动力学，基准工具通过独立的全双工 TCP 代理 [`LoopbackBottleneckProxy.cs`](../../windows/HongChuangLink.Probe/LoopbackBottleneckProxy.cs) 在真实 TLS 1.3 字节流之外施加 `2000 kbps` 虚拟线路序列化时钟与 `15 ms` 单向传播延迟（**发送协程 `senderTask` 自身不做任何人工睡眠**），并由无头 `ScreenMediaHub` 在收到二进制帧后回传 `screen.ack(decodeUs=0)`。正因瓶颈与发送协程彻底解耦，无 ACK 窗口时即便开启本地队列丢帧（`queueDropOnly`），帧也会瞬间冲入下游 TCP 代理形成 40 帧在途雪崩；只有开启 ACK 窗口才能把下游拥塞背压真实传回发送端。Linux 环境下具备 `root`/`CAP_NET_ADMIN` 权限的同学亦可在拓展任务中用 `tc qdisc` 对比内核级队列。
 
 ```mermaid
 flowchart TD

@@ -81,8 +81,7 @@ sequenceDiagram
    dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --key-tier
    dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c Release -- --run-benchmarks --out ./lab2-bench --rounds 5
    ```
-   > [!NOTE]
-   > **Linux 平台说明**：在 Windows 11 上 `--key-tier` 会报告真实的 `tpm2`（TPM 2.0 PCP 硬件根）或 `dpapi`（Windows DPAPI 用户级加密，`osEncryptedStorage: true`）；在 Linux 实验机上，为保证跨平台 CI 与单机教学协议一致，`keyStorageTier` 仍沿用 `dpapi` 持久化分支标识，但底层 [Dpapi.cs](../../windows/HongChuangLink.Core/Dpapi.cs) 为便携明文回退路径（`osEncryptedStorage: false`），不提供硬件或内核密钥封存。
+   > **说明 — Linux 平台口径**：在 Windows 11 上 `--key-tier` 会报告真实的 `tpm2`（TPM 2.0 PCP 硬件根）或 `dpapi`（Windows DPAPI 用户级加密，`osEncryptedStorage: true`）；在 Linux 实验机上，为保证跨平台 CI 与单机教学协议一致，`keyStorageTier` 仍沿用 `dpapi` 持久化分支标识，但底层 [Dpapi.cs](../../windows/HongChuangLink.Core/Dpapi.cs) 为便携明文回退路径（`osEncryptedStorage: false`），不提供硬件或内核密钥封存。
 
 2. 打开 `./lab2-bench/p5-e1-session-reuse-5rounds.json` 并对照真机 Wi-Fi 归档数据 [p2-e1-session-reuse.json](../benchmarks/data/p2-e1-session-reuse.json)，填写对比表：
 
@@ -100,8 +99,7 @@ sequenceDiagram
 2. 点击「测试 HUKS P-256 硬件密钥签名」，验证 91 字节 SPKI 公钥与 TEE 内不可导出密钥签名；
 3. 与 Windows 11 宿主完成一次正常配对后，抓包或查看宿主连接日志，验证连续 HTTPS 业务请求通过 `TrustedDeviceSession`（按 `(address, port, spkiPin, caDer)` 隔离的 `rcp.Session`）复用同一 TLS 1.3 连接，而在重新生成宿主根证书或切换不同设备身份后旧会话被立即销毁且绝不跨信任域复用。
 
-> [!NOTE]
-> **负责任披露提示**：关于系统 `http` 模块跨自定义 CA 连接复用问题的脱敏披露记录见 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（华为安全奖励计划受理编号 `HWSA26-06201****`，待厂商确认阶段）。本实验指导书已移除相关可利用复现命令与靶机参数。
+> **说明 — 负责任披露提示**：关于系统 `http` 模块跨自定义 CA 连接复用问题的脱敏披露记录见 [docs/findings/trust-context-reuse.md](../findings/trust-context-reuse.md)（华为安全奖励计划受理编号 `HWSA26-06201****`，待厂商确认阶段）。本实验指导书已移除相关可利用复现命令与靶机参数。
 
 ---
 

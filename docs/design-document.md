@@ -35,8 +35,7 @@
 | **基于 `hdc` 的投屏工具** | 支持任意电脑 | 仅调试命令拷文件 | 支持 | 是 | **否（强依赖开发者模式与调试授权，高权限攻击面大）** | 部分开源，无应用层带外配对与设备级鉴权 |
 | **鸿窗互联（本项目）** | **原生支持**（HarmonyOS NEXT API 24/26 ↔ Windows 11） | **支持（最大 8 GiB，写透屏障 + 崩溃快照检验 0 违例 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
 
-> [!NOTE]
-> **本项目的核心定位**：2025 年底华为 HarmonyOS 6「鸿蒙星河互联」打通了 iOS/macOS，但面向**非华为品牌 Windows 11 电脑**的官方全功能生态依然封锁（微软 Phone Link 亦不支持纯血鸿蒙）。本项目并非商业软件功能复刻，而是面向操作系统设计赛构建一套**全栈开源、协议自足、安全与持久化不变式可枚举检验、性能与尾延迟可复现度量**的跨异构操作系统协同参考实现，并将研发过程中发现的真实系统网络栈跨 CA 连接复用缺陷（实验 E9）、文件系统持久化屏障崩溃枚举（实验 E3）与受限带宽排队缓冲膨胀流控（实验 E8）转化为可单机复现的高校操作系统教学实验平台。
+> **说明 — 本项目的核心定位**：2025 年底华为 HarmonyOS 6「鸿蒙星河互联」打通了 iOS/macOS，但面向**非华为品牌 Windows 11 电脑**的官方全功能生态依然封锁（微软 Phone Link 亦不支持纯血鸿蒙）。本项目并非商业软件功能复刻，而是面向操作系统设计赛构建一套**全栈开源、协议自足、安全与持久化不变式可枚举检验、性能与尾延迟可复现度量**的跨异构操作系统协同参考实现，并将研发过程中发现的真实系统网络栈跨 CA 连接复用缺陷（实验 E9）、文件系统持久化屏障崩溃快照检验（实验 E3）与受限带宽排队缓冲膨胀流控（实验 E8）转化为可单机复现的高校操作系统教学实验平台。
 
 #### 1.2.1 主流开源跨端工具 2025–2026 真实安全 CVE 与本系统架构对照
 
@@ -44,7 +43,7 @@
 
 | 开源标杆 | 公开 CVE 编号 | 风险评级 | 评级来源 | 根因摘要（据官方公告） | 鸿窗互联的架构级防护对照 |
 | --- | --- | :---: | --- | --- | --- |
-| **LocalSend** | `CVE-2025-54792` | Critical (CVSS 9.3) | NVD | 局域网发现协议缺少身份校验（≤ 1.16.1），同 Wi-Fi 未认证攻击者可冒充合法设备静默 MITM 截获与篡改传输 | 发现层仅作候选线索；带外二维码二次确认 / 2 分钟窗口 Commit-Reveal SAS + 双锚钉扎（`caDer` + `spkiPin`） |
+| **LocalSend** | `CVE-2025-54792` | Critical (CVSS v4.0: 9.3；NVD v3.1: 6.8) | CNA / NVD | 局域网发现协议缺少身份校验（≤ 1.16.1），同 Wi-Fi 未认证攻击者可冒充合法设备静默 MITM 截获与篡改传输 | 发现层仅作候选线索；带外二维码二次确认 / 2 分钟窗口 Commit-Reveal SAS + 双锚钉扎（`caDer` + `spkiPin`） |
 | **LocalSend** | `CVE-2025-27142` | High (CVSS 8.8) | NVD | 上传接口缺少文件名路径净化（≤ 1.16.1），配合 Quick Save 可零交互任意写盘甚至触发 RCE | `UploadStore.IsSafeFileName` 拦截分隔符/控制符/DOS 保留名 + 专属 `inbox/` 落盘 + `:Zone.Identifier` 标记 |
 | **LocalSend** | `CVE-2026-25154` | Medium (CVSS 6.1) | NVD / OpenCVE | Web 共享页面未对文件名转义（≤ 1.17.0），可触发存储型 XSS | 纯原生 ArkUI / WinUI 3 渲染，无 Web 共享页面与未转义 HTML 拼接 |
 | **KDE Connect** | `CVE-2025-66270` | Medium (CVSS 4.7) | NVD / KDE 公告 | Protocol v8 双包握手未校验前后 `deviceId` 一致性（桌面端 < 25.12 / Android < 1.34.4）导致身份认证绕过 | 双向 P-256 挑战转录原文显式绑定 `deviceId`、`Nc`、`Ns` 与 `serverPin`，无跨包身份掉包裂隙 |
@@ -206,14 +205,14 @@ sequenceDiagram
     HM->>HM: 写入 AssetStore (DEVICE_FIRST_UNLOCKED，支持首次解锁后锁屏续传)
 ```
 
-- **手机端（[`DeviceKeyAuth.ets`](../harmonyos/entry/src/main/ets/pairing/DeviceKeyAuth.ets)、[`PairingAsset.ets`](../harmonyos/entry/src/main/ets/pairing/PairingAsset.ets)）**：优先通过 `@kit.UniversalKeystoreKit` 在 HUKS 硬件 TEE 内生成不可导出的 ECDSA P-256 密钥对（`HUKS_ALG_ECC`、`HUKS_KEY_SIZE_256`、`HUKS_PURPOSE_SIGN | HUKS_PURPOSE_VERIFY`）；配对元数据与软件回退凭据设置 `asset.Accessibility.DEVICE_FIRST_UNLOCKED`，解决用户开启长时大文件上传后手机自动息屏锁屏导致无法续签会话令牌的问题。
+- **手机端（[`DeviceKeyAuth.ets`](../harmonyos/entry/src/main/ets/pairing/DeviceKeyAuth.ets)、[`PairingAsset.ets`](../harmonyos/entry/src/main/ets/pairing/PairingAsset.ets)）**：优先通过 `@kit.UniversalKeystoreKit` 在 HUKS 硬件 TEE 内生成不可导出的 ECDSA P-256 密钥对（`HUKS_ALG_ECC`、`HUKS_ECC_KEY_SIZE_256`、`HUKS_KEY_PURPOSE_SIGN | HUKS_KEY_PURPOSE_VERIFY`）；配对元数据与软件回退凭据设置 `asset.Accessibility.DEVICE_FIRST_UNLOCKED`，解决用户开启长时大文件上传后手机自动息屏锁屏导致无法续签会话令牌的问题。
 - **电脑端（[`ProbeIdentity.cs`](../windows/HongChuangLink.Core/ProbeIdentity.cs)、[`PairRequestStore.cs`](../windows/HongChuangLink.Host/PairRequestStore.cs)）**：全新状态目录优先通过 `Microsoft Platform Crypto Provider` 在 TPM 2.0 硬件内生成不可导出根 CA 私钥（`tpm2`），无 TPM 环境自动回退至当前用户 DPAPI 保护的加密根证书（`dpapi`），并在回退跨整秒边界时自动刷新时间并夹取叶证书 `NotBefore >= issuer.NotBefore`；服务端固定叶证书公钥（SPKI PIN 恒定）并按 12 小时有效期提前 1 小时热续签，手机无需重新配对即可跨天无缝重连。
 
-### 6.3 写透持久化屏障、锁外流式哈希与受 ALICE 启发的崩溃枚举（G3）
+### 6.3 写透持久化屏障、锁外流式哈希与受 ALICE 启发的崩溃快照检验（G3）
 
 在 [`UploadStore.cs`](../windows/HongChuangLink.Host/UploadStore.cs) 中，为同时兼顾高并发响应性、大文件低内存开销与掉电数据零损坏：
 1. **锁外重 I/O 与 `IsBusy` 细粒度互斥**：全局异步锁 `_gate` 仅在校验偏移与切换内存状态时短暂持有；分块网络流读取（租用 `ArrayPool<byte>.Shared`）、单块 `X-Chunk-Sha256` 校验、跨重启断点续传时的历史前缀后台脱附流式哈希重建（`PrimingHashTask` 独立于单次 HTTP 请求取消令牌，避免慢盘大文件因单块超时反复重算）、以及 `CompleteAsync` 落盘文件复核**全部移出全局锁外执行**，仅通过当前记录的 `IsBusy` 布尔锁防止同一 `uploadId` 并发修改，从而保证单个慢速弱网上传或数 GiB 文件校验绝不阻塞其他控制与消息操作。
-2. **检查点批处理写透屏障**：持久化宿主默认每 `8` 个分块（`8 MiB`）或到达文件末尾时执行一次强持久化屏障——先对 `data.part`（打开句柄时以 `PreallocationSize` 提供写提示，逻辑长度与恢复均不依赖持久化预分配）调用 `Flush(flushToDisk: true)`，再以 `FileOptions.WriteThrough` 写出 `meta.json.tmp` 并刷盘，最后通过 P/Invoke `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 同卷原子替换 `meta.json`。
+2. **检查点批处理写透屏障**：持久化宿主默认每 `8` 个分块（`8 MiB`）或到达文件末尾时执行一次强持久化屏障——先对 `data.part`（首块写入打开句柄时以 `PreallocationSize` 提供写提示，逻辑长度与恢复均不依赖持久化预分配）调用 `Flush(flushToDisk: true)`，再以 `FileOptions.WriteThrough` 写出 `meta.json.tmp` 并刷盘，最后通过 P/Invoke `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 同卷原子替换 `meta.json`。
 3. **启动单目录异常隔离、`O(1)` 恢复与全周期垃圾回收**：`Recover()` 对每个上传子目录实行独立异常隔离（单个文件被外部程序短暂占用时静默隔离跳过该条目，不阻塞宿主启动亦不误删可恢复 `.part`），对已处于 `completed` 状态的记录仅做 `O(1)` 元数据核验（校验 `FinalName` 非空，跳过收件箱历史大文件整盘重读与哈希重算），对 `receiving` 记录截断或回退至安全持久偏移，对全状态超 `7` 天的历史上传目录自动物理清理，并对静默超 `30` 分钟的陈旧活动任务支持自动接管或通过 `409 activeUploadId` 引导客户端幂等清理重试。
 4. **生产零污染的外部装饰器持久化屏障崩溃快照检验（[`CrashStateEnumerator.cs`](../windows/HongChuangLink.Host/CrashStateEnumerator.cs)）**：生产代码不含任何测试变异分支；检验器通过 `SimulatedCrashFileSystem` 记录持久化屏障间的底层写操作，面向四类典型未刷盘刷页重排快照与 **4 KiB 页头撕裂（`CrashHeadBytes = 4096`） / 非原子对半截断**模式进行代表性断电状态检验（涵盖取消路径与二次恢复崩溃），并通过外部 `MutatingStorageFileSystem` 注入三类违规反模式验证检出能力。
 
@@ -376,7 +375,7 @@ sequenceDiagram
 
 ## 14. AI 辅助工具使用声明
 
-团队成员模块负责人分工、人工代码审查与自动化测试门禁，以及 AI 辅助工具清单与使用边界详见独立披露文档 **[`docs/ai-usage.md`](ai-usage.md)**。所有实验与基准指标 100% 采自真实硬件运行输出，无任何 AI 生成或估算数据。
+团队成员模块负责人分工、人工代码审查与自动化测试门禁、AI 辅助工具清单与使用边界，以及代表性人机交互与审查修正记录详见独立披露文档 **[`docs/ai-usage.md`](ai-usage.md)**。所有实验与基准指标 100% 采自真实硬件运行输出，无任何 AI 生成或估算数据。
 
 ---
 

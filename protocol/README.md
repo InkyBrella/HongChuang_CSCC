@@ -14,7 +14,7 @@
 
 ## 2. 信任域与 TLS 安全基线
 
-- **信任域（Trust Domain）定义**：一台手机对一台已配对电脑的信任绑定，由四元组 `(address, port, serverSpkiPin, caDer)` 唯一标识。客户端任何 HTTP 会话池（`rcp.Session`）、临时 CA PEM 文件路径（`ca-<sha256_16>.pem`）与断点续传草稿均严格按信任域隔离，绝不跨信任域共享连接或 TLS 会话缓存。
+- **信任域（Trust Domain）定义**：一台手机对一台已配对电脑的信任绑定，由四元组 `(address, port, serverSpkiPin, caDer)` 唯一标识。客户端任何 HTTP 会话池（`rcp.Session`）、临时 CA PEM 文件路径（`control-ca-<deviceId>-<caHash12>.pem`、`media-ca-<deviceId>-<caHash12>.pem`、`m0-probe-ca-<caHash16>.pem`）与断点续传草稿均严格按信任域隔离，绝不跨信任域共享连接或 TLS 会话缓存。
 - **TLS 版本与监听边界**：服务端 Kestrel 宿主仅绑定用户在 WinUI 选定的单播 IPv4 地址（绝不绑定 `0.0.0.0`），并强制仅启用 **TLS 1.3**（拒绝 TLS 1.2 及更低版本握手）。
 - **服务端身份持久与叶证书自动续期**：Windows 宿主持久保存自签根 CA（ECDSA P-256）与固定的叶证书私钥，每次在具体网卡 IPv4 启动时动态签发包含该 IP SAN 的短期服务端叶证书（有效期 12 小时，运行中剩余不足 1 小时自动续签）。因叶私钥固定，`spkiSha256` 公钥钉扎值在宿主重启、证书续期与更换局域网 IP 后保持不变，已配对手机无需重新扫码。
 - **HTTPS 与 WSS 双通道等价钉扎**：HTTPS 请求同时校验专属根 CA 链、IP SAN 与服务端叶公钥 `spkiSha256` PIN；鉴于 HarmonyOS `webSocket` 接口未原生暴露公钥钉扎配置，`/v1/control` 在升级后的首帧 `hello` 中附带服务端私钥对双向随机数的签名 `serverProof`，客户端核验 `SHA-256(serverPublicKey) === pinnedSpkiSha256` 并验签通过后才将通道标为已认证在线。
