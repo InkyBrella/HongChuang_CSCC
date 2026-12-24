@@ -83,10 +83,7 @@ public sealed class HostContext
     public MessageStore? Messages { get; init; }
 
     /// <summary>
-    /// 持久化宿主断点续传刷盘检查点间隔（按分块数计，默认 8 块即 8 MiB 一次元数据持久化屏障）。
-    /// </summary>
-    /// <summary>
-    /// 持久化宿主每累计写入多少个分块执行一次强刷盘检查点（默认 8 块 ≈ 8 MiB）。
+    /// 持久化宿主每累计写入多少个分块执行一次强刷盘检查点（默认 8 块即 8 MiB 一次元数据持久化屏障）。
     /// </summary>
     public int UploadCommitIntervalChunks { get; init; } = 8;
 

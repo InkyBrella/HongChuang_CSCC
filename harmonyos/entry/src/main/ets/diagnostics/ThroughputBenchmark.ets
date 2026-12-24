@@ -9,7 +9,9 @@ import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnect
  */
 
 export interface ThroughputResult {
+  /** 上行吞吐率（按 bytes / 1024^2 / s 计算，单位 MiB/s） */
   uplinkMbps: number;
+  /** 下行吞吐率（按 bytes / 1024^2 / s 计算，单位 MiB/s） */
   downlinkMbps: number;
   totalBytesEachWay: number;
   uplinkMs: number;

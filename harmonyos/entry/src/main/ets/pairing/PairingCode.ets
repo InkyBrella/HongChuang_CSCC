@@ -1,6 +1,6 @@
 /**
  * @file 配对邀请与配对凭证解析模块。
- * 解析 Windows 端生成的配对邀请 URI（hcl://pair/v1）载荷，严格校验
+ * 解析 Windows 端生成的 JSON 配对邀请载荷（version = 1），严格校验
  * HTTPS 端点地址、CA 证书 DER、SPKI SHA-256 公钥指纹与配对令牌格式，
  * 并提供配对凭证及配对完成响应的结构化解析。
  */
@@ -58,7 +58,7 @@ export function isValidPairedDeviceId(deviceId: string): boolean {
 }
 
 /**
- * 解析 hcl://pair/v1 配对邀请载荷，逐项校验版本、端点、CA 证书、
+ * 解析 version = 1 的 JSON 配对邀请载荷，逐项校验版本、端点、CA 证书、
  * 公钥指纹与令牌，任一项不合法即返回 undefined。
  */
 export function parsePairingCode(content: string): PairingInvitation | undefined {

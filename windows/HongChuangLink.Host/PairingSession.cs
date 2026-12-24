@@ -368,7 +368,7 @@ public sealed class PairingSession(TimeProvider? clock = null)
     }
 
     /// <summary>
-    /// 查询指定待确认请求上报的客户端密钥存储层级（如 hardware 或 software），供设备审计名册记录硬件信任根属性。
+    /// 查询指定待确认请求上报的客户端密钥存储层级（如 huks_tee 或 software），供设备审计名册记录硬件信任根属性。
     /// </summary>
     public string? GetRedemptionKeyTier(string? redemptionId)
     {

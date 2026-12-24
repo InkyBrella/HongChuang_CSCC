@@ -1490,7 +1490,7 @@ public sealed partial class MainWindow : Window
         {
             if (!_isClosingCleanedUp)
             {
-                ShowConnectionNotice("设置失败", BrushOf(0xD9, 0x30, 0x26), "未能保存默认连接设备", ex.Message);
+                ShowConnectionNotice("设置失败", BrushOf(0xD9, 0x30, 0x26), "未能保存默认发送设备", ex.Message);
             }
         }
         finally
@@ -2070,7 +2070,7 @@ public sealed partial class MainWindow : Window
         }
         else if (shareStatus.IsActive)
         {
-            ReverseShareStatusText.Text = "分享已就绪。请在已配对的鸿蒙手机进入「接收电脑分享」，点击「查找 Windows 分享」查看并下载。";
+            ReverseShareStatusText.Text = "分享已就绪。请在已配对的鸿蒙手机进入「接收电脑分享」，点击「查找电脑当前分享」查看并下载。";
             ReverseShareStatusText.Foreground = SecondaryTextBrush();
         }
         else if (!paired)

@@ -608,7 +608,11 @@ export struct SettingsPrivacyView {
 
         Text(this.discoveryStatus.length > 0
           ? this.discoveryStatus
-          : '仅默认连接设备：仅当默认连接设备在线时自动连接。')
+          : (this.autoConnectMode === 'never'
+            ? '从不自动连接：需在设备页手动点击「连接」。'
+            : (this.autoConnectMode === 'allPaired'
+              ? '所有已配对设备：发现任意已配对电脑在线时自动连接。'
+              : '仅默认连接设备：仅当默认连接设备在线时自动连接。')))
           .id('discovery-settings-status')
           .fontSize(11)
           .fontColor(this.discoveryFailed ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))

@@ -17,17 +17,25 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot = Resolve-Path (Join-Path (Join-Path $PSScriptRoot "..") "..")
+$RepoRoot = (Resolve-Path (Join-Path (Join-Path $PSScriptRoot "..") "..")).Path
+$callerDir = (Get-Location).ProviderPath
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "lab-verify-out"
+} elseif (-not [System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir = [System.IO.Path]::GetFullPath((Join-Path $callerDir $OutDir))
+} else {
+    $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 }
 
 $runningOnWindows = ($env:OS -eq "Windows_NT") -or ($PSVersionTable.Platform -eq "Win32NT")
 
 Write-Host "=== [1/5] Checking .NET 10 SDK ===" -ForegroundColor Cyan
-$dotnetVersion = & dotnet --version 2>&1
+$dotnetVersion = (& dotnet --version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) {
     throw "No usable .NET SDK detected. Please install .NET 10 SDK first. Output: $dotnetVersion"
+}
+if ($dotnetVersion -notmatch '^(?<major>\d+)\.' -or [int]$Matches['major'] -lt 10) {
+    throw "Detected .NET SDK '$dotnetVersion', but .NET 10 SDK (major >= 10) is required."
 }
 Write-Host "Detected .NET SDK: $dotnetVersion"
 
@@ -89,6 +97,10 @@ try {
         $fullPath = Join-Path $benchDir $file
         if (-not (Test-Path $fullPath)) {
             throw "Missing expected benchmark output file: $fullPath"
+        }
+        $parsed = Get-Content -Path $fullPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $parsed) {
+            throw "Generated benchmark JSON is empty or invalid: $fullPath"
         }
     }
 

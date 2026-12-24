@@ -841,7 +841,7 @@ public sealed partial class ScreenShareWindow : Window
             "canceled" or "cancelled" => "手机端取消了录屏授权",
             "stopped_by_user" => "手机端通过系统控制栏停止了共享",
             "stopped_by_call" => "手机来电中断了屏幕共享",
-            "stopped_by_user_switch" => "手机切换用户导致共享结束",
+            "stopped_by_user_switch" or "stopped_by_user_switches" => "手机切换用户导致共享结束",
             "interrupted_by_other" => "其他应用占用录屏导致共享中断",
             "system_stop" => "手机系统终止了屏幕共享",
             "stream_completed" => "媒体流回放已完成",

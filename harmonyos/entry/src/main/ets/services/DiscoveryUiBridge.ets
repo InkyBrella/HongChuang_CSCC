@@ -1214,7 +1214,7 @@ export async function confirmForegroundClipboardQuickSend(context: common.Contex
       return;
     }
     if (isLikelySensitiveClipboardText(directText)) {
-      dispatchClipboardToast('检测到疑似验证码/密码/凭据，已取消自动发送；如需发送请在“消息”页手动确认。');
+      dispatchClipboardToast('检测到疑似验证码/密码/凭据，已取消自动发送；如需发送请在“文本与剪贴板”页手动确认。');
       return;
     }
     if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {

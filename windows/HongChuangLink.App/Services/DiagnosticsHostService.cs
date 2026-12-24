@@ -1185,24 +1185,31 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     private static string DescribeStateWarning(ProbeIdentity identity, DeviceStore? deviceStore, bool isPublicNetwork)
     {
         var parts = new List<string>();
+        var needsRepairing = false;
         if (identity.ReplacedIdentityFiles.Count > 0)
         {
             parts.Add("电脑身份文件无法读取，已重新生成，原文件已另存保留");
+            needsRepairing = true;
         }
 
         if (deviceStore is { StateWasUnreadable: true })
         {
             parts.Add("已配对设备表无法读取，已从空表开始，原文件会另存保留");
+            needsRepairing = true;
         }
 
         if (isPublicNetwork)
         {
-            parts.Add("当前网络在\"Windows\"中被识别为「公用网络」：已自动抑制周期局域网广播，建议仅在受信任的「专用网络」中开放防火墙与配对");
+            parts.Add("当前网络在 Windows 中被识别为「公用网络」：已自动抑制周期局域网广播，建议仅在受信任的「专用网络」中开放防火墙与配对");
         }
 
-        return parts.Count == 0
-            ? string.Empty
-            : $"注意：{string.Join("；", parts)}。之前配对的手机需要重新配对。";
+        if (parts.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var suffix = needsRepairing ? "。之前配对的手机需要重新配对。" : "。";
+        return $"注意：{string.Join("；", parts)}{suffix}";
     }
 
     private void RaiseDevicesStateChanged()

@@ -52,7 +52,7 @@ export const pollEncodedFrame: () => ArrayBuffer | undefined;
 
 /**
  * 请求编码器尽快输出一个 IDR 关键帧。
- * 内部置位请求标志，并对运行中的编码器同步下发 REQUEST_I_FRAME 参数双保险。
+ * 内部置位关键帧请求标志（由 OnNeedInputParameter 随帧注入；仅当硬件 TSVC 未激活时才额外调用 SetParameter）。
  *
  * @returns 恒为 true。
  */

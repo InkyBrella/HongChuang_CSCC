@@ -13,7 +13,13 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repoRoot "artifacts"
 }
-$resolvedOutputRoot = [System.IO.Path]::GetFullPath($OutputRoot, (Get-Location).ProviderPath)
+$callerDir = (Get-Location).ProviderPath
+$candidateOutputRoot = if ([System.IO.Path]::IsPathRooted($OutputRoot)) {
+    $OutputRoot
+} else {
+    Join-Path $callerDir $OutputRoot
+}
+$resolvedOutputRoot = [System.IO.Path]::GetFullPath($candidateOutputRoot)
 $pathRoot = [System.IO.Path]::GetPathRoot($resolvedOutputRoot)
 if ($resolvedOutputRoot.TrimEnd('\', '/') -eq $pathRoot.TrimEnd('\', '/') -or
     $resolvedOutputRoot.TrimEnd('\', '/') -eq $repoRoot.TrimEnd('\', '/')) {
@@ -86,7 +92,7 @@ foreach ($requiredFile in @("HongChuangLink.App.exe", "coreclr.dll", "Microsoft.
     }
 }
 
-foreach ($noticeFile in @("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md")) {
+foreach ($noticeFile in @("LICENSE", "LICENSE-docs", "NOTICE", "THIRD-PARTY-NOTICES.md")) {
     $src = Join-Path $repoRoot $noticeFile
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $publishDir $noticeFile) -Force
