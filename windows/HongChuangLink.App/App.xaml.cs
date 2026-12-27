@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using HongChuangLink.App.Services;
 using Microsoft.UI.Xaml;
 
 namespace HongChuangLink.App;
@@ -12,6 +13,7 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\HongChuangLink.DesktopApp.SingleInstance";
     private const string MainWindowTitle = "鸿窗互联";
+    private const int SwShow = 5;
     private const int SwRestore = 9;
     private const long MaxCrashLogBytes = 1024 * 1024;
 
@@ -29,15 +31,46 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var cmdArgs = Environment.GetCommandLineArgs();
+        var isShellSendLaunch = cmdArgs.Any(a =>
+            string.Equals(a, ShellSendIpcService.ShellSendArgument, StringComparison.OrdinalIgnoreCase));
+
         if (!TryAcquireSingleInstanceMutex())
         {
+            if (isShellSendLaunch)
+            {
+                ForwardPendingShellSendToExistingInstance();
+            }
+
             ActivateExistingMainWindow();
             Environment.Exit(0);
             return;
         }
 
         _window = new MainWindow();
-        _window.Activate();
+        var startMinimized = !isShellSendLaunch &&
+                             StartupRegistrationService.ShouldStartMinimized(cmdArgs) &&
+                             _window is MainWindow mainWindow &&
+                             mainWindow.CanStartMinimizedToTray;
+        if (!startMinimized)
+        {
+            _window.Activate();
+        }
+    }
+
+    private static void ForwardPendingShellSendToExistingInstance()
+    {
+        try
+        {
+            var pending = ShellSendIpcService.ConsumePendingRequest();
+            if (pending is not null)
+            {
+                _ = ShellSendIpcService.TrySendAsync(pending, timeoutMs: 800).GetAwaiter().GetResult();
+            }
+        }
+        catch
+        {
+        }
     }
 
     private void RegisterGlobalExceptionHandlers()
@@ -96,6 +129,7 @@ public partial class App : Application
             var hwnd = FindWindowW(null, MainWindowTitle);
             if (hwnd != 0)
             {
+                _ = ShowWindow(hwnd, SwShow);
                 _ = ShowWindow(hwnd, SwRestore);
                 _ = SetForegroundWindow(hwnd);
             }
