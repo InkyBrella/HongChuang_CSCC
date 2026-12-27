@@ -17,6 +17,13 @@ import {
 } from '../discovery/ControlChannelManager';
 
 const moveSensitivity = 1.4;
+const railScrollSensitivity = 4.0;
+const railHapticStep = 120;
+const wheelHalfSlots = 9;
+const wheelRadiusRatio = 98 / 240; // 保持圆柱滚轮在竖条内的上下留白比例一致
+const minWheelRadiusVp = 98;
+const defaultTouchpadSideVp = 240;
+const wheelSlots: number[] = [-9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 const trackpadFlushMs = 24;
 const trackpadPanDistanceVp = 4;
 const tapMaxTravelSqVp = 36; // 6 vp 半径内视为静止轻点；超过即判定为移动，松手绝不触发点击
@@ -39,10 +46,16 @@ export struct RemoteControlView {
   @State private touchpadActive: boolean = false;
   @State private touchpadDragging: boolean = false;
   @State private leftButtonPressed: boolean = false;
+  @State private activeScrollSide: string = '';
+  @State private leftWheelPhase: number = 0;
+  @State private rightWheelPhase: number = 0;
+  @State private touchpadSideVp: number = defaultTouchpadSideVp;
 
   private flushTimer: number = -1;
   private singleTapTimer: number = -1;
   private padHoldDragTimer: number = -1;
+  private lastRailY: number = 0;
+  private railHapticAccum: number = 0;
   private pendingMoveDx: number = 0;
   private pendingMoveDy: number = 0;
   private pendingScrollDy: number = 0;
@@ -57,6 +70,7 @@ export struct RemoteControlView {
   private padTapCandidateValid: boolean = false;
   private padSecondTapPending: boolean = false;
   private padDragActive: boolean = false;
+  private railScrolling: boolean = false;
   private lastScrollLockState: boolean = false;
   private remoteStateListener: RemoteControlStateListener = (snapshot: RemoteControlStateSnapshot) => {
     if (snapshot.deviceId === this.pairedDeviceId) {
@@ -180,7 +194,7 @@ export struct RemoteControlView {
 
   private syncScrollLock(): void {
     const locked: boolean = this.leftBtnFingerId >= 0 || this.leftButtonPressed ||
-      this.padFingerId >= 0 || this.padDragActive;
+      this.padFingerId >= 0 || this.padDragActive || this.railScrolling;
     if (locked !== this.lastScrollLockState) {
       this.lastScrollLockState = locked;
       this.onScrollLockChange(locked);
@@ -322,7 +336,101 @@ export struct RemoteControlView {
     this.padTapCandidateValid = false;
     this.touchpadActive = false;
     this.touchpadDragging = false;
+    this.activeScrollSide = '';
+    this.railScrolling = false;
+    this.railHapticAccum = 0;
     this.syncScrollLock();
+  }
+
+  private beginRailScroll(side: string): void {
+    this.flushPendingSingleTapNow();
+    this.lastRailY = 0;
+    this.railHapticAccum = 0;
+    if (!this.canControl()) {
+      return;
+    }
+    this.activeScrollSide = side;
+    this.railScrolling = true;
+    this.syncScrollLock();
+    playHaptic('tabTick');
+  }
+
+  private updateRailScroll(side: string, event: GestureEvent): void {
+    if (!this.canControl()) {
+      return;
+    }
+    const deltaY: number = event.offsetY - this.lastRailY;
+    this.lastRailY = event.offsetY;
+    const scrollDelta: number = deltaY * railScrollSensitivity;
+    this.pendingScrollDy += scrollDelta;
+    const phaseStep: number = deltaY / this.currentWheelStepVp();
+    if (side === 'left') {
+      this.leftWheelPhase = (((this.leftWheelPhase + phaseStep) % 1) + 1) % 1;
+    } else {
+      this.rightWheelPhase = (((this.rightWheelPhase + phaseStep) % 1) + 1) % 1;
+    }
+    this.railHapticAccum += Math.abs(scrollDelta);
+    if (this.railHapticAccum >= railHapticStep) {
+      this.railHapticAccum %= railHapticStep;
+      playHaptic('tabTick');
+    }
+    this.scheduleFlush();
+  }
+
+  private endRailScroll(): void {
+    this.activeScrollSide = '';
+    this.railScrolling = false;
+    this.railHapticAccum = 0;
+    this.syncScrollLock();
+    if (this.flushTimer >= 0) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = -1;
+    }
+    this.flushPending();
+  }
+
+  private wheelNormAngle(slot: number, phase: number): number {
+    const u: number = (slot + phase) / wheelHalfSlots;
+    if (u <= -1) {
+      return -1;
+    }
+    if (u >= 1) {
+      return 1;
+    }
+    return u;
+  }
+
+  private currentWheelRadiusVp(): number {
+    return Math.max(minWheelRadiusVp, Math.round(this.touchpadSideVp * wheelRadiusRatio));
+  }
+
+  private currentWheelStepVp(): number {
+    return this.currentWheelRadiusVp() * Math.PI / (wheelHalfSlots * 2);
+  }
+
+  private wheelOffsetY(slot: number, phase: number): number {
+    // 圆柱正投影 y = R * sin(theta)：中间稀疏，越靠近上下两端自动压缩变密集
+    const u: number = this.wheelNormAngle(slot, phase);
+    return this.currentWheelRadiusVp() * Math.sin(u * Math.PI * 0.5);
+  }
+
+  private wheelBarWidth(slot: number, phase: number): number {
+    const u: number = this.wheelNormAngle(slot, phase);
+    return 11 + 7 * Math.cos(u * Math.PI * 0.5);
+  }
+
+  private wheelBarHeight(slot: number, phase: number): number {
+    const u: number = this.wheelNormAngle(slot, phase);
+    return 1.2 + 1.2 * Math.cos(u * Math.PI * 0.5);
+  }
+
+  private wheelBarOpacity(slot: number, phase: number, isActive: boolean): number {
+    const u: number = this.wheelNormAngle(slot, phase);
+    if (Math.abs(u) >= 1) {
+      return 0;
+    }
+    const curve: number = Math.pow(Math.cos(u * Math.PI * 0.5), 1.15);
+    return (isActive ? 0.94 : 0.62) * curve;
   }
 
   private isPointInComponent(pt: TouchObject, id: string): boolean {
@@ -568,36 +676,33 @@ export struct RemoteControlView {
   }
 
   @Builder
-  private touchpadArea() {
+  private scrollRail(side: string) {
     Stack({ alignContent: Alignment.Center }) {
-      Column({ space: 6 }) {
-        Text(this.touchpadDragging ? '按住拖拽中 · 松手自动释放左键' : '单指滑动移动光标 · 轻点/双击左键')
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.touchpadDragging ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
-        Text(this.touchpadDragging ? '继续滑动即可拖动窗口或选区' : '双击按住或长按「左键」拖动')
-          .fontSize(11)
-          .fontColor($r('app.color.text_muted'))
-      }
-      .alignItems(HorizontalAlign.Center)
-      .opacity(this.touchpadDragging ? 1.0 : (this.canControl() ? 0.5 : 0.9))
-
-      if (this.touchpadActive && !this.touchpadDragging) {
-        Circle()
-          .width(52)
-          .height(52)
-          .fill($r('app.color.brand_soft_bg'))
-          .opacity(0.5)
-      }
+      ForEach(wheelSlots, (slot: number) => {
+        Column()
+          .width(this.wheelBarWidth(slot, side === 'left' ? this.leftWheelPhase : this.rightWheelPhase))
+          .height(this.wheelBarHeight(slot, side === 'left' ? this.leftWheelPhase : this.rightWheelPhase))
+          .borderRadius(1.2)
+          .backgroundColor($r('app.color.text_secondary'))
+          .opacity(
+            this.wheelBarOpacity(
+              slot,
+              side === 'left' ? this.leftWheelPhase : this.rightWheelPhase,
+              this.activeScrollSide === side
+            )
+          )
+          .translate({ y: this.wheelOffsetY(slot, side === 'left' ? this.leftWheelPhase : this.rightWheelPhase) })
+      }, (slot: number) => `${side}-${slot}`)
     }
-    .id('remote-touchpad-main')
-    .width('100%')
-    .height(240)
-    .borderRadius(24)
+    .id(`remote-scroll-rail-${side}`)
+    .width(34)
+    .height(this.touchpadSideVp)
+    .clip(true)
+    .borderRadius(17)
     .backgroundColor($r('app.color.card_subtle_bg'))
     .border({
-      width: this.touchpadDragging ? 1.2 : 0.8,
-      color: this.touchpadDragging ? $r('app.color.brand_primary') : $r('app.color.card_border')
+      width: this.activeScrollSide === side ? 1.2 : 0.8,
+      color: this.activeScrollSide === side ? $r('app.color.brand_primary') : $r('app.color.card_border')
     })
     .backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
     .opacity(this.canControl() ? 1.0 : 0.5)
@@ -605,9 +710,87 @@ export struct RemoteControlView {
       return this.canControl() ? GestureJudgeResult.CONTINUE : GestureJudgeResult.REJECT;
     })
     .gesture(
-      PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
-        .onActionStart(() => {})
+      PanGesture({ fingers: 1, direction: PanDirection.Vertical, distance: 2 })
+        .onActionStart(() => this.beginRailScroll(side))
+        .onActionUpdate((event: GestureEvent) => this.updateRailScroll(side, event))
+        .onActionEnd(() => this.endRailScroll())
+        .onActionCancel(() => this.endRailScroll())
     )
+  }
+
+  @Builder
+  private touchpadArea() {
+    Row({ space: 8 }) {
+      this.scrollRail('left')
+
+      Stack({ alignContent: Alignment.Center }) {
+        Column({ space: 6 }) {
+          Text('单指滑动移动光标 · 轻点/双击左键')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_secondary'))
+          Text('双击按住或长按「左键」拖动 · 两侧竖条翻页')
+            .fontSize(11)
+            .fontColor($r('app.color.text_muted'))
+        }
+        .alignItems(HorizontalAlign.Center)
+        .opacity(this.touchpadDragging ? 0 : (this.canControl() ? 0.5 : 0.9))
+
+        if (this.touchpadActive && !this.touchpadDragging) {
+          Circle()
+            .width(52)
+            .height(52)
+            .fill($r('app.color.brand_soft_bg'))
+            .opacity(0.5)
+        }
+        if (this.touchpadDragging) {
+          Column({ space: 4 }) {
+            Text('按住拖拽中')
+              .fontSize(13)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.brand_primary'))
+            Text('松手自动释放左键')
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+          }
+          .alignItems(HorizontalAlign.Center)
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .borderRadius(16)
+          .backgroundColor($r('app.color.brand_soft_bg'))
+          .border({ width: 0.8, color: $r('app.color.brand_primary') })
+        }
+      }
+      .id('remote-touchpad-main')
+      .layoutWeight(1)
+      .aspectRatio(1)
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const measured: number = typeof newArea.width === 'number'
+          ? newArea.width
+          : Number.parseFloat(String(newArea.width));
+        if (measured > 0 && Math.abs(measured - this.touchpadSideVp) > 0.5) {
+          this.touchpadSideVp = measured;
+        }
+      })
+      .borderRadius(22)
+      .backgroundColor($r('app.color.card_subtle_bg'))
+      .border({
+        width: this.touchpadDragging ? 1.2 : 0.8,
+        color: this.touchpadDragging ? $r('app.color.brand_primary') : $r('app.color.card_border')
+      })
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN)
+      .opacity(this.canControl() ? 1.0 : 0.5)
+      .onGestureJudgeBegin((_gestureInfo: GestureInfo, _event: BaseGestureEvent) => {
+        return this.canControl() ? GestureJudgeResult.CONTINUE : GestureJudgeResult.REJECT;
+      })
+      .gesture(
+        PanGesture({ fingers: 1, direction: PanDirection.All, distance: 1 })
+          .onActionStart(() => {})
+      )
+
+      this.scrollRail('right')
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -662,7 +845,7 @@ export struct RemoteControlView {
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
-        Text('相对移动 / 按住拖拽 / 点击')
+        Text('相对移动 / 按住拖拽 / 滚动')
           .fontSize(11)
           .fontColor($r('app.color.text_muted'))
       }
