@@ -23,7 +23,7 @@
 ## 2. 工程规范与人工把关流程
 
 1. **契约先行与线性合入**：跨端功能均先在 `protocol/` 目录定义帧格式、状态转换、错误码与共享测试向量（`protocol/test-vectors/auth-and-sas-v1.json`），前后端在隔离工作树中解耦开发，经独立构建验证后按单向线性历史变基合入 `main`。
-2. **双平台 CI 与本地预检**：每次推送与 PR 触发 GitHub Actions `ubuntu-latest` + `windows-latest` 双平台 CI（单作业 15 分钟超时保护，自动校验 UTF-8 BOM）；本地提交前执行 `git diff --cached --check` 空白与编码校验（除 `windows/installer/HongChuangLink.iss` 因 Inno Setup 6 Unicode 脚本约定保留 UTF-8 BOM 外，其余受控文件零 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**29 项标准 `xUnit` 自动化测试**（`dotnet test`）以及 HarmonyOS `hvigorw assembleHap` 编译验证。
+2. **双平台 CI 与本地预检**：每次推送与 PR 触发 GitHub Actions `ubuntu-latest` + `windows-latest` 双平台 CI（单作业 15 分钟超时保护，自动校验 UTF-8 BOM）；本地提交前执行 `git diff --cached --check` 空白与编码校验（除 `windows/installer/HongChuangLink.iss` 因 Inno Setup 6 Unicode 脚本约定保留 UTF-8 BOM 外，其余受控文件零 BOM）、Windows 全解决方案（含 WinUI 3 与 Media Foundation）`.NET 10` Release `-warnaserror` 零警告构建、**102 项标准 `xUnit` 自动化测试**（`dotnet test`；原 29 项 + 电量同步 4 项 + 遥控协议 60 项 + 无压缩打包 9 项）以及 HarmonyOS API 26 `hvigorw assembleHap` 编译验证。
 3. **真机与物理主机实测口径**：涉及鸿蒙系统特性（TLS 1.3 握手、跨 CA 连接复用、`HUKS` TEE 硬件密钥、`AssetStoreKit`、`DocumentPickerMode.DOWNLOAD`、`PasteButton`、原生屏幕采集硬编与后台长时任务）以及 E1–E11 全部性能、崩溃快照检验与延迟数据，均由实体手机和 Windows 11 物理主机运行编译产物实测生成：其中 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26）覆盖 E1 真机组、E6 硬编与 HUD 瞬时采样及 E9 对照矩阵，`HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`，软件版本 `7.0.0.111(SP10C00E111R5P3patch22)`）覆盖 E6 慢动作双屏秒表标定与视频演示验收。可单机复现项归档原始 JSON，真机 E9 脱敏记录与 E6 HUD/秒表读数均标明测量口径。**严禁使用 AI 工具生成或估算任何实验数据。**
 
 ## 3. AI 辅助工具使用清单
@@ -33,10 +33,10 @@
 | 工具 / 模型 | 辅助使用的开发环节 | 团队审查与验证方式 |
 | --- | --- | --- |
 | Codex（OpenAI） | 前期按团队确定的架构方案，辅助生成 Windows Kestrel 宿主骨架、M0 界面原型与反向分享后端初稿 | 人工代码走查 + `.NET 10` Release 零警告编译 + 集成测试验证 |
-| Gemini（Google） | 在团队已定的协议契约与文件范围内，辅助前后端契约对齐核对、安全与并发缺陷整改实现、`xUnit` 测试用例与教学实验文档整理，以及应用图标素材生成 | 逐批次审查 `git diff`、核查锁序与异常边界，经 29 项 `xUnit` 自动化测试与真机联调复核后合入；应用图标由团队裁切导出适配双端规格 |
+| Gemini（Google） | 在团队已定的协议契约与文件范围内，辅助前后端契约对齐核对、安全与并发缺陷整改实现、`xUnit` 测试用例与教学实验文档整理，以及应用图标素材生成 | 逐批次审查 `git diff`、核查锁序与异常边界，经 102 项 `xUnit` 自动化测试与真机联调复核后合入；应用图标由团队裁切导出适配双端规格 |
 | OpenCode + DeepSeek 模型 | 前期在团队明确的协议契约与限定文件范围内，辅助生成部分 Windows 端模块代码初稿 | 模块负责人逐行审阅差异，经 `.NET 10` Release `-warnaserror` 零警告编译与全套测试通过后合入 |
 | DevEco Code CLI + GLM-5.3 模型 | 在团队明确的协议契约与限定文件范围内，辅助编写及维护 HarmonyOS 端 ArkTS / C++17 NAPI 代码初稿与中文注释 | 逐行审阅差异，经 `hvigorw assembleHap` 编译与 `HUAWEI nova 14 Ultra`（`MRT-AL10`）/ `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`，软件版本 `7.0.0.111(SP10C00E111R5P3patch22)`）实体真机安装验收后合入 |
-| Claude（Anthropic） | 前期基础仓库（`InkyBrella/hongchuang-link`，共 88 笔提交）中有 7 笔 `Co-Authored-By: Claude Fable 5.2` 共同署名缺陷修复提交（可在该仓库历史中追溯）；本仓库阶段用于多视角代码与文档审查 | 前期提交经构建与测试验证后随基础版本导入；评审意见由团队逐条核验源码、官方文档与实测结果，过滤误报后决定是否采纳，并对确认问题完成修复与回归验证 |
+| Claude（Anthropic） | 迁移前原始分支历史（`InkyBrella/hongchuang-link` 基线 `da4a7b8` 之前的 88 笔提交中）包含 7 笔 `Co-Authored-By: Claude Fable 5.2` 共同署名缺陷修复提交（后续 `da4a7b8..26931ce` 无此类署名）；本仓库阶段仅用于多视角代码与文档审查 | 前期提交经构建与测试验证后随基础版本导入；评审意见由团队逐条核验源码、官方文档与实测结果，过滤误报后决定是否采纳，并对确认问题完成修复与回归验证 |
 
 ## 4. 代表性人机交互与审查修正记录说明
 
@@ -45,7 +45,8 @@
 1. **协议契约约束下的解耦实现与向量对齐**：人工先行编写 `protocol/` 六册规范与 `auth-and-sas-v1.json` 固定测试向量，限定文件边界后由 AI 辅助生成双端样板代码；人工审查并运行跨端向量自检，修正了 ECDSA P-256 ASN.1 DER 编码长度浮动与大端帧头字段对齐细节。
 2. **安全边界与并发锁序红队审查修正**：在免扫码配对与会话认证审查中，团队驳回了保留持久对称凭据的兼容方案，人工拍板改为“默认关闭的 2 分钟人工安全窗口 + 单窗跨源最多 3 次 $N_s$ 硬上限 + 全路径 3 次异常自动熔断”，并将 `DeviceSessionAuth` 与 `DeviceStore` 重构为严格单向锁序，配套 500 轮并发碾压回归测试验证。
 3. **实验方法学纠偏与真实硬件复验**：针对弱网投屏流控（E8）与异常中断恢复（E11），团队否决了在发送协程内插入人工睡眠或仅做内存模拟的简化做法，确立并实现了独立全双工 TCP 瓶颈代理（`LoopbackBottleneckProxy`）四组消融与真实操作系统子进程强杀（`Process.Kill`）方案，所有结论均以物理主机与两台鸿蒙实体真机的实测原始记录为准。
-4. **终审全仓逐行勘误闭环**：提交前对官方 GitLab 仓库执行全量快照比对与在线页面实测，人工复核并过滤 AI 审查误报，修正了公用网络状态告警文案耦合、GitLab Markdown/Mermaid 在线渲染兼容性及协议分册细节偏差。
+4. **V0.2.0 安全边界与生态集成把关**：人工拍板遥控注入默认关闭、严格限定 11 项安全动作白名单、豁免 `left_up` 限流防卡死、遵守 Windows UIPI 绝不提权；审查并加固 `SharePackageBuilder` 符号链接/路径穿越防护与 `HongChuangLink.ShellExt` 仅当前用户命名管道隔离，逐项通过 73 项新增 `xUnit` 单元测试。
+5. **终审全仓逐行勘误闭环**：提交前对官方 GitLab 仓库执行全量快照比对与在线页面实测，人工复核并过滤 AI 审查误报，修正了公用网络状态告警文案耦合、GitLab Markdown/Mermaid 在线渲染兼容性及协议分册细节偏差。
 
 ## 5. 可解释性承诺
 

@@ -8,7 +8,7 @@
 
 | 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
 | --- | --- | --- | --- |
-| **环境 A（实体手机 ↔ 物理电脑）** | 手机 1：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；手机 2：**HUAWEI Mate 60 Pro**，HarmonyOS `7.0.0`（`7.0.0.111`）；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活与 240fps 慢动作双屏秒表标定）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
+| **环境 A**（实体手机 ↔ 物理电脑） | 手机 1：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；手机 2：**HUAWEI Mate 60 Pro**，HarmonyOS `7.0.0`（`7.0.0.111`）；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活与 240fps 慢动作双屏秒表标定）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
 | **环境 B1（Windows 11 物理主机 · 基线批次）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与真实 NVMe 磁盘（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E5、E7、E10** |
 | **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈四组消融）、E11（真实子进程强杀恢复）** |
 
@@ -108,7 +108,7 @@ dotnet run --project windows/HongChuangLink.Probe/HongChuangLink.Probe.csproj -c
 ### 7.1 真机 `MRT-AL10`（HarmonyOS API 26）原生采集与硬编实测（E6）
 - **硬件编码器探测**：`OMX.hisi.video.encoder.avc`，`hardware: true`，**原生支持硬件时域分层 `VIDEO_ENCODER_TEMPORAL_SCALABILITY`（`tsvcSupported: true`）**。
 - **退后台 20s+ 连续录屏保活**：结合 `BackgroundMode.AUDIO_RECORDING` 长时任务（内录缓冲回调内即刻丢弃、麦克风显式禁用），退回桌面连续滑动 20 秒以上零中断，稳定编码输出 `1,525` 帧（`26` 个 IDR 关键帧，总计 `23,725,105` 字节），Windows Media Foundation 解码首帧与后续帧均清晰无黑屏、无跨度撕裂。
-- **真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 联调瞬时采样）**：
+- 真机 ↔ Windows 11 WLAN 实时投屏分跳耗时（桌面端 HUD 联调瞬时采样）：
   - **`720 × 1280 @ 30 fps` 档位**：采集→编码 Surface 直通零 CPU 像素拷贝，Windows 端 Media Foundation 解码 **`1.28 ms`**，`NV12→BGRA` 转换 **`1.59 ms`**，WinUI 位图呈现 **`6.32 ms`**（桌面端单帧解码+转换+呈现合计仅 **`9.19 ms`**，远低于 `33.33 ms` 帧周期预算）；
   - **`1088 × 1920 @ 30 fps` 高清档位**：稳态接收 **`31.4 fps`** / 呈现 **`31.4 fps`**，手机降级等级 `L0 正常`，在途未确认帧 `0`，Windows 端解码 **`4.03 ms`**，`NV12→BGRA` 转换 **`2.92 ms`**，呈现 **`9.84 ms`**（合计 **`16.79 ms`**，稳态满帧 30 fps）。
   - *测量口径说明*：上述分跳耗时采自联调稳态时 `ScreenShareWindow` HUD 瞬时观测读数（未导出原始逐帧 JSON）；另已通过手机内置**毫秒级电子秒表**在演示视频中完成 `1080p · 239.76 fps`（约 `240fps`，帧间隔 `4.17 ms`）慢动作双屏同框物理“玻璃到玻璃”延迟标定（`HUAWEI Mate 60 Pro`，`720×1280 @ 30 fps`，未导出独立原始 JSON）：`0–20 s` **11 点等间隔抽样**测得 **`P50 = 66 ms`**、均值 **`73.0 ms`**、范围 **`51–165 ms`**（代表性样本帧 `t ≈ 6.2 s`：手机 `94037 ms` − 电脑 `93973 ms` = `64 ms`）；另于 `t ≈ 12.1 s` 如实记录到一次网络/渲染短时抖动峰值 **`198 ms`**（`t = 12.4 s` 恢复至 `65 ms`）。

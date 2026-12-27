@@ -16,7 +16,7 @@
 | 标识 / 包名 | 旧包名 `com.example.HWtransfer` | 仓库 `InkyBrella/hongchuang-link`（迁移基线提交 `da4a7b8`） |
 | 组成 | HarmonyOS ArkTS 文件传输客户端雏形 + Go 文件接收端 | HarmonyOS ArkTS 客户端 + Windows `.NET 10`（Kestrel 宿主 / WinUI 3 桌面端 / 初始测试套件） |
 | 作者归属 | 本参赛队队长李春雨前期个人作品原项目 | 本参赛队成员（队长李春雨，队员罗钟杰、葛安邦；GitHub 主提交者 `InkyBrella` / Li ChunYu，另有 7 笔 AI 辅助共同署名提交见 [ai-usage.md](ai-usage.md)） |
-| 开发情况 | 早于前序仓库 `InkyBrella/hongchuang-link` 建仓（该仓库建于 `2026-12-04`） | `2026-12-04`（GitHub 建仓与首笔提交）至 `2026-12-09 UTC` / `12-10 +08:00`（迁入基线 `da4a7b8`，共 88 笔提交），`2026-12-07`前由参赛队队长李春雨独立开发，`2026-12-08` 后由参赛队成员共同开发 |
+| 开发情况 | 早于前序仓库 `InkyBrella/hongchuang-link` 建仓（该仓库建于 `2026-12-04`） | `2026-12-04`（GitHub 建仓与首笔提交）至 `2026-12-09 UTC` / `12-10 +08:00`（迁入基线 `da4a7b8`，共 88 笔提交），`2026-12-07`前由参赛队队长李春雨独立开发，`2026-12-08` 后由参赛队成员共同开发；进入比赛阶段后，原公开仓库 `InkyBrella/hongchuang-link` 亦同步合入了 V0.2.0 持续演进提交至 `26931ce`（累计 `183` 笔），两仓代码同源互通，本参赛仓以干净线性提交与赛事文档/基准归档对齐 |
 | 用途与参赛史 | 个人项目初始设想，前期开发过程中逐渐产生多功能性互联的目标，后重构为 `HongChuang_Link` ，未参加其他赛事 | 本项目比赛化重构前的个人开发仓库，剥离旧过程文档迁入 `HongChuang_CSCC` 进行比赛二次开发，未参加其他赛事 |
 | 开源许可证 | 未公开发布，未附带独立开源许可证 | 原仓库无独立 `LICENSE` 文件（GitHub API 显示未指定许可证）；迁入 `HongChuang_CSCC` 后统一采用 Apache-2.0（源代码）/ CC BY-SA 4.0（文档）开源 |
 
@@ -42,7 +42,8 @@
 | **零权限双向幂等消息与系统分享** | 零 `READ_PASTEBOARD` 权限下 `PasteButton` 安全控件 + `ohos.want.action.sendData` 冷热启动桥接、64 KiB 幂等消息存储、模块级异步互斥待发队列（永不因 401 误删用户待发数据） | `windows/HongChuangLink.App/MainWindow.Messages.cs`；`harmonyos/.../messages/MessageClient.ets`、`services/SystemShareBridge.ets` | **✅ 已完成** |
 | **写透屏障上传存储与崩溃快照检验** | 锁外网络流读取与锁外流式哈希（`IsBusy` 细粒度互斥）、8 MiB 检查点写透屏障、完成记录 `O(1)` 恢复、30 分钟孤儿接管与 7 天保留清理、外部装饰器注入的受 ALICE 启发持久化屏障崩溃快照检验器（`CrashStateEnumerator`，106 份快照 0 违例） | `windows/HongChuangLink.Host/UploadStore.cs`、`StorageFileSystem.cs`、`CrashStateEnumerator.cs`、`ShareStore.cs` | **✅ 已完成** |
 | **原生无声投屏、流控与跨平面调度** | C++17 NAPI `AVScreenCapture → Surface → AVCodec` 硬件 TSVC H.264 编码、横竖屏自适应与居中黑边剥离、32 字节大端媒体帧头、接收端 `screen.ack` 0–3 级拥塞流控、隐私窗口毛玻璃遮罩、Windows 流式 Media Foundation 解码 + SSE2 SIMD `NV12→BGRA` 呈现、跨平面令牌桶 `TransferTrafficLimiter` | `harmonyos/entry/src/main/cpp/screen_stream_napi.cpp`、`ets/media/`；`windows/HongChuangLink.Media/`、`Host/ScreenMediaHub.cs`、`TransferTrafficLimiter.cs`、`App/ScreenShareWindow.xaml.cs` | **✅ 已完成** |
-| **跨端测试向量、参考客户端、E1–E11 基准与 OS 教学包** | 跨端共享测试向量 `auth-and-sas-v1.json` 及双端自检、29 项标准 `xUnit` 测试套件、Linux + Windows 全解决方案双 CI 流水线（含超时保护）、G7 `.NET` 虚拟手机第二独立参考客户端、`--run-benchmarks` 5 轮实测引擎（含独立 TCP 瓶颈代理与 OS 子进程强杀）及 3 份可单机复现的 OS 教学实验指导书 | `protocol/test-vectors/`、`windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`harmonyos/.../ProtocolVectorSelfTest.ets`、`docs/benchmarks/`、`docs/teaching/` | **✅ 已完成** |
+| **跨端测试向量、参考客户端、E1–E11 基准与 OS 教学包** | 跨端共享测试向量 `auth-and-sas-v1.json` 及双端自检、102 项标准 `xUnit` 测试套件（原 29 项 + V0.2.0 新增 73 项）、Linux + Windows 全解决方案双 CI 流水线（含超时保护）、G7 `.NET` 虚拟手机第二独立参考客户端、`--run-benchmarks` 5 轮实测引擎（含独立 TCP 瓶颈代理与 OS 子进程强杀）及 3 份可单机复现的 OS 教学实验指导书 | `protocol/test-vectors/`、`windows/HongChuangLink.Tests/`、`HongChuangLink.Probe/`、`harmonyos/.../ProtocolVectorSelfTest.ets`、`docs/benchmarks/`、`docs/teaching/` | **✅ 已完成** |
+| **V0.2.0 电量同步、单向安全遥控与跨端生态集成** | 控制通道内联电量同步（`batteryInfo` / 纯内存快照）、默认关闭的单向无线触控板与 PPT/媒体遥控（严格白名单、限流、`left_up` 豁免、UIPI 拦截与 `pendingFramesBeforeAuth` 回放）、`SharePackageBuilder` 无压缩 ZIP 打包与 24h 孤儿包清理、Windows 第 7 工程 `HongChuangLink.ShellExt`（`HKCU` 右键扩展与命名管道 IPC）、纯 Win32 托盘与 `--minimized` 开机自启、HarmonyOS API 26 光感玻璃沉浸材质、多文件分享（50 个）、`cameraPicker` 免权限拍照直传、4 项快捷方式、2×2 FormKit 万能卡片与 `HapticsService` 触感 | `windows/HongChuangLink.Host/RemoteInputProtocol.cs`、`SharePackageBuilder.cs`、`HongChuangLink.ShellExt/`、`App/Services/`；`harmonyos/.../RemoteControlView.ets`、`CameraShareService.ets`、`FormSyncService.ets`、`HapticsService.ets`、`ImmersiveGlass.ets` | **✅ 已完成** |
 
 ## 4. 历史遗留命名统一清理记录
 
