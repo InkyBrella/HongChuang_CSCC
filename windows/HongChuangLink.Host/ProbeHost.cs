@@ -107,6 +107,11 @@ public sealed class HostContext
     /// 手机端显式取消正在进行或未完成的文件上传任务时的回调通知（在存储锁外触发）。
     /// </summary>
     public Action<UploadCancelledNotification>? OnUploadCancelled { get; init; }
+
+    /// <summary>
+    /// 可选的远端输入执行器（默认 null 即未启用且拒绝所有 remote_input 指令）。
+    /// </summary>
+    public IRemoteInputHandler? RemoteInputHandler { get; init; }
 }
 
 public static class ProbeHost
@@ -225,6 +230,10 @@ public static class ProbeHost
         }
         var events = context.Events;
         var messages = context.Messages ?? new MessageStore(Path.Combine(context.StorageRoot, "messages"));
+        if (context.RemoteInputHandler is not null)
+        {
+            control.SetRemoteInputHandler(context.RemoteInputHandler);
+        }
         RehydrateUndeliveredMessages(context, devices, events, messages);
 
         devices.DeviceReplaced += replacedId =>
@@ -1477,6 +1486,14 @@ public static class ProbeHost
                 serverKeyTier = context.Identity.KeyStorageTier
             };
             await context.Control.SendOnAsync(deviceId, socket, hello, cts.Token);
+            // 仅在宿主注入了远控处理器时于 hello 后同步推送初始授权状态（默认 false），兼容既有控制通道帧序测试。
+            if (context.Control.RemoteInputHandler is not null)
+            {
+                var remoteEnabled = context.Control.IsRemoteInputEnabled;
+                await context.Control.SendRemoteControlStateOnAsync(deviceId, socket, remoteEnabled,
+                    remoteEnabled ? RemoteInputProtocol.ReasonEnabled : RemoteInputProtocol.ReasonDisabled,
+                    cts.Token);
+            }
 
             var buffer = new byte[MaxMessageBytes + 1];
             var length = 0;
@@ -1587,6 +1604,7 @@ public static class ProbeHost
         switch (frame.Type)
         {
             case "ping":
+                context.Control.TryUpdateBatteryStatus(deviceId, frame.BatteryPercent, frame.IsCharging);
                 await context.Control.SendToAsync(deviceId, new { type = "pong", ts = frame.Ts }, cancellationToken);
                 break;
             case "hello":
@@ -1597,6 +1615,7 @@ public static class ProbeHost
                     context.Control.NotifyDevicesChanged();
                 }
 
+                context.Control.TryUpdateBatteryStatus(deviceId, frame.BatteryPercent, frame.IsCharging);
                 break;
             case "clock.sync":
                 if (frame.T1 is { } clientT1)
@@ -1620,6 +1639,47 @@ public static class ProbeHost
 
                 context.Devices.MarkSeen(deviceId, null);
                 break;
+            case RemoteInputProtocol.MessageTypeRemoteInput:
+                await HandleRemoteInputAsync(context.Control, deviceId, payload, cancellationToken);
+                break;
+        }
+    }
+
+    private static async Task HandleRemoteInputAsync(ControlChannelHub control, string deviceId,
+        ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        var handler = control.RemoteInputHandler;
+        if (handler is null || !handler.IsEnabled)
+        {
+            await control.SendRemoteControlStateAsync(deviceId, false, RemoteInputProtocol.ReasonDisabled,
+                cancellationToken);
+            return;
+        }
+
+        if (!RemoteInputProtocol.ParseAndValidate(payload.Span, out var command, out var ignored, out _) ||
+            ignored || command is null)
+        {
+            return;
+        }
+
+        var isSafeRelease = command is { Kind: RemoteInputKind.Click, Button: RemoteMouseButton.LeftUp };
+        if (!isSafeRelease && !control.TryConsumeRemoteInput(deviceId, command.Kind))
+        {
+            return;
+        }
+
+        if (!handler.TryExecute(deviceId, command, out var errorReason))
+        {
+            if (string.Equals(errorReason, RemoteInputProtocol.ReasonDisabled, StringComparison.Ordinal))
+            {
+                await control.SendRemoteControlStateAsync(deviceId, false, RemoteInputProtocol.ReasonDisabled,
+                    cancellationToken);
+            }
+            else if (string.Equals(errorReason, RemoteInputProtocol.ReasonUipiBlocked, StringComparison.Ordinal))
+            {
+                await control.SendRemoteControlStateAsync(deviceId, handler.IsEnabled,
+                    RemoteInputProtocol.ReasonUipiBlocked, cancellationToken);
+            }
         }
     }
 
@@ -2086,7 +2146,7 @@ public static class ProbeHost
     private sealed record AuthWsTicketBody(string? ClientNonce);
     private sealed record MediaThrottleBody(bool? Enabled, long? RateBytesPerSecond);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId,
-        long? T1, string? MessageId, long? Seq);
+        long? T1, string? MessageId, long? Seq, JsonElement? BatteryPercent = null, JsonElement? IsCharging = null);
     private sealed record MessageCreateBody(string? RequestId, string? Kind, string? Title, string? Content,
         long? CreatedAtMs);
 
