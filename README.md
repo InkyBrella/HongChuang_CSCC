@@ -37,7 +37,7 @@
 | **媒体平面** | `WSS` `/v1/media/screen` | 32 字节大端帧头 + H.264 TSVC 码流传输与接收端 `screen.ack` 在途帧拥塞控制 |
 
 ### 已落地的核心系统机制
-- **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
+- **带外双向信任与非对称持有证明**：同时支持**二维码邀请 + 电脑端操作员二次确认**与 **2 分钟人工安全窗口（单窗最多 3 次 `Ns` 硬上限与全路径 3 次异常自动熔断）下的 Commit-Reveal 6 位 SAS 免扫码配对**；手机端优先在 **HUKS 硬件 TEE** 内生成不可导出 ECDSA P-256 密钥对，电脑端全新安装优先使用 **TPM 2.0 PCP** 保护根 CA 私钥；网络全程**零长期明文凭据传输**，每次会话通过绑定服务端公钥指纹的双向随机数挑战换取短期内存令牌与 30 秒单次即焚 `wsTicket`。
 - **信任域隔离会话复用与负责任披露**：Kestrel 强制 **TLS 1.3**；HarmonyOS 端以 `(address, port, pin, caDer)` 完整信任域为键池化 `rcp.Session`，`HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26）真机 WLAN 请求延迟降低 **67.0%**（本机协议栈开销降低 **39.1×**），在项目自身通信路径中彻底规避了系统 `http` 模块跨自定义 CA 连接复用风险（已通过华为安全奖励计划负责任披露并获受理，脱敏编号 **`HWSA26-06201****`**，待厂商确认阶段）。
 - **零冗余 I/O 账本与持久化屏障崩溃快照检验**：
   - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录固定短名 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**（含超长 UTF-8 文件名截断与分块指数退避重试），受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
@@ -53,9 +53,9 @@
 | --- | --- |
 | `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 已升级至 `26.0.0`（API 26）；E1/E6/E9 基准实测机型为 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归机型为 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`）；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
 | `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（TPM 2.0 PCP / DPAPI）、固定叶私钥动态签发续期、孤儿 CNG 密钥启动清扫账本、原子加密状态文件 |
-| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
+| `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢（含 `ControlChannelHub` 内存态电量同步与 `RemoteInputProtocol` 单向安全遥控校验/限流）、写透可恢复上传、持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、无锁反向分享与多对象无压缩打包（`SharePackageBuilder`）、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
-| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
+| `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导、纯 Win32 系统托盘常驻（`SystemTrayService`）、`--minimized` 开机自启（`StartupRegistrationService`）、单向遥控注入（`Win32RemoteInputInjector`）、右键管道 IPC（`ShellSendIpcService`/`ShellContextMenuService`）与独立实时投屏窗口（含分跳指标 HUD） |
 | `windows/HongChuangLink.ShellExt/` | Windows 资源管理器右键菜单 COM 外壳扩展（第 7 个工程，零外部 NuGet 依赖，`EnableComHosting=true`；免管理员 `HKCU` 注册、透明图标、仅当前用户命名管道 / `--shell-send` 冷启动唤醒主实例） |
 | `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
 | `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**102 项展开测试**：原 29 项 + 电量同步 4 项 + 遥控协议校验/限流 60 项 + 无压缩打包分享 9 项，覆盖跨端测试向量、TLS 1.3 握手、免扫码 SAS 500 轮碾压与锁序压力、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
@@ -133,5 +133,5 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 ## 6. 开源许可证
 
 - **源代码**：采用 [Apache License 2.0](LICENSE) 授权。
-- **文档与教学实验资料**（`docs/`、`protocol/` 及各级 `README.md`）：采用 [CC BY-SA 4.0](LICENSE-docs) 授权。
+- **文档与教学实验资料**（`docs/`、`protocol/`、`THIRD-PARTY-NOTICES.md` 及各级 `README.md`）：采用 [CC BY-SA 4.0](LICENSE-docs) 授权。
 - **版权与第三方组件声明**：详见 [NOTICE](NOTICE) 与 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

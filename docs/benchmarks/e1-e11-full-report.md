@@ -8,7 +8,7 @@
 
 | 环境标识 | 硬件与操作系统配置 | 网络与测量通道 | 覆盖实验 |
 | --- | --- | --- | --- |
-| **环境 A**（实体手机 ↔ 物理电脑） | 手机 1：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（兼容 API 24），`arm64-v8a`；手机 2：**HUAWEI Mate 60 Pro**，HarmonyOS `7.0.0`（`7.0.0.111`）；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活与 240fps 慢动作双屏秒表标定）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
+| **环境 A**（实体手机 ↔ 物理电脑） | 手机 1：**HUAWEI nova 14 Ultra（`MRT-AL10`）**，HarmonyOS NEXT API 26（P1/P2/P5 实测时兼容 API 24，当前工程已升级至 API 26），`arm64-v8a`；手机 2：**HUAWEI Mate 60 Pro**，HarmonyOS `7.0.0`（`7.0.0.111`）；电脑：**Windows 11 家庭中文版 `10.0.22631`**，Intel Core i5-12500H（16 逻辑处理器），`.NET 10.0.16` | 同一 WLAN 局域网 TLS 1.3 直连（无代理）与受控对照实验环境 | **E1（真机组）、E6（真机硬编/投屏 HUD/后台保活与 240fps 慢动作双屏秒表标定）、E9（真机 8 步对照矩阵脱敏摘要）、硬件信任根（HUKS / TPM 2.0）** |
 | **环境 B1（Windows 11 物理主机 · 基线批次）** | Windows 11 `10.0.22631` x64，Intel Core i5-12500H（16 逻辑处理器），NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + 协议全兼容 `VirtualPhoneClient` | 本机 TLS 1.3 环回与真实 NVMe 磁盘（**连续重复 5 轮**，报告均值、样本标准差与 P50/P95/P99 分位数） | **E1（5 轮方差组）、E2、E3、E5、E7、E10** |
 | **环境 B2（Windows 11 物理主机 · 方法学重构批次）** | Windows 11 `10.0.26300` x64，32 逻辑处理器，NVMe SSD，`.NET 10.0.16`，真实 Kestrel TLS 1.3 宿主 + `LoopbackBottleneckProxy` + 独立子进程强杀 | 本机 TLS 1.3 环回、独立全双工 TCP 瓶颈代理与 OS `Process.Kill` 子进程终止（**连续重复 5 轮**） | **E4（动态校验计数）、E8（独立 TCP 瓶颈四组消融）、E11（真实子进程强杀恢复）** |
 
