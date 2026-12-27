@@ -1,6 +1,6 @@
-# Windows → HarmonyOS 单文件反向分享契约
+# Windows → HarmonyOS 反向文件与打包分享契约
 
-本规范定义电脑向已配对鸿蒙手机显式分享单个文件的发现、逐块摘要下发、服务端无锁并发读取，以及手机端基于鸿蒙公共下载目录直写与同目录原子重命名的零冗余接收流程。实现位于 `windows/HongChuangLink.Host/ShareStore.cs` 与 `harmonyos/entry/src/main/ets/download/`。
+本规范定义电脑向已配对鸿蒙手机显式分享单个文件（零拷贝直通）或多文件/文件夹（无压缩流式 ZIP 打包）的发现、逐块摘要下发、服务端无锁并发读取、临时包生命周期清理，以及手机端基于鸿蒙公共下载目录直写与同目录原子重命名的零冗余接收流程。实现位于 `windows/HongChuangLink.Host/ShareStore.cs`、`windows/HongChuangLink.Host/SharePackageBuilder.cs` 与 `harmonyos/entry/src/main/ets/download/`。
 
 ---
 
@@ -57,6 +57,22 @@
    - 每 4 块及尾块执行 `fileIo.fsync` 后更新下载草稿偏移。
 3. **同目录原子重命名**：全部分块写完并核对流式整体 SHA-256 与最终文件大小一致后，执行 `fileIo.fsync`、关闭文件描述符，在同一文件系统目录内调用 **`fileIo.rename`** 原子重命名为最终文件名（若同名文件已存在则自动分配 ` (1)`..` (999)` 不冲突名称）。
    - **I/O 收益（正常路径，以 1 GiB 为例）**：磁盘写入量 **1 GiB**（减半），额外校验读取量 **0 GiB**（省去 3 GiB 重读），峰值空间占用 **1 GiB**，且用户在公共下载目录中看到的永远是“不存在”或“100% 校验完整的最终文件”。
+
+---
+
+## 4. 多文件与文件夹无压缩打包分享契约（`SharePackageBuilder`）
+
+为在不破坏既有 `/v1/offers/*` 分块下载线级协议的前提下支持多文件、文件夹及混合选择发送，服务端按以下规则将多对象输入归并为受控临时 ZIP 包：
+
+1. **单文件零拷贝直通**：当输入仅包含单个普通文件（非目录、非 `ReparsePoint`/符号链接）时，`SharePackageBuilder.IsSingleRegularFile` 判定通过并直接由 `ShareStore` 发布源文件，不产生任何临时副本。
+2. **无压缩流式打包**：多文件、文件夹或混合选择通过 `ZipArchive` 以 **`CompressionLevel.NoCompression`** 流式写入 `%TEMP%\HongChuangLink\OutgoingShares` 受控私有临时目录（使用 `ArrayPool<byte>.Shared` 租用 **`1 MiB`** 池化缓冲），最大化局域网打包速度并减少 CPU 占用；总源大小上限复用 `ShareStore.MaxFileSize`（**`8 GiB`**）。
+3. **条目路径安全过滤与去重**：
+   - 严格跳过任何 `FileAttributes.ReparsePoint` 目录/文件及符号链接（防止目录逃逸与循环引用）；
+   - 所有 ZIP 条目名称统一为正斜杠相对路径，严格拒绝 `..` 路径穿越段、盘符与绝对路径，拦截或净化非法字符与 Windows DOS 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`）；
+   - 同级重名条目自动追加 ` (1)`、` (2)` 等后缀去重；打包中途取消或遇到磁盘已满等异常时立即删除半成品临时文件。
+4. **引用计数延迟清理与孤儿包回收**：
+   - `SharePackageBuilder` 通过并发引用计数表 `ActivePackageRefCounts` 跟踪活跃分享对临时 ZIP 的持有关系，仅在引用计数归零后安全删除，避免手机端尚未下载完成即被新分享提前删包；
+   - 宿主启动时调用 `CleanupOrphanPackages` 自动清理超过 **24 小时**（`DefaultOrphanMaxAge`）且无活跃引用的历史孤儿临时包。
 
 ---
 

@@ -126,8 +126,8 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 
 | 方向 | 帧负载示例 | 语义说明 |
 | --- | --- | --- |
-| 客户端 → 服务端 | `{"type":"hello","deviceName":"...","clientInstanceId":"..."}` | 同步手机显示名称与首次实例绑定 |
-| 客户端 → 服务端 | `{"type":"ping","ts":1733800000000}` | 应用层心跳探测 |
+| 客户端 → 服务端 | `{"type":"hello","deviceName":"...","clientInstanceId":"...","batteryPercent":82,"isCharging":true}` | 同步手机显示名称与首次实例绑定；可选内联电量与充电状态 |
+| 客户端 → 服务端 | `{"type":"ping","ts":1733800000000,"batteryPercent":82,"isCharging":false}` | 应用层心跳探测；可选内联电量与充电状态 |
 | 服务端 → 客户端 | `{"type":"pong","ts":1733800000000}` | 心跳回显 |
 | 客户端 → 服务端 | `{"type":"clock.sync","t1":1765623360123456}` | 四时间戳时钟同步探测（`t1` 为客户端发送时刻 Unix 微秒时间戳） |
 | 服务端 → 客户端 | `{"type":"clock.sync.ack","t1":1765623360123456,"t2":1765623362016100,"t3":1765623362016145}` | 时钟同步回显（`t2`、`t3` 分别为服务端收到与回发时刻 Unix 微秒时间戳） |
@@ -137,6 +137,15 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 | 服务端 → 客户端 | `{"type":"preferences","autoScanEnabled":true,"autoConnectMode":"defaultOnly"}` | 同步三级自动连接策略（`never` \| `defaultOnly` \| `allPaired`） |
 | 服务端 → 客户端 | `{"type":"disconnect","deviceId":"..."}` | 手动断开控制连接，**保留配对关系**并置手动断开标志抑制自动重连 |
 | 服务端 → 客户端 | `{"type":"revoked","deviceId":"..."}` | 配对已被撤销，关闭连接并在客户端置 `needsRepairing = true` |
+| 服务端 → 客户端 | `{"type":"remote_control_state","enabled":false,"reason":"disabled"}` | 通知手机端当前单向遥控授权状态（仅服务端注入 `IRemoteInputHandler` 后发送，详见 §3.5） |
+| 客户端 → 服务端 | `{"type":"remote_input","kind":"move","dx":12,"dy":-6}` | 经授权的单向无线触控板与 PPT/媒体遥控指令（严格白名单与限流，详见 §3.5） |
+
+**手机电量与充电状态内联同步（纯内存态）**：
+- HarmonyOS 端通过 `@kit.BasicServicesKit` 的 `batteryInfo` 读取 `batterySOC` 与 `chargingStatus`，在 `hello` 与 `ping` 帧中按需携带可选字段 `batteryPercent`（`0..100` 整数）与 `isCharging`（`boolean`）；缺失或越界时服务端安全忽略，不影响既有握手与心跳。
+- Windows 服务端 `ControlChannelHub` 仅在内存中保存各在线设备的最新电量快照，**不落盘写入设备账本**；设备断连、连接替换或授权撤销时立即清除对应条目。
+
+**验签前下行控制帧暂存回放**：
+- 服务端在推送 `hello` 后可能紧随下发 `remote_control_state` 等状态帧。HarmonyOS 端维护每连接有界缓冲队列 `pendingFramesBeforeAuth`（上限 `32` 帧），在 `serverProof` 钉扎验签完成前按序暂存非 `hello` 下行帧，验签通过后再依次回放，避免重连瞬间的状态帧丢失。
 
 **四时间戳微秒级时钟偏移估计（供跨端事件对齐与阶段 P4 媒体分跳延迟标定）**：
 - 客户端在控制通道认证后立即发起一次并以 **5 秒**间隔采样发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（使用单调运行时间计算 RTT，攒满 **8 个有效样本**收敛后自动降频至 **60 秒**低功耗巡检）。
@@ -182,6 +191,39 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 - **截断检测与服务端重启纪元自愈**：
   - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并按字节预算分页返回留存窗口事件。
   - 当服务端进程重启时，新实例生成全新的 `serverEpoch`，并在启动阶段自动扫描持久化 `MessageStore` 中所有 `deliveredToPeer == false` 的离线 `pc_to_phone` 消息重新挂入对应设备的事件队列；客户端在收到 `hello.serverEpoch` 或 `/v1/events` 的 `serverEpoch` 变化时，**无论新序列号高低均立即将本地游标归零并清空旧纪元事件 ID 表**，循环跟随 `hasMore == true`（最多 32 页）从 `after=0` 完整补拉未送达事件。若某次补拉因网络闪断中途失败，客户端将把该设备标记为缺口未补齐状态，禁止后续实时控制帧将 `last-seq` 越过未补齐缺口推进，并在下次可达时重试补拉，避免中间消息被静默跳过。
+
+
+### 3.5 无线触控板与 PPT/媒体单向安全遥控契约
+
+为在不新增监听端口、不额外开放防火墙规则且不提权的前提下支持课堂演示与办公遥控，本协议在既有已认证 `WSS /v1/control` 通道内复用双向 JSON 帧实现**手机 → 电脑单向安全遥控**（不提供电脑反向控制手机，也不支持任意键码、文本输入或宏命令）。
+
+#### 3.5.1 授权状态通知（下行 `remote_control_state`）
+- 帧格式：`{"type":"remote_control_state","enabled":true,"reason":"enabled"}`（`reason` 为可选字段）。
+- `reason` 枚举白名单：`"enabled"` | `"disabled"` | `"uipi_blocked"` | `"disconnected"` | `"revoked"`。
+- **向后兼容约束**：仅当宿主注入 `IRemoteInputHandler` 实现后才在握手完成、开关切换、拦截、断连或撤销时发送 `remote_control_state`，未启用遥控能力的宿主或测试替身行为保持不变。
+
+#### 3.5.2 输入指令严格 Schema 与白名单（上行 `remote_input`）
+- 服务端 `RemoteInputProtocol.ParseAndValidate` 对载荷执行严格解析：**`MaxDepth = 4`**，拒绝未知字段、重复属性名与非有限浮点数（`NaN`、`Infinity`）。
+- 允许的四类 `kind` 及其唯一合法字段如下：
+
+| `kind` | 必选字段与值域约束 | 语义说明 |
+| --- | --- | --- |
+| `"move"` | `dx`, `dy` ∈ `[-320, 320]`（有限数值） | 相对光标位移（供触控板移动与按住拖拽） |
+| `"scroll"` | `dy` ∈ `[-600, 600]`（有限数值） | 垂直滚轮偏移 |
+| `"click"` | `button` ∈ `left` \| `right` \| `double_left` \| `left_down` \| `left_up`（共 **5** 项） | 鼠标点击及拖拽按下/抬起配对操作 |
+| `"key"` | `action` ∈ `ppt_prev` \| `ppt_next` \| `ppt_start` \| `ppt_exit` \| `ppt_black` \| `media_play_pause` \| `media_prev` \| `media_next` \| `vol_up` \| `vol_down` \| `vol_mute`（共 **11** 项） | PPT 演示与媒体音量安全动作白名单（严禁任意 VK/扫描码与文本宏） |
+
+#### 3.5.3 单调滑动窗口限流与安全豁免
+- 服务端 `RemoteInputRateLimiter` 按设备与指令类别执行基于单调时钟的 1 秒滑动窗口限流：
+  - `move`：上限 **`120` 次/秒**
+  - `scroll`：上限 **`60` 次/秒**
+  - `click` / `key`：上限 **`20` 次/秒**
+- **防卡键安全豁免**：`kind = "click"` 且 `button = "left_up"` 的释放指令豁免限流，防止高频操作后抬起事件被丢弃导致鼠标左键持续卡死在按下态。
+
+#### 3.5.4 执行侧安全边界与急停清理
+- Windows 桌面端 `Win32RemoteInputInjector` **默认关闭**，通过 `user32.dll` `SendInput` 注入经白名单校验的输入事件。
+- **严格遵守 Windows UIPI**：当前景焦点为更高完整性级别（管理员/提权）窗口且 `SendInput` 被拦截时，服务端立即下发 `remote_control_state(enabled=false, reason="uipi_blocked")`，绝不请求提权或尝试绕过系统完整性隔离。
+- 无论通过开关关闭、通道断连、连接替换、设备撤销还是界面「一键急停」停止遥控，服务端均自动调用 `ReleaseHeldInputs()` 释放任何尚处于按下状态的输入。
 
 ---
 
