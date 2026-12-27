@@ -8,7 +8,7 @@
 > 
 > **参赛团队**：中国海洋大学 · 星布谷地队（队伍 ID：`T2026104239913926`）
 > 
-> **题目内容与核心目标**：围绕非同源异构操作系统（HarmonyOS NEXT 手机 ↔ 任意品牌 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套**全栈开源、协议自足、信任可验证、持久化屏障崩溃快照可检验、实时投屏尾延迟可度量**的跨系统互联应用及配套高校操作系统教学实验平台。
+> **题目内容与核心目标**：围绕非同源异构操作系统（HarmonyOS NEXT 手机 ↔ 任意品牌 Windows 11 电脑）的纯局域网直连协同问题，在不依赖云端中转、厂商账号与开发者调试模式的前提下，设计并实现一套全栈开源、协议自足、信任可验证、持久化屏障崩溃快照可检验、实时投屏尾延迟可度量的跨系统互联应用及配套高校操作系统教学实验平台。
 > 
 > **系统设计文档入口**：👉 **[《鸿窗互联系统架构与详细设计文档》（docs/design-document.md）](docs/design-document.md)**
 > 
@@ -24,15 +24,15 @@
 
 | 架构层次 | HarmonyOS NEXT（ArkTS + C++17 NAPI） | Windows 11（.NET 10 + WinUI 3） |
 | --- | --- | --- |
-| **界面与系统接入** | ArkUI `Navigation`、`ScanKit`、`PasteButton` 安全控件、系统分享 `sendData`、`DOWNLOAD` 直写选择器 | WinUI 3 主窗与独立投屏窗、非跳动浮层通知、端口冲突一键自愈、NTFS `Zone.Identifier`、公用网络风险检测 |
-| **业务与流控引擎** | 采样续传上传、直写 `.part` 原子下载、幂等文本队列、`Surface` 直通 TSVC 硬编 | 锁外流式上传存储、无锁并发反向分享存储、流式 MF + SSE2 解码呈现 |
+| **界面与系统接入** | ArkUI `Navigation` + API 26 光感玻璃材质与悬浮胶囊底栏、`ScanKit`、`PasteButton`、系统多文件分享（`maxFileSupported: 50`）、`cameraPicker` 拍照直传、4 项 Shortcuts、2×2 FormKit 万能卡片、`HapticsService` 触感 | WinUI 3 主窗与独立投屏窗、资源管理器右键扩展 `HongChuangLink.ShellExt`（`HKCU` 免管理员）、纯 Win32 系统托盘与开机自启、NTFS `Zone.Identifier`、公用网络风险检测 |
+| **业务与流控引擎** | 采样续传与串行多文件接力队列、直写 `.part` 原子下载、幂等文本队列、`batteryInfo` 电量同步、`RemoteControlView` 单向遥控、`Surface` 直通 TSVC 硬编 | 锁外流式上传存储、`SharePackageBuilder` 无压缩 ZIP 打包 + 无锁并发反向分享、UIPI 合规 `Win32RemoteInputInjector`、流式 MF + SSE2 解码呈现 |
 | **信任与会话隔离** | HUKS P-256 硬件挑战签名、Asset `FIRST_UNLOCKED`、信任域隔离 `rcp.Session` 会话池 | TPM 2.0 / DPAPI 持久根 CA、固定叶私钥续期、孤儿 CNG 账本启动清扫 |
 | **生命周期与宿主** | 前后台挂起治理、统一多模式长时任务 | Kestrel TLS 1.3 宿主、跨平面令牌桶限流 |
 | **横切可观测与验证** | 跨端固定密码学测试向量、投屏分跳实时指标与毫秒级电子秒表 | E1–E11 自动化基准与度量探针、受 ALICE 启发的 4 模式持久化屏障快照检验（106 份快照 0 违例） |
 
 | 传输承载平面（同一局域网 · 强制 TLS 1.3） | 协议与核心端点 | 物理分流职责 |
 | --- | --- | --- |
-| **控制平面** | `WSS` `/v1/control`（辅以 UDP `45876` 子网发现） | 双向挑战绑定握手、设备在线感知、投屏会话协调与离线事件纪元通知 |
+| **控制平面** | `WSS` `/v1/control`（辅以 UDP `45876` 子网发现） | 双向挑战绑定握手、设备在线感知与电量同步、授权单向安全遥控、投屏会话协调与离线事件纪元通知 |
 | **数据平面** | `HTTPS` `/v1/uploads` · `/v1/offers` · `/v1/messages` · `/v1/events` | 可恢复分块上传、无锁并发反向分享与幂等消息同步，隔离大块数据流以消除跨面队头阻塞 |
 | **媒体平面** | `WSS` `/v1/media/screen` | 32 字节大端帧头 + H.264 TSVC 码流传输与接收端 `screen.ack` 在途帧拥塞控制 |
 
@@ -43,7 +43,7 @@
   - **HarmonyOS 下载端**：基于 `DocumentPickerMode.DOWNLOAD` 直写专属下载目录同目录固定短名 `.part` 文件，单遍内存同步完成逐块与全文件 SHA-256 校验后**同目录原子 `rename`**（含超长 UTF-8 文件名截断与分块指数退避重试），受控读写账本验证全新下载物理磁盘读写从传统沙箱方案（`2.0× 写 + 2.0~3.0× 读`）降至 **`1.0× 写 + 0.0× 额外读`**（断点续传按需回读一次已落盘前缀）。
   - **Windows 接收与分享端**：`UploadStore` 在全局锁外接收网络流与重建大文件前缀哈希，默认每 `8 MiB` 检查点执行“先刷数据盘 `Flush(true)`、后写透原子替换 `meta.json`”屏障，在外部装饰器的 4 类典型屏障重排/4 KiB 撕裂快照检验（`2.01 MiB` 样本，共计 **106 份代表性快照**）中 **0 违例**（3/3 类持久化反模式均被检出，注：`interval=8` 下未跨 8 块边界）；`ShareStore` 基于引用计数 `SafeFileHandle` 与 `RandomAccess.ReadAsync` 实现无锁并发读取（4 路并发聚合吞吐达 **`2.99 GiB/s`**，即 **`3057.9 MiB/s`**）。
 - **低延迟无声投屏与接收端 ACK 窗口 + TSVC 协同流控**：C++17 NAPI 实现 `AVScreenCapture → OHNativeWindow Surface → AVCodec H.264` 硬件 TSVC 分层编码与桌面端横竖屏黑边裁切剥离；在 `2 Mbps` 独立 TCP 瓶颈代理四组消融实验中，无流控基线（P95 `2208.4 ms`）、单纯队列丢帧（P95 `2213.2 ms`）或纯 ACK 窗口不减载（P95 `2209.9 ms`，在途锁在 `4`）均无法消除尾延迟；唯有 **ACK 窗口（`W = 4`）+ TSVC L1 非参考层主动减载（占全部 90 帧的 `41.1%`，即 45 帧 L1 增强层中的 `37` 帧 / `82.2%`，有效帧率 `17.7 fps`，L0 参考链完整）** 协同，方将 P95 确认延迟压降至 **`189.3 ms`**（**削减 91.4%**），配合跨平面令牌桶 `TransferTrafficLimiter` 实现投屏期间数据面 `76.2 Mbps` 精准速率整形。
-- **剪贴板前台确认协同、局域网发现加固与 Windows 一键安装发版（自 `v0.1.0-beta.1` 起，当前 [Releases](https://github.com/InkyBrella/HongChuang_CSCC/releases) 最新 `v0.1.0-beta.2`）**：双端剪贴板自动协同开关均默认关闭；鸿蒙端检测到剪贴板变化后仅弹出底部 5 秒确认弹窗（点击 `PasteButton` 后才读取并过滤疑似验证码/凭据，本机剪贴板设为 `LOCALDEVICE` 禁跨设备同步），Windows 端同步限制 `IsRoamable = false` / `IsAllowedInHistory = false`；HarmonyOS 端局域网发现（UDP `45876`）已加固单飞锁、代际校验与退后台释放重建（`9b60780`；注：`v0.1.0-beta.2` 预编译发行包基线不含该笔及后续双端更新，后续增量另含 Windows 端双向传输进度条、取消 10 秒倒计时、近期文件快捷卡与外观主题同步等）；提供 `windows/scripts/package-release.ps1` 自包含打包脚本、Inno Setup 安装器（`windows/installer/HongChuangLink.iss`，限定 TCP `8443-8460` 与 UDP `45876` 入站防火墙规则）及最小权限 GitHub Actions 草稿发版工作流。
+- **剪贴板前台确认协同、单向安全遥控与跨端系统集成（源码默认发行版 `0.1.0-beta.4`，当前公开 [Releases](https://github.com/InkyBrella/HongChuang_CSCC/releases) 历史包见 `v0.1.0-beta.2`）**：双端剪贴板自动协同默认关闭（鸿蒙端 `PasteButton` 前台确认 + `LOCALDEVICE` 禁漫游，Windows 禁漫游/历史）；复用 `WSS /v1/control` 支持内联电量同步与默认关闭的单向无线触控板/PPT 翻页遥控（白名单、滑动窗口限流、`left_up` 豁免与 UIPI 合规拦截）；支持多文件/文件夹无压缩 ZIP 流式打包（`SharePackageBuilder`）、Windows 免管理员 `HKCU` 右键扩展（`HongChuangLink.ShellExt` + 仅当前用户命名管道）、纯 Win32 托盘常驻与 `--minimized` 开机自启；HarmonyOS 端升级至 **API 26** 并接入光感玻璃沉浸材质、系统多文件分享（最多 50 个）、`cameraPicker` 免权限拍照直传、4 项快捷方式、2×2 万能服务卡片与线性马达触感。提供 `package-release.ps1` 自包含打包脚本与 Inno Setup 安装器。
 
 ---
 
@@ -51,13 +51,14 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 为 `6.1.1(24)`；E1/E6/E9 基准实测机型为 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归机型为 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`）；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
+| `harmonyos/` | HarmonyOS NEXT 原生客户端工程（ArkTS + C++17 NAPI / Stage 模型，工程 `targetSdkVersion` / `compatibleSdkVersion` 已升级至 `26.0.0`（API 26）；E1/E6/E9 基准实测机型为 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归机型为 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`）；为匹配本地真机调试签名 `.p7b` Profile 固定绑定，保留开发包名 `com.example.hongchuanglink`） |
 | `windows/HongChuangLink.Core/` | 跨平台核心库：持久根 CA（TPM 2.0 PCP / DPAPI）、固定叶私钥动态签发续期、孤儿 CNG 密钥启动清扫账本、原子加密状态文件 |
 | `windows/HongChuangLink.Host/` | Kestrel TLS 1.3 服务端宿主：配对与挑战认证、反向锁序安全的设备信任表、UDP 子网发现、WSS 控制与媒体中枢、写透可恢复上传、持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、无锁反向分享、事件纪元 `serverEpoch` 分页与跨平面令牌桶 |
 | `windows/HongChuangLink.Media/` | 流式 Windows Media Foundation H.264 低延迟解码器、32 字节大端媒体帧头与 SSE2 SIMD `NV12→BGRA` 转换模块 |
 | `windows/HongChuangLink.App/` | Windows 11 WinUI 3（Windows App SDK 1.8）单实例桌面应用、启动异常自愈引导与独立实时投屏窗口（含分跳指标 HUD） |
+| `windows/HongChuangLink.ShellExt/` | Windows 资源管理器右键菜单 COM 外壳扩展（第 7 个工程，零外部 NuGet 依赖，`EnableComHosting=true`；免管理员 `HKCU` 注册、透明图标、仅当前用户命名管道 / `--shell-send` 冷启动唤醒主实例） |
 | `windows/HongChuangLink.Probe/` | 命令行诊断探针、E1–E11 自动化多轮基准套件（`--run-benchmarks`）及协议全兼容的 G7 虚拟手机第二独立参考客户端 |
-| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**29 项独立测试**，覆盖跨端固定测试向量、真实 TLS 1.3 握手、免扫码 SAS 500 轮混合碾压攻击与锁序压力、宿主韧性回滚、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
+| `windows/HongChuangLink.Tests/` | 标准 **`xUnit`** 自动化测试套件（**102 项展开测试**：原 29 项 + 电量同步 4 项 + 遥控协议校验/限流 60 项 + 无压缩打包分享 9 项，覆盖跨端测试向量、TLS 1.3 握手、免扫码 SAS 500 轮碾压与锁序压力、崩溃快照检验、流式硬编解码与独立 TCP 瓶颈代理因果验证） |
 | `windows/scripts/` · `windows/installer/` | 自包含发布打包脚本（`package-release.ps1`）与 Inno Setup 6 安装器脚本（`HongChuangLink.iss`，含防火墙限定放行与卸载数据清理提示） |
 | `.github/workflows/` · `.gitlab-ci.yml` | GitHub Actions Linux + Windows 双平台 CI（含 UTF-8 BOM 门禁）、Windows 最小权限草稿发版流水线及 GitLab CI 配置 |
 | `protocol/` | 跨操作系统线级通信协议规范分册与跨端共享密码学测试向量（`protocol/test-vectors/auth-and-sas-v1.json`） |
@@ -76,7 +77,7 @@
 # 1. 全解决方案 Release 零警告构建（0 warnings, 0 errors）
 dotnet build windows/HongChuangLink.slnx -c Release -warnaserror
 
-# 2. 运行全套 29 项标准 xUnit 集成与跨端测试向量套件
+# 2. 运行全套 102 项标准 xUnit 集成与跨端测试向量套件
 dotnet test windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj -c Release --no-build --logger "console;verbosity=normal"
 
 # 3. 一键复现 5 轮 E1–E11 性能、崩溃快照检验与 2 Mbps 弱网流控基准
@@ -88,7 +89,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 
 ### 3.2 HarmonyOS 端（DevEco Studio / Hvigor）
 
-环境要求：DevEco Studio（工程配置 `targetSdkVersion` 与 `compatibleSdkVersion` 均为 `6.1.1(24)`；E1/E6/E9 基准实测于 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归于 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`））。
+环境要求：DevEco Studio（工程配置 `targetSdkVersion` 与 `compatibleSdkVersion` 均为 `26.0.0`（API 26）；E1/E6/E9 基准实测于 `HUAWEI nova 14 Ultra`（`MRT-AL10`，API 26），视频演示与回归于 `HUAWEI Mate 60 Pro`（HarmonyOS `7.0.0`））。
 
 1. **命令行无签名完整编译校验**（执行 CMake/Ninja C++17 原生编译、全量 ArkTS 类型检查与 HAP 打包）：
    ```powershell
@@ -116,7 +117,7 @@ dotnet run --project windows/HongChuangLink.App/HongChuangLink.App.csproj -c Rel
 - [带外设备配对与非对称挑战认证契约](protocol/pairing-and-auth.md)
 - [局域网发现与生命周期控制通道契约](protocol/discovery-and-control.md)
 - [HarmonyOS → Windows 可恢复分块上传契约](protocol/resumable-upload.md)
-- [Windows → HarmonyOS 单文件反向分享契约](protocol/reverse-transfer.md)
+- [Windows → HarmonyOS 单文件直通与多文件/文件夹无压缩打包分享契约](protocol/reverse-transfer.md)
 - [双向幂等文本与链接消息契约](protocol/messages.md)
 - [低延迟无声屏幕投射与在途帧拥塞控制契约](protocol/media.md)
 
