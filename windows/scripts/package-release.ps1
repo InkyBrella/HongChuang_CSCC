@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.1.0-beta.2",
+    [string]$Version = "0.1.0-beta.4",
     [string]$OutputRoot = "",
     [switch]$SkipTests,
     [switch]$RequireInstaller
@@ -85,7 +85,7 @@ if ($LASTEXITCODE -ne 0) {
 Get-ChildItem -Path $publishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue |
     Remove-Item -Force
 
-foreach ($requiredFile in @("HongChuangLink.App.exe", "coreclr.dll", "Microsoft.ui.xaml.dll")) {
+foreach ($requiredFile in @("HongChuangLink.App.exe", "coreclr.dll", "Microsoft.ui.xaml.dll", "ShellExt\HongChuangLink.ShellExt.comhost.dll")) {
     $candidate = Join-Path $publishDir $requiredFile
     if (-not (Test-Path $candidate)) {
         throw "Self-contained verification failed: missing '$requiredFile' in publish output."
