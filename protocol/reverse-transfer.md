@@ -65,13 +65,13 @@
 为在不破坏既有 `/v1/offers/*` 分块下载线级协议的前提下支持多文件、文件夹及混合选择发送，服务端按以下规则将多对象输入归并为受控临时 ZIP 包：
 
 1. **单文件零拷贝直通**：当输入仅包含单个普通文件（非目录、非 `ReparsePoint`/符号链接）时，`SharePackageBuilder.IsSingleRegularFile` 判定通过并直接由 `ShareStore` 发布源文件，不产生任何临时副本。
-2. **无压缩流式打包**：多文件、文件夹或混合选择通过 `ZipArchive` 以 **`CompressionLevel.NoCompression`** 流式写入 `%TEMP%\HongChuangLink\OutgoingShares` 受控私有临时目录（使用 `ArrayPool<byte>.Shared` 租用 **`1 MiB`** 池化缓冲），最大化局域网打包速度并减少 CPU 占用；总源大小上限复用 `ShareStore.MaxFileSize`（**`8 GiB`**）。
+2. **无压缩流式打包**：多文件、文件夹或混合选择通过 `ZipArchive` 以 **`CompressionLevel.NoCompression`** 流式写入 `%TEMP%\HongChuangLink\OutgoingShares` 受控私有临时目录（使用 `ArrayPool<byte>.Shared` 租用 **`1 MiB`** 池化缓冲），最大化局域网打包速度并减少 CPU 占用；总源大小与最终生成的 `.zip` 体积上限均复用 `ShareStore.MaxFileSize`（**`8 GiB`**）。
 3. **条目路径安全过滤与去重**：
    - 严格跳过任何 `FileAttributes.ReparsePoint` 目录/文件及符号链接（防止目录逃逸与循环引用）；
-   - 所有 ZIP 条目名称统一为正斜杠相对路径，严格拒绝 `..` 路径穿越段、盘符与绝对路径，拦截或净化非法字符与 Windows DOS 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`）；
+   - 所有 ZIP 条目名称统一为正斜杠相对路径，严格拒绝 `..` 路径穿越段、盘符与绝对路径，拦截或净化非法字符与控制符；外层生成的 `.zip` 文件名另行校验并净化 Windows DOS 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`）；
    - 同级重名条目自动追加 ` (1)`、` (2)` 等后缀去重；打包中途取消或遇到磁盘已满等异常时立即删除半成品临时文件。
 4. **引用计数延迟清理与孤儿包回收**：
-   - `SharePackageBuilder` 通过并发引用计数表 `ActivePackageRefCounts` 跟踪活跃分享对临时 ZIP 的持有关系，仅在引用计数归零后安全删除，避免手机端尚未下载完成即被新分享提前删包；
+   - `ShareStore` 内部通过活跃分享条目 `ShareEntry` 的读者租约计数（`_readers`）与退役标记（`_retired`）实现延迟删包，确保正在下载中的临时 ZIP 在全部读者退出前不会被提前删除；同时在 `SharePackageBuilder.ActivePackageRefCounts` 登记持有关系，防止孤儿包清扫误删活跃临时包；
    - 宿主启动时调用 `CleanupOrphanPackages` 自动清理超过 **24 小时**（`DefaultOrphanMaxAge`）且无活跃引用的历史孤儿临时包。
 
 ---

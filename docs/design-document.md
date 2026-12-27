@@ -47,7 +47,7 @@
 | **LocalSend** | `CVE-2025-27142` | High (CVSS 8.8) | NVD | 上传接口缺少文件名路径净化（≤ 1.16.1），配合 Quick Save 可零交互任意写盘甚至触发 RCE | `UploadStore.IsSafeFileName` 拦截分隔符/控制符/DOS 保留名 + 专属 `inbox/` 落盘 + `:Zone.Identifier` 标记 |
 | **LocalSend** | `CVE-2026-25154` | Medium (CVSS 6.1) | NVD / OpenCVE | Web 共享页面未对文件名转义（≤ 1.17.0），可触发存储型 XSS | 纯原生 ArkUI / WinUI 3 渲染，无 Web 共享页面与未转义 HTML 拼接 |
 | **KDE Connect** | `CVE-2025-66270` | Medium (CVSS 4.7) | NVD / KDE 公告 | Protocol v8 双包握手未校验前后 `deviceId` 一致性（桌面端 < 25.12 / Android < 1.34.4）导致身份认证绕过 | 双向 P-256 挑战转录原文显式绑定 `deviceId`、`Nc`、`Ns` 与 `serverPin`，无跨包身份掉包裂隙 |
-| **KDE Connect** | `CVE-2025-32898` | Medium (CVSS 4.7) | NVD / KDE 公告 | 8 字符静态配对核验码熵不足（桌面端 < 25.04 / Android < 1.33.0），邻近网络攻击者可暴力碰撞建立未授权信任 | 2 分钟人工限时窗口 + Commit-Reveal 6 位 SAS + 单窗最多 3 次 $N_s$ 硬上限与全路径 3 次异常自动熔断（单窗概率 $\le 3 \times 10^{-6}$） |
+| **KDE Connect** | `CVE-2025-32898` | Medium (CVSS 4.7) | NVD / KDE 公告 | 8 字符静态配对核验码熵不足（桌面端 < 25.04 / Android < 1.33.0），邻近网络攻击者可暴力碰撞建立未授权信任 | 2 分钟人工限时窗口 + Commit-Reveal 6 位 SAS + 单窗最多 3 次 `Ns` 硬上限与全路径 3 次异常自动熔断（单窗概率 ≤ 3 × 10⁻⁶） |
 | **KDE Connect** | `CVE-2025-32899` | Medium (CVSS 4.3) | NVD / KDE 公告 | Android 客户端（< 1.33.0）收到局域网未认证 UDP 广播即可强制解除合法已配对设备的信任关系 | 协议**彻底废除未认证 `hcl_bye` 离线/解绑报文**，设备撤销仅允许经认证控制通道或本地操作触发 |
 | **KDE Connect** | `CVE-2025-32900` / `32901` | Medium (CVSS 4.3) | NVD / KDE 公告 | 未认证 UDP 广播可篡改展示设备名（32900）/ Android 客户端（< 1.33.0）未校验设备 ID 引发崩溃 DoS（32901） | 发现表硬上限 32 条 + 单源 IP 配额 + 严格字段边界校验，绝不覆写已配对信任态 |
 | **KDE Connect** | `CVE-2026-111426` / `111431` | Major | KDE 安全公告（2026-10-30，[kde.org/info/security](https://kde.org/info/security/)） | 畸形报文触发 D-Bus 信号泛洪拖垮桌面（111426，桌面端 < 26.08.3）/ 畸形报文引发资源耗尽或崩溃 DoS（111431，**仅 Android 客户端** < 1.37.0） | 控制通道帧 4 KiB / 媒体信令帧 16 KiB / 文本 64 KiB / 媒体帧 4 MiB 硬上限 + 严格扁平 JSON 解析与单 IP 挑战限流 |
@@ -97,9 +97,9 @@ flowchart TB
         UI_W --> ENG_W --> SEC_W --> HOST_W
     end
 
-    LIFE_H <==>|"控制平面: WSS /v1/control (含电量与单向遥控) + UDP 45876"| HOST_W
-    SEC_H <==>|"数据平面: HTTPS /v1/uploads /v1/offers /v1/messages /v1/events"| HOST_W
-    ENG_H ===>|"媒体平面: WSS /v1/media/screen (32B 帧头 + H.264 TSVC / screen.ack)"| HOST_W
+    LIFE_H <-->|"控制平面: WSS /v1/control (含电量与单向遥控) + UDP 45876"| HOST_W
+    SEC_H <-->|"数据平面: HTTPS /v1/uploads /v1/offers /v1/messages /v1/events"| HOST_W
+    ENG_H ==>|"媒体平面: WSS /v1/media/screen (32B 帧头 + H.264 TSVC / screen.ack)"| HOST_W
 ```
 
 ### 3.2 双端线程模型与关键锁序不变式
@@ -148,7 +148,7 @@ stateDiagram-v2
 | **T — 数据篡改（Tampering）** | ① 局域网链路层篡改传输字节；<br/>② 反向分享期间本地源文件被意外或恶意改写导致手机拼出脏文件 | ① 全平面强制 **TLS 1.3**（AEAD 加密认证），拒绝 TLS 1.2 及明文回退；<br/>② 上传携带单块 `X-Chunk-Sha256`（不匹配返回 `422` 且偏移零前移）+ 整文件流式 SHA-256 落盘复核；反向分享预计算全块哈希清单，文件大小或最后修改时间一旦变动立即退役句柄返回 `410 offer_gone` |
 | **R — 抵赖（Repudiation）** | 未经授权的配对尝试、设备撤销或异常爆破发生后缺乏本地可核查状态记录 | 电脑端对每次扫码审批（含请求设备名与远端 IP）、免扫码 SAS 审批、配对窗口异常熔断原因及设备授权撤销均在界面状态通知与持久化设备信任账本（`pairedAtUtc`、`lastSeenUtc`、`lastKnownIp`、`keyTier`）中留存确定性本地审计记录 |
 | **I — 信息泄露（Information Disclosure）** | ① 被动嗅探局域网广播追踪手机长期身份；<br/>② 窃取应用普通沙箱文件提取设备凭证；<br/>③ 投屏期间手机切换到密码输入等敏感窗口导致画面外泄 | ① 手机端**不进行周期性 UDP 广播**，仅在用户主动扫描时使用内存级会话随机 `instanceId`；电脑端在 Windows NLA 识别为“公用网络”时默认抑制自动广播并发出防火墙风险提示；<br/>② 手机私钥优先存于 **HUKS 硬件 TEE**（不可导出），配对资产存入 `AssetStoreKit`（`DEVICE_FIRST_UNLOCKED`）；Windows 根 CA 优先存于 **TPM 2.0 PCP** 或 **DPAPI** 加密文件；普通界面隐藏原始 44 位 Base64 公钥指纹与内部设备 ID；<br/>③ 投屏监测系统隐私窗口状态，触发时实时下发 `screen.privacy` 启用桌面端毛玻璃遮罩，结束共享后立即清空帧缓冲不留残影 |
-| **D — 拒绝服务（Denial of Service）** | ① 伪造未认证离线报文驱逐在线设备；<br/>② 洪泛免扫码配对请求、利用重发/取消碾压碰撞 6 位 SAS 或洪泛未消费认证挑战撑爆内存；<br/>③ 建立极慢速 HTTP 上传流占死全局存储锁 | ① 协议废除任何未认证离线通知，发现表设 32 条硬上限与单源 IP 配额；<br/>② **免扫码配对默认关闭**，需电脑端人工开启 **2 分钟限时安全窗口**，活动待审批请求硬限 `MaxPending = 8` 条（总保留记录上限 `MaxStoredEntries = 64` 条）、单窗跨全部源 IP 硬限最多签发 **`MaxWindowIssuances = 3` 次 $N_s$**，且**任意异常尝试（被拒 / 承诺不匹配 / 超时未揭示 / 主动 `/cancel` / 同源替换任意未终态请求）满 3 次立即自动熔断关闭窗口**，批准任一请求同步关窗并拒绝竞争挂起项；挑战接口限制单源 IP 最多 16 个未消费挑战（超出返回 `429`）；<br/>③ `UploadStore` 在全局锁外接收网络流与后台脱附重建大文件前缀哈希，控制广播单连接设 3 秒发送超时 |
+| **D — 拒绝服务（Denial of Service）** | ① 伪造未认证离线报文驱逐在线设备；<br/>② 洪泛免扫码配对请求、利用重发/取消碾压碰撞 6 位 SAS 或洪泛未消费认证挑战撑爆内存；<br/>③ 建立极慢速 HTTP 上传流占死全局存储锁 | ① 协议废除任何未认证离线通知，发现表设 32 条硬上限与单源 IP 配额；<br/>② **免扫码配对默认关闭**，需电脑端人工开启 **2 分钟限时安全窗口**，活动待审批请求硬限 `MaxPending = 8` 条（总保留记录上限 `MaxStoredEntries = 64` 条）、单窗跨全部源 IP 硬限最多签发 **`MaxWindowIssuances = 3` 次 `Ns`**，且**任意异常尝试（被拒 / 承诺不匹配 / 超时未揭示 / 主动 `/cancel` / 同源替换任意未终态请求）满 3 次立即自动熔断关闭窗口**，批准任一请求同步关窗并拒绝竞争挂起项；挑战接口限制单源 IP 最多 16 个未消费挑战（超出返回 `429`）；<br/>③ `UploadStore` 在全局锁外接收网络流与后台脱附重建大文件前缀哈希，控制广播单连接设 3 秒发送超时 |
 | **E — 权限提升（Elevation of Privilege）** | ① 构造 `../../` 或 `CON/NUL` 恶意文件名穿越写入系统目录，或诱骗用户静默运行外来可执行文件；<br/>② 利用单向遥控指令向管理员提权窗口注入按键/任意键码或伪造卡死左键；<br/>③ 利用多文件 ZIP 打包触发符号链接逃逸或路径穿越；<br/>④ 本机其他低权限/他用户进程向右键菜单 IPC 管道注入恶意路径 | ① `UploadStore.IsSafeFileName` 拦截分隔符/控制符/DOS 保留名并写入 NTFS `:Zone.Identifier`（`ZoneId=3`）；<br/>② 遥控默认关闭，`RemoteInputProtocol`（`MaxDepth=4`）仅允许 5 类点击与 11 项安全动作白名单、按类滑动窗口限流（`left_up` 豁免防卡死），`Win32RemoteInputInjector` 遇提权窗口返回 `uipi_blocked` 绝不提权并在关闭/断连/撤销/急停自动 `ReleaseHeldInputs()`；<br/>③ `SharePackageBuilder` 跳过 `ReparsePoint`/符号链接、拒绝 `..`/盘符/DOS 保留名、强制 `8 GiB` 上限与引用计数延迟清理；<br/>④ `ShellSendIpcService` 采用 `PipeOptions.CurrentUserOnly` 且按当前用户 SID 隔离命名管道 `HongChuangLink.ShellSend.<CurrentUserSID>` 并白名单复核路径 |
 
 ### 4.2 诚实声明的安全边界与当前局限
@@ -233,9 +233,6 @@ sequenceDiagram
 - **授权就绪信令、横竖屏自适应与信箱黑边剥离（[`ScreenShareSession.ets`](../harmonyos/entry/src/main/ets/media/ScreenShareSession.ets)、[`ScreenShareWindow.xaml.cs`](../windows/HongChuangLink.App/ScreenShareWindow.xaml.cs)）**：手机端仅在用户通过系统录屏隐私确认框、采集真正进入 `STARTED` 推流态后才发送 `screen.start`（避免授权前电脑端提前误报“已同意投屏”），同时在等待授权与静止画面阶段每 10 秒发送 `screen.keepalive` 刷新 30 秒空闲定时器；通过 `display.on('change')` 监听屏幕旋转并写入帧头 `rotation` 字段同步触发新 IDR；Windows 呈现层依据手机上报的物理屏长宽比 `_peerDisplayAspect` 几何推算黑边宽度，并在上下 letterbox 或左右 pillarbox 区域抽检 6 个固定像素点（`RGB <= 24`）确认纯黑后单帧精准裁切重建 `WriteableBitmap`，消除横屏切换时的四周黑框。
 - **接收端 ACK 驱动在途窗口、防震荡退避与跨平面令牌桶（[`ScreenCongestionController.ets`](../harmonyos/entry/src/main/ets/media/ScreenCongestionController.ets)、[`ScreenMediaHub.cs`](../windows/HongChuangLink.Host/ScreenMediaHub.cs)、[`TransferTrafficLimiter.cs`](../windows/HongChuangLink.Host/TransferTrafficLimiter.cs)）**：电脑端每完成一帧 Media Foundation 解码即回传 `screen.ack(seq)`；手机端限制在途未确认帧上限（默认 4 帧），一旦无线带宽跌落导致在途打满，先在 L1 轻度拥塞下无状态丢弃 TSVC `TemporalLayer = 1` 非参考增强层帧（解码器不断参考链、零花屏），待发队列满时同样优先淘汰可丢弃帧、若被迫丢弃参考帧或发送失败则释放占位并请求新 IDR，持续积压进入 L2/L3 时清空待发旧 P 帧、动态下调编码码率与 QP；回滞恢复阶段采用**20 秒非拥塞空闲基线 RTT 自适应门限**与**指数加倍恢复观察窗（`1.5s → 3s → 6s → 12s`）**，有效抑制中等受限带宽下的频繁档位震荡；同时宿主 `TransferTrafficLimiter` 在投屏活跃期间自动将并发文件上传/下载平滑限制在 `8 MiB/s`，保护实时媒体流免受同机大流量抢占。
 
----
-
-
 ### 6.7 电量同步、单向安全遥控与跨端系统生态集成
 
 1. **手机电量与充电状态实时同步**：HarmonyOS 端通过 `@kit.BasicServicesKit` `batteryInfo` 读取电量百分比（`0..100`）与充电状态，内联于 `hello` 与 `ping` 控制帧；Windows `ControlChannelHub` 纯内存维护并展示于设备卡片，不落盘，断连/替换/撤销即清除。
@@ -245,7 +242,7 @@ sequenceDiagram
    - 鸿蒙端提供 `1:1` 正方形触控板、按住与双击拖拽状态机、左右对称 3D 圆柱透视滚轮与 PPT 翻页遥控面板。
 3. **无压缩多文件/文件夹打包与 Windows 系统集成**：
    - [`SharePackageBuilder.cs`](../windows/HongChuangLink.Host/SharePackageBuilder.cs) 实现单文件零拷贝直通、多文件/文件夹 `CompressionLevel.NoCompression` 流式 ZIP 打包（1 MiB 池化缓冲、跳过 `ReparsePoint`/符号链接、防穿越与 DOS 保留名、重名 `(1)/(2)` 去重、`8 GiB` 上限、引用计数延迟清理与启动时 24 小时孤儿包清理）。
-   - 第 7 个 Windows 工程 `HongChuangLink.ShellExt`（零外部 NuGet 依赖，`EnableComHosting=true`）以免管理员 `HKCU` 注册并复制至 `%LocalAppData%\HongChuangLink\ShellExt\<sha256_16>\` 防 `explorer.exe` 文件锁，提供 16×16 PARGB32 透明图标，支持单文件直发、文件夹打包 ZIP 及多纯文件顶层并列「打包为 ZIP 发送」与「分别发送到手机」队列发送；通过仅当前用户命名管道 `HongChuangLink.ShellSend.<CurrentUserSID>`（`PipeOptions.CurrentUserOnly`）或冷启动 `pending-shell-send.json` + `--shell-send` 唤醒主实例。
+   - 第 7 个 Windows 工程 `HongChuangLink.ShellExt`（零外部 NuGet 依赖，`EnableComHosting=true`）以免管理员 `HKCU` 注册并复制至 `%LocalAppData%\HongChuangLink\ShellExt\<sha256_16>\` 防 `explorer.exe` 文件锁，提供按系统 DPI 自适应（`16–64 px`，100% DPI 下为 `16×16`）的 PARGB32 透明图标，支持单文件直发、文件夹打包 ZIP 及多纯文件顶层并列「打包为 ZIP 发送」与「分别发送到手机」队列发送；通过仅当前用户命名管道 `HongChuangLink.ShellSend.<CurrentUserSID>`（`PipeOptions.CurrentUserOnly`）或冷启动 `pending-shell-send.json` + `--shell-send` 唤醒主实例。
    - `SystemTrayService` 提供纯 Win32 `Shell_NotifyIconW` 系统托盘常驻（监听 `TaskbarCreated` 重建），`StartupRegistrationService` 管理 `HKCU\...\Run` 免管理员 `--minimized` 开机自启，`DesktopPreferencesStore` 原子持久化关闭/托盘偏好。
 4. **HarmonyOS NEXT API 26 原生生态与光感玻璃体验**：
    - `build-profile.json5` 升级至 **`targetSdkVersion` / `compatibleSdkVersion` `26.0.0`（API 26）**，启用 `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质与悬浮胶囊底栏。
@@ -351,10 +348,10 @@ sequenceDiagram
 
 1. **反向输入控制与 Windows UIPI 边界**：受 HarmonyOS NEXT 三方应用安全沙箱约束，不支持电脑端键鼠反向操控手机屏幕；手机端单向遥控电脑严格遵守 Windows UIPI，遇管理员/提权窗口时 `SendInput` 会被系统拦截并返回 `uipi_blocked`（绝不提权绕过）。
 2. **Windows 11 经典右键菜单位置**：`HongChuangLink.ShellExt` 采用免管理员 `HKCU` 注册的经典 `IContextMenu` COM 扩展（无需 MSIX 身份包绑定），在 Windows 11 资源管理器中显示于「显示更多选项」（或 `Shift + 右键`）菜单中。
-2. **后台静默唤醒边界**：无活跃长时任务退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐。
-3. **桌面端 GPU 零拷贝渲染演进**：当前 Windows 端采用 Media Foundation 低延迟解码配合 SSE2 SIMD `NV12→BGRA` 转换（1080p30 单帧解码+转换合计约 `7 ms`，CPU 余量充裕）；后续可进一步引入 D3D11VA 硬件纹理解码与 WinUI `SwapChainPanel` HLSL 着色器直渲，彻底消除桌面端 CPU 内存像素搬运。
-4. **面向鸿蒙生态新能力的演进规划**：在保持跨异构纯开放协议栈不变的前提下，后续版本可对接 **HUKS 匿名硬件密钥证明（Key Attestation）** 将 `clientKeyTier` 从“自报标签”升级为服务端可验证的硬件证书链；探索在支持 **星闪（NearLink）** 硬件的设备上提供更低微秒级空口时延的物理承载备选；并在当前已实现的系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `downloadTemplate`）基础上，上架申请正式能力后进一步适配自定义样式的 **LiveViewKit 实况窗胶囊**。
-5. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书（`BackgroundTransferService.ets` 已改为运行时动态读取包名；历史过程文档 `docs/benchmarks/p2-e1-e3.md` 中的 `hdc` 示例命令仍保留当时调试包名作归档参考）。
+3. **后台静默唤醒边界**：无活跃长时任务退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐。
+4. **桌面端 GPU 零拷贝渲染演进**：当前 Windows 端采用 Media Foundation 低延迟解码配合 SSE2 SIMD `NV12→BGRA` 转换（1080p30 单帧解码+转换合计约 `7 ms`，CPU 余量充裕）；后续可进一步引入 D3D11VA 硬件纹理解码与 WinUI `SwapChainPanel` HLSL 着色器直渲，彻底消除桌面端 CPU 内存像素搬运。
+5. **面向鸿蒙生态新能力的演进规划**：在保持跨异构纯开放协议栈不变的前提下，后续版本可对接 **HUKS 匿名硬件密钥证明（Key Attestation）** 将 `clientKeyTier` 从“自报标签”升级为服务端可验证的硬件证书链；探索在支持 **星闪（NearLink）** 硬件的设备上提供更低微秒级空口时延的物理承载备选；并在当前已实现的系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `downloadTemplate`）基础上，上架申请正式能力后进一步适配自定义样式的 **LiveViewKit 实况窗胶囊**。
+6. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书（`BackgroundTransferService.ets` 已改为运行时动态读取包名；历史过程文档 `docs/benchmarks/p2-e1-e3.md` 中的 `hdc` 示例命令仍保留当时调试包名作归档参考）。
 
 ---
 
@@ -378,16 +375,18 @@ sequenceDiagram
 
 ---
 
-## 12. 基础版本与本赛事增量贡献
+## 12. 开发流程、基础版本与本赛事增量贡献
 
-本项目代码演进渊源、迁入模块范围与面向本赛事全新设计实现的增量模块（持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、`.NET` 虚拟手机参考客户端、102 项 `xUnit` 自动化测试套件（原 29 项 + 电量同步 4 项 + 遥控协议校验/限流 60 项 + 无压缩打包分享 9 项）及 3 门 OS 教学实验）详见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
+- **参照基础版本**：本项目代码演进自队长前期个人原型 `File-Transfer`（旧包名 `com.example.HWtransfer`，仅含基础 ArkTS 文件传输入口与早期 Go 接收端，本仓不含任何 Go 代码）及前序开发仓库 `InkyBrella/hongchuang-link`（迁移基线提交 `da4a7b8`，含基础双端骨架），迁入 `HongChuang_CSCC` 后剥离旧过程文档并针对原有配对、上传、下载模块实施深度重写。
+- **分阶段研发与验证流程**：项目按“契约先行 → 隔离实现 → 真机与自动化验证 → 审计加固”推进，依次完成 **P0**（命名清理与合规基线）→ **P1**（真机 TLS/录屏/保活预研与 E9 发现）→ **P2**（硬件信任根、会话池与持久化屏障崩溃快照检验）→ **P3**（生命周期控制通道、事件纪元分页与无权限双向消息）→ **P4/P4.5**（原生无声投屏 TSVC/ACK 流控、跨平面令牌桶与锁序/红队加固）→ **P5**（E1–E11 5 轮自动化基准与 3 门 OS 教学实验）→ **V0.2.0**（内联电量同步、单向安全遥控、多对象无压缩 ZIP 打包、第 7 工程 `HongChuangLink.ShellExt` / 托盘 / 开机自启、HarmonyOS API 26 光感玻璃 / 多文件分享 / 拍照直传 / 快捷方式 / 2×2 万能卡片与线性马达触感）。
+- **核心增量模块汇总**：涵盖持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、单向安全遥控与电量同步、多对象无压缩 ZIP 打包与 Windows 右键/托盘系统集成、HarmonyOS API 26 生态能力、`.NET` 虚拟手机参考客户端、102 项 `xUnit` 自动化测试套件（原 29 项 + 电量同步 4 项 + 遥控协议校验/限流 60 项 + 无压缩打包分享 9 项）及 3 门 OS 教学实验，逐项明细见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
 
 ---
 
 ## 13. 第三方组件与开源许可证
 
 - **源代码许可证**：本项目全部原创双端源代码采用 **[Apache License 2.0](../LICENSE)** 开源授权。
-- **文档与教学实验许可证**：`docs/`、`protocol/` 及各级 `README.md` 采用 **[CC BY-SA 4.0](../LICENSE-docs)** 授权。
+- **文档与教学实验许可证**：`docs/`、`protocol/`、`THIRD-PARTY-NOTICES.md` 及各级 `README.md` 采用 **[CC BY-SA 4.0](../LICENSE-docs)** 授权。
 - **第三方依赖与测试资源来源**：直接与传递 NuGet 组件（`QRCoder`、`Vortice.MediaFoundation`、`xUnit` 等）、鸿蒙系统 SDK Kit 及合成 H.264 测试样本的许可证与用途逐项登记于根目录 **[`THIRD-PARTY-NOTICES.md`](../THIRD-PARTY-NOTICES.md)** 与 **[`NOTICE`](../NOTICE)**。
 
 ---

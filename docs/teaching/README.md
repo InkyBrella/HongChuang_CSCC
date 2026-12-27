@@ -2,7 +2,7 @@
 
 本目录基于 **鸿窗互联（HongChuang-Link）** 真实跨操作系统互联工程，提炼并设计了 **3 组面向本科高年级《操作系统》《计算机系统工程》与《操作系统安全》课程的可独立复现教学实验**。
 
-> **提示 — 零硬件门槛单机复现设计**：考虑到高校实验室未必为每位学生配备 HarmonyOS NEXT 实体手机，本工程内置了与真机 100% 协议兼容的 **`.NET 10` 虚拟手机参考客户端（`VirtualPhoneClient`）**、**确定性内存崩溃模拟文件系统（`CrashStateEnumerator`）** 与 **自动化基准套件（`HongChuangLink.Probe --run-benchmarks`）**。**全部三组实验的基础必做模块仅需单台安装 `.NET 10 SDK` 的电脑即可独立完成**；若配备 HarmonyOS NEXT 真机，可进一步选做真机硬件密钥（HUKS）、系统网络栈跨 CA 复用复现与 240fps 慢动作物理测延进阶模块。
+> **提示 — 零硬件门槛单机复现设计**：考虑到高校实验室未必为每位学生配备 HarmonyOS NEXT 实体手机，本工程内置了与真机 100% 协议兼容的 **`.NET 10` 虚拟手机参考客户端（`VirtualPhoneClient`）**、**确定性内存崩溃模拟文件系统（`CrashStateEnumerator`）** 与 **自动化基准套件（`HongChuangLink.Probe --run-benchmarks`）**。**全部三组实验的基础必做模块仅需单台安装 `.NET 10 SDK` 的电脑即可独立完成**；若配备 HarmonyOS NEXT 真机，可进一步选做真机硬件密钥（HUKS）、`TrustedDeviceSession` 信任域会话池隔离验证与 240fps 慢动作物理测延进阶模块。
 
 ---
 
@@ -27,7 +27,7 @@
 ## 2. 实验环境快速准备（单台电脑 3 分钟就绪）
 
 ### 2.1 软件依赖
-- 操作系统：Windows 11（22H2 及以上，支持全部 WinUI 3、Media Foundation、CNG/DPAPI 实验）或 Linux x64（如 Ubuntu 22.04/24.04，支持全部核心协议、崩溃枚举与虚拟手机流控实验）。
+- 操作系统：Windows 11（22H2 及以上，支持全部 WinUI 3、Media Foundation、CNG/DPAPI 实验）或 Linux x64（如 Ubuntu 22.04/24.04，支持全部核心协议、崩溃快照检验与虚拟手机流控实验）。
 - 开发工具链：[`.NET SDK 10.0`](https://dotnet.microsoft.com/)。
 
 ### 2.2 编译与基线自检

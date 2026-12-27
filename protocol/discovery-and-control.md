@@ -97,7 +97,7 @@
 - 强制 **TLS 1.3**。升级请求使用单次即焚、30 秒有效的查询票据 `wss://<IPv4>:<port>/v1/control?ticket=<wsTicket>`（兑换一次立即从服务端字典销毁，重放必返 `401`），或请求头 `Authorization: Bearer <sessionToken>`。
 - **禁止长凭据入 URL**：携带 `?token=` 查询参数的请求一律直接拒绝并返回 `401`。
 - **客户端 CA 文件按摘要隔离**：HarmonyOS 客户端落盘供 WebSocket TLS 校验的根 CA PEM 文件名必须携带 `SHA-256(caDer)` 前 12 位十六进制摘要（`control-ca-<deviceId>-<caHash12>.pem`），防止电脑重装换证或切换设备时读取陈旧证书缓存。
-- 升级成功后，服务端发送携带服务端叶私钥签名与当前设备最新事件序号 `latestSeq` 的 `hello` 首帧：
+- 升级成功后，服务端发送携带当前设备最新事件序号 `latestSeq` 的 `hello` 首帧（注：`serverPublicKey` 与 `serverProof` 仅在通过 `?ticket=<wsTicket>` 票据升级时填充，使用 `Authorization: Bearer <sessionToken>` 直接升级时为 `null`）：
 
 ```json
 {
@@ -222,7 +222,7 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 
 #### 3.5.4 执行侧安全边界与急停清理
 - Windows 桌面端 `Win32RemoteInputInjector` **默认关闭**，通过 `user32.dll` `SendInput` 注入经白名单校验的输入事件。
-- **严格遵守 Windows UIPI**：当前景焦点为更高完整性级别（管理员/提权）窗口且 `SendInput` 被拦截时，服务端立即下发 `remote_control_state(enabled=false, reason="uipi_blocked")`，绝不请求提权或尝试绕过系统完整性隔离。
+- **严格遵守 Windows UIPI**：当前景焦点为更高完整性级别（管理员/提权）窗口且 `SendInput` 被拦截时，服务端立即下发 `remote_control_state(enabled=<当前授权状态，通常为 true>, reason="uipi_blocked")`（保持授权开关开启以便焦点离开提权窗口后恢复控制），绝不请求提权或尝试绕过系统完整性隔离。
 - 无论通过开关关闭、通道断连、连接替换、设备撤销还是界面「一键急停」停止遥控，服务端均自动调用 `ReleaseHeldInputs()` 释放任何尚处于按下状态的输入。
 
 ---

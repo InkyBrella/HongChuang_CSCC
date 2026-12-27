@@ -42,23 +42,25 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 未引入任何第三方 `ohpm` 包（V0.2.0 零新增外部依赖）：`harmonyos/oh-package.json5` 的 `dependencies` 为空，`harmonyos/entry/oh-package.json5` 的 `dependencies` 仅包含本仓库自研 C++17 NAPI 原生模块 `libhcl_screen.so` 与 `libhcl_screen_spike.so` 的本地路径引用（`file:./src/main/cpp/types/...`）。仅调用 HarmonyOS NEXT API 26 SDK 提供的系统 Kit 接口，SDK 不随本仓库分发。
 
-V0.2.0 新增使用的**操作系统原生 API / Kit 能力边界**（均非第三方包）：
-- **Windows 原生**：`user32.dll` `SendInput`（受 UIPI 限制的默认关闭单向输入注入）、`Shell_NotifyIconW`（纯 Win32 系统托盘与 `TaskbarCreated` 重建）、`HKCU\Software\Classes` 免管理员 COM 外壳扩展与 `HKCU\...\Run` 开机自启、`PipeOptions.CurrentUserOnly` 当前用户命名管道及 `System.IO.Compression.ZipArchive`（`NoCompression`）。
-- **HarmonyOS NEXT API 26 原生**：`@kit.BasicServicesKit`（`batteryInfo` 电量读取）、`FormKit`（2×2 桌面万能服务卡片）、`cameraPicker`（免 `CAMERA` 敏感权限系统拍照直传）、`ohos.permission.VIBRATE`（普通权限线性马达触感反馈）、`ohos.arkui.UIMaterial.state`（光感玻璃沉浸材质）。
+## 4. 新增操作系统原生 API / Kit 能力边界（非第三方依赖）
 
-## 4. 测试数据
+V0.2.0 新增使用的双端操作系统原生接口均由操作系统或官方 SDK 原生提供，不涉及任何外部第三方库：
+- **Windows 原生**：`user32.dll` `SendInput`（受 UIPI 限制的默认关闭单向输入注入）、`Shell_NotifyIconW`（纯 Win32 系统托盘与 `TaskbarCreated` 重建）、`HKCU\Software\Classes` 免管理员 COM 外壳扩展与 `HKCU\...\Run` 开机自启、`PipeOptions.CurrentUserOnly` 当前用户命名管道及 `System.IO.Compression.ZipArchive`（`NoCompression`）。
+- **HarmonyOS NEXT API 26 原生**：`@kit.BasicServicesKit`（`batteryInfo` 电量读取）、`@kit.FormKit`（2×2 桌面万能服务卡片）、`@kit.CameraKit`（`cameraPicker` 免 `CAMERA` 敏感权限系统拍照直传）、`@kit.SensorServiceKit`（`vibrator` 与普通权限 `ohos.permission.VIBRATE` 线性马达触感反馈）、`@kit.ArkUI`（`uiMaterial` / `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质）。
+
+## 5. 测试数据
 
 | 数据 | 来源 | 位置 |
 | --- | --- | --- |
 | 64×64 纯色合成 H.264 Annex B 码流 | 使用 `libx264` 编码生成的合成几何色块测试夹具，不含任何第三方受版权保护的音视频内容 | `windows/HongChuangLink.Tests/H264DecoderTests.cs` |
 
-## 5. 图片资源
+## 6. 图片资源
 
 | 资源 | 位置 | 来源与授权 |
 | --- | --- | --- |
 | 应用图标与启动分层图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 使用 Gemini（Google）生成并由参赛团队裁切导出适配双端各分辨率规格；不含第三方版权商标或图库素材 |
 
-## 6. 复制或改写的外部代码
+## 7. 复制或改写的外部代码
 
 当前仓库未复制任何第三方开源项目的源代码文件。若后续开发引入改编片段，须在源文件原位置注释来源并在此登记：
 
