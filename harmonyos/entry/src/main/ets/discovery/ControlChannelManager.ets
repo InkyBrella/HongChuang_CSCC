@@ -9,6 +9,7 @@
  * 生命周期：回到后台且无进行中传输时挂起连接，前台恢复后按自动连接策略重建。
  */
 import { common } from '@kit.AbilityKit';
+import { batteryInfo } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
@@ -90,6 +91,8 @@ interface ControlInboundFrame {
   t2?: number;
   t3?: number;
   serverEpoch?: string;
+  enabled?: boolean;
+  reason?: string;
 }
 
 interface ServerEventItem {
@@ -138,18 +141,84 @@ export interface ClockSyncSnapshot {
 interface ControlPingFrame {
   type: string;
   ts: number;
+  batteryPercent?: number;
+  isCharging?: boolean;
 }
 
 interface ControlHelloFrame {
   type: string;
   deviceName: string;
   clientInstanceId: string;
+  batteryPercent?: number;
+  isCharging?: boolean;
+}
+
+interface BatterySnapshot {
+  percent: number;
+  isCharging: boolean;
+}
+
+function readLocalBatterySnapshot(): BatterySnapshot | undefined {
+  try {
+    const rawPercent: number = batteryInfo.batterySOC;
+    if (!Number.isFinite(rawPercent) || rawPercent < 0 || rawPercent > 100) {
+      return undefined;
+    }
+    const chargeState = batteryInfo.chargingStatus;
+    const isCharging: boolean = chargeState === batteryInfo.BatteryChargeState.ENABLE ||
+      chargeState === batteryInfo.BatteryChargeState.FULL;
+    return { percent: Math.round(rawPercent), isCharging: isCharging };
+  } catch (_) {
+    return undefined;
+  }
 }
 
 interface DeviceSelfPayload {
   deviceId?: string;
   serverId?: string;
   deviceName?: string;
+}
+
+/** 电脑端遥控授权状态快照（服务端 remote_control_state 帧的本地投影）。 */
+export interface RemoteControlStateSnapshot {
+  deviceId: string;
+  enabled: boolean;
+  reason: string;
+}
+
+/** 鼠标按键白名单：左键 / 右键 / 双击左键 / 左键按下 / 左键抬起。 */
+export type RemoteMouseButton = 'left' | 'right' | 'double_left' | 'left_down' | 'left_up';
+
+/** 遥控按键动作白名单（严格 11 个，须与 Windows 端 W3 协议一字不差对齐）。 */
+export type RemoteKeyAction =
+  'ppt_prev' | 'ppt_next' | 'ppt_start' | 'ppt_exit' | 'ppt_black' |
+    'media_play_pause' | 'media_prev' | 'media_next' | 'vol_up' | 'vol_down' | 'vol_mute';
+
+export type RemoteControlStateListener = (snapshot: RemoteControlStateSnapshot) => void;
+
+interface RemoteMoveOutboundFrame {
+  type: string;
+  kind: string;
+  dx: number;
+  dy: number;
+}
+
+interface RemoteScrollOutboundFrame {
+  type: string;
+  kind: string;
+  dy: number;
+}
+
+interface RemoteClickOutboundFrame {
+  type: string;
+  kind: string;
+  button: string;
+}
+
+interface RemoteKeyOutboundFrame {
+  type: string;
+  kind: string;
+  action: string;
 }
 
 type OnlineListener = (deviceId: string, online: boolean) => void;
@@ -179,10 +248,13 @@ const clockSyncIntervalMs = 5000;
 const clockSyncConvergedIntervalMs = 60000;
 const maxClockSamples = 8;
 const maxMemoryEventIds = 64;
+const maxPendingFramesBeforeAuth = 32;
 /** 消息模块的事件游标首选项名与键前缀：游标回退时需直接写存储（常规保存接口仅允许前进）。 */
 const messageEventsPrefName = 'hongchuang-link-messages';
 const lastEventSeqKeyPrefix = 'last-seq-';
 const emptyEventPayload: ControlEventPayload = {};
+const remoteMoveLimit = 320;
+const remoteScrollLimit = 600;
 
 class ControlConnection {
   readonly deviceId: string;
@@ -202,6 +274,7 @@ class ControlConnection {
   clockTimerSlowed: boolean = false;
   pendingClockSendWallUs: number = 0;
   pendingClockSendMonoUs: number = 0;
+  pendingFramesBeforeAuth: ControlInboundFrame[] = [];
   onAuthenticated: (() => void) | undefined = undefined;
   onAuthFailed: (() => void) | undefined = undefined;
 
@@ -218,6 +291,21 @@ function monotonicMicros(): number {
   } catch (_) {
     return Date.now() * 1000;
   }
+}
+
+/** 四舍五入取整并限幅到 [-limit, limit]，非法数值归零。 */
+function clampRoundedInt(value: number, limit: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  const rounded = Math.round(value);
+  if (rounded > limit) {
+    return limit;
+  }
+  if (rounded < -limit) {
+    return -limit;
+  }
+  return rounded;
 }
 
 export class ControlChannelManager {
@@ -248,6 +336,9 @@ export class ControlChannelManager {
   private readonly eventSyncRetryTimers: Map<string, number> = new Map<string, number>();
   private readonly eventSyncRetryCount: Map<string, number> = new Map<string, number>();
   private readonly inboundChainByDevice: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  private readonly remoteControlStates: Map<string, RemoteControlStateSnapshot> =
+    new Map<string, RemoteControlStateSnapshot>();
+  private readonly remoteControlStateListeners: RemoteControlStateListener[] = [];
 
   private enqueueDeviceInboundWork(deviceId: string, work: () => Promise<void>): Promise<void> {
     const prev: Promise<void> = this.inboundChainByDevice.get(deviceId) ?? Promise.resolve();
@@ -272,6 +363,130 @@ export class ControlChannelManager {
 
   getClockSyncSnapshot(deviceId: string): ClockSyncSnapshot | undefined {
     return this.clockSnapshots.get(deviceId);
+  }
+
+  /** 查询目标电脑当前遥控授权状态；未收到任何推送时保守返回未授权。 */
+  getRemoteControlState(deviceId: string): RemoteControlStateSnapshot {
+    const state = this.remoteControlStates.get(deviceId);
+    if (state !== undefined) {
+      return state;
+    }
+    return { deviceId: deviceId, enabled: false, reason: 'disabled' };
+  }
+
+  /** 订阅遥控授权状态变化，返回取消订阅函数。 */
+  subscribeRemoteControlState(listener: RemoteControlStateListener): () => void {
+    this.remoteControlStateListeners.push(listener);
+    return () => {
+      this.unsubscribeRemoteControlState(listener);
+    };
+  }
+
+  unsubscribeRemoteControlState(listener: RemoteControlStateListener): void {
+    const index = this.remoteControlStateListeners.indexOf(listener);
+    if (index >= 0) {
+      this.remoteControlStateListeners.splice(index, 1);
+    }
+  }
+
+  private notifyRemoteControlState(snapshot: RemoteControlStateSnapshot): void {
+    this.remoteControlStates.set(snapshot.deviceId, snapshot);
+    for (let index = 0; index < this.remoteControlStateListeners.length; index++) {
+      this.remoteControlStateListeners[index](snapshot);
+    }
+  }
+
+  private handleRemoteControlStateFrame(deviceId: string, frame: ControlInboundFrame): void {
+    const reason: string = typeof frame.reason === 'string' ? frame.reason : '';
+    const snapshot: RemoteControlStateSnapshot = {
+      deviceId: deviceId,
+      enabled: frame.enabled === true,
+      reason: reason
+    };
+    const previous = this.remoteControlStates.get(deviceId);
+    if (previous !== undefined && previous.enabled === snapshot.enabled && previous.reason === snapshot.reason) {
+      return;
+    }
+    this.notifyRemoteControlState(snapshot);
+  }
+
+  /** 连接断开/撤销后复位授权，防止重连前 UI 残留「已授权」导致误发包。 */
+  private resetRemoteControlState(deviceId: string): void {
+    const previous = this.remoteControlStates.get(deviceId);
+    if (previous === undefined) {
+      return;
+    }
+    if (!previous.enabled && previous.reason.length === 0) {
+      return;
+    }
+    this.notifyRemoteControlState({ deviceId: deviceId, enabled: false, reason: 'disabled' });
+  }
+
+  private authenticatedConnection(deviceId: string): ControlConnection | undefined {
+    const connection = this.connections.get(deviceId);
+    if (connection === undefined || connection.closed || !connection.authenticated) {
+      return undefined;
+    }
+    return connection;
+  }
+
+  private sendRemoteFrame(connection: ControlConnection, payload: string): boolean {
+    connection.socket.send(payload).catch(() => {
+    });
+    return true;
+  }
+
+  /** 相对移动（dx/dy 为像素增量，内置取整与 [-320,320] 限幅）。 */
+  sendRemoteMove(deviceId: string, dx: number, dy: number): boolean {
+    const connection = this.authenticatedConnection(deviceId);
+    if (connection === undefined) {
+      return false;
+    }
+    const outDx = clampRoundedInt(dx, remoteMoveLimit);
+    const outDy = clampRoundedInt(dy, remoteMoveLimit);
+    if (outDx === 0 && outDy === 0) {
+      return false;
+    }
+    const frame: RemoteMoveOutboundFrame = { type: 'remote_input', kind: 'move', dx: outDx, dy: outDy };
+    return this.sendRemoteFrame(connection, JSON.stringify(frame));
+  }
+
+  /** 滚轮纵向增量（内置取整与 [-600,600] 限幅）。 */
+  sendRemoteScroll(deviceId: string, dy: number): boolean {
+    const connection = this.authenticatedConnection(deviceId);
+    if (connection === undefined) {
+      return false;
+    }
+    const outDy = clampRoundedInt(dy, remoteScrollLimit);
+    if (outDy === 0) {
+      return false;
+    }
+    const frame: RemoteScrollOutboundFrame = { type: 'remote_input', kind: 'scroll', dy: outDy };
+    return this.sendRemoteFrame(connection, JSON.stringify(frame));
+  }
+
+  /** 鼠标点击 / 按住释放（left / right / double_left / left_down / left_up）。 */
+  sendRemoteClick(deviceId: string, button: RemoteMouseButton): boolean {
+    const connection = this.authenticatedConnection(deviceId);
+    if (connection === undefined) {
+      return false;
+    }
+    if (button !== 'left' && button !== 'right' && button !== 'double_left' &&
+      button !== 'left_down' && button !== 'left_up') {
+      return false;
+    }
+    const frame: RemoteClickOutboundFrame = { type: 'remote_input', kind: 'click', button: button };
+    return this.sendRemoteFrame(connection, JSON.stringify(frame));
+  }
+
+  /** 遥控按键动作（11 个白名单动作）。 */
+  sendRemoteKey(deviceId: string, action: RemoteKeyAction): boolean {
+    const connection = this.authenticatedConnection(deviceId);
+    if (connection === undefined) {
+      return false;
+    }
+    const frame: RemoteKeyOutboundFrame = { type: 'remote_input', kind: 'key', action: action };
+    return this.sendRemoteFrame(connection, JSON.stringify(frame));
   }
 
   onOnlineChanged(listener: OnlineListener): void {
@@ -438,11 +653,20 @@ export class ControlChannelManager {
             return;
           }
           connection.lastInboundMs = Date.now();
-          const hello: ControlHelloFrame = {
-            type: 'hello',
-            deviceName: displayName,
-            clientInstanceId: clientInstanceId
-          };
+          const battery = readLocalBatterySnapshot();
+          const hello: ControlHelloFrame = battery !== undefined
+            ? {
+              type: 'hello',
+              deviceName: displayName,
+              clientInstanceId: clientInstanceId,
+              batteryPercent: battery.percent,
+              isCharging: battery.isCharging
+            }
+            : {
+              type: 'hello',
+              deviceName: displayName,
+              clientInstanceId: clientInstanceId
+            };
           ws.send(JSON.stringify(hello)).catch(() => {
           });
         });
@@ -502,7 +726,15 @@ export class ControlChannelManager {
       this.scheduleReconnectSoon();
       return;
     }
-    const ping: ControlPingFrame = { type: 'ping', ts: Date.now() };
+    const battery = readLocalBatterySnapshot();
+    const ping: ControlPingFrame = battery !== undefined
+      ? {
+        type: 'ping',
+        ts: Date.now(),
+        batteryPercent: battery.percent,
+        isCharging: battery.isCharging
+      }
+      : { type: 'ping', ts: Date.now() };
     connection.socket.send(JSON.stringify(ping)).catch(() => {
       this.teardown(connection);
     });
@@ -599,10 +831,27 @@ export class ControlChannelManager {
       });
       return;
     }
-    if (activeConn === undefined || !activeConn.authenticated) {
+    if (activeConn === undefined) {
       return;
     }
+    if (!activeConn.authenticated) {
+      // 服务端会在发送 hello 后紧随下发 remote_control_state 等状态帧；
+      // 在异步验签完成前先暂存帧并在验签通过后按序回放，避免切后台重连或冷启重连时丢帧。
+      if (activeConn.pendingFramesBeforeAuth.length < maxPendingFramesBeforeAuth) {
+        activeConn.pendingFramesBeforeAuth.push(frame);
+      }
+      return;
+    }
+    this.dispatchAuthenticatedFrame(deviceId, activeConn, frame);
+  }
+
+  private dispatchAuthenticatedFrame(deviceId: string, activeConn: ControlConnection,
+    frame: ControlInboundFrame): void {
     if (frame.type === 'pong') {
+      return;
+    }
+    if (frame.type === 'remote_control_state') {
+      this.handleRemoteControlStateFrame(deviceId, frame);
       return;
     }
     if (frame.type === 'clock.sync.ack') {
@@ -639,6 +888,7 @@ export class ControlChannelManager {
         });
       } else {
         this.notifyOnline(deviceId, false);
+        this.resetRemoteControlState(deviceId);
       }
       if (this.context !== undefined) {
         markPairedComputerNeedsRepairing(this.context, deviceId, true).catch(() => {
@@ -662,6 +912,7 @@ export class ControlChannelManager {
         });
       } else {
         this.notifyOnline(deviceId, false);
+        this.resetRemoteControlState(deviceId);
       }
     }
   }
@@ -693,6 +944,16 @@ export class ControlChannelManager {
       activeConn.authenticated = true;
       if (typeof frame.deviceName === 'string' && frame.deviceName.length > 0) {
         activeConn.deviceName = frame.deviceName;
+      }
+      const queuedFrames: ControlInboundFrame[] = activeConn.pendingFramesBeforeAuth.splice(0);
+      for (let index = 0; index < queuedFrames.length; index++) {
+        if (activeConn.closed || this.connections.get(deviceId) !== activeConn) {
+          break;
+        }
+        this.dispatchAuthenticatedFrame(deviceId, activeConn, queuedFrames[index]);
+      }
+      if (activeConn.closed || this.connections.get(deviceId) !== activeConn) {
+        return;
       }
       this.notifyOnline(deviceId, true);
       if (activeConn.pingTimer < 0) {
@@ -1044,6 +1305,7 @@ export class ControlChannelManager {
       return;
     }
     connection.closed = true;
+    connection.pendingFramesBeforeAuth = [];
     if (connection.pingTimer >= 0) {
       clearInterval(connection.pingTimer);
       connection.pingTimer = -1;
@@ -1059,6 +1321,7 @@ export class ControlChannelManager {
       this.eventSyncRetryCount.delete(connection.deviceId);
       const wasOnline = this.online.get(connection.deviceId) === true;
       this.notifyOnline(connection.deviceId, false);
+      this.resetRemoteControlState(connection.deviceId);
       if (wasOnline && !suppressTransition) {
         this.notifyOnlineTransition(connection.deviceId, connection.deviceName, false, false);
       }
@@ -1388,10 +1651,6 @@ export class ControlChannelManager {
     if (this.context === undefined || this.backgroundSuspended) {
       return;
     }
-    const mode: AutoConnectMode = await loadAutoConnectMode(this.context);
-    if (mode === 'never') {
-      return;
-    }
     const records: PairedComputerRecord[] = await loadPairedComputerRecords(this.context);
     let matched: PairedComputerRecord | undefined = undefined;
     for (let index = 0; index < records.length; index++) {
@@ -1406,9 +1665,7 @@ export class ControlChannelManager {
         break;
       }
     }
-    if (matched === undefined || matched.needsRepairing === true ||
-      this.manuallyDisconnected.has(matched.deviceId) ||
-      (mode === 'defaultOnly' && !matched.isDefault)) {
+    if (matched === undefined || matched.needsRepairing === true) {
       return;
     }
     const now = Date.now();
@@ -1418,7 +1675,8 @@ export class ControlChannelManager {
     }
     this.lastWakeMs.set(matched.deviceId, now);
     if (!this.isComputerOnline(matched.deviceId) && !this.connecting.has(matched.deviceId)) {
-      await this.connectComputerDetailed(this.context, matched.deviceId, true);
+      // 对端显式发起连接请求（仍仅回连本地已保存地址并执行 SPKI 钉扎与双向签验，不受手动断开抑制拦截）
+      await this.connectComputerDetailed(this.context, matched.deviceId, false);
     }
   }
 
