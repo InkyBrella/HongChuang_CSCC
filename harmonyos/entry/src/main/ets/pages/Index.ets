@@ -4,7 +4,14 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
+import { HarmonyIcon } from '../components/HarmonyIcons';
+import {
+  FloatingTabsModifier,
+  isImmersiveGlassSupported,
+  pillGlass
+} from '../components/ImmersiveGlass';
 import { QrPairView, ScreenShareView } from '../components/PairingAndShareViews';
+import { RemoteControlView } from '../components/RemoteControlView';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import {
   DeviceDetailView,
@@ -38,14 +45,20 @@ import {
 } from '../messages/MessageClient';
 import {
   consumePendingIncomingShare,
+  consumePendingQuickAction,
   IncomingSharePayload,
+  QuickActionListener,
   subscribeAbilityForeground,
   subscribeIncomingShare,
+  subscribeQuickAction,
   subscribeWindowFocusActive,
   unsubscribeAbilityForeground,
   unsubscribeIncomingShare,
+  unsubscribeQuickAction,
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
+import { capturePhotoForUpload } from '../services/CameraShareService';
+import { syncWidgetCards } from '../services/FormSyncService';
 import {
   ActionModalPrompt,
   clearForegroundClipboardTimers,
@@ -75,9 +88,7 @@ import {
   unsubscribeControlEvents,
   unsubscribeForegroundClipboardPrompt
 } from '../services/DiscoveryUiBridge';
-import { prepareUpload } from '../upload/UploadFile';
-import { loadUploadDraft, saveUploadDraft } from '../upload/UploadDraftStore';
-import { cancelUpload, hasActiveUpload } from '../upload/UploadClient';
+import { enqueueIncomingUploadUris } from '../upload/UploadPanel';
 import {
   ScreenSessionUiState,
   ScreenShareSessionManager,
@@ -115,6 +126,7 @@ struct Index {
   @State private inboundMessages: InboundComputerMessage[] = [];
   @State private sentMessages: SentComputerMessage[] = [];
   @State private clockSyncText: string = '';
+  @State private remoteScrollLocked: boolean = false;
   private handlingShareFile: boolean = false;
 
   private controlEventHandler: () => void = () => {};
@@ -150,10 +162,17 @@ struct Index {
   private actionModalTimer: number = -1;
 
   @State private isDebug: boolean = false;
+  @State private liquidGlassActive: boolean = false;
+  @StorageProp('topSafeInsetVp') private topSafeInsetVp: number = 0;
+  @StorageProp('bottomSafeInsetVp') private bottomSafeInsetVp: number = 0;
+  private readonly floatingTabsModifier: FloatingTabsModifier = new FloatingTabsModifier();
+  private readonly tabsController: TabsController = new TabsController();
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
+  private quickActionHandler: QuickActionListener = (_action: string) => {};
 
   aboutToAppear(): void {
+    this.liquidGlassActive = isImmersiveGlassSupported();
     try {
       const initCtx = this.hostContext();
       this.isDebug = initCtx !== undefined && initCtx.applicationInfo.debug === true;
@@ -173,6 +192,9 @@ struct Index {
     this.incomingShareHandler = (payload: IncomingSharePayload) => {
       this.handleIncomingShare(payload);
     };
+    this.quickActionHandler = (action: string) => {
+      this.handleQuickAction(action);
+    };
     this.abilityForegroundHandler = () => {
       this.refreshSavedPairing();
       this.triggerAutoConnect();
@@ -180,6 +202,10 @@ struct Index {
       const pendingShare = consumePendingIncomingShare();
       if (pendingShare !== undefined) {
         this.handleIncomingShare(pendingShare);
+      }
+      const pendingAction = consumePendingQuickAction();
+      if (pendingAction !== undefined) {
+        this.handleQuickAction(pendingAction);
       }
       const fgCtx = this.hostContext();
       if (fgCtx !== undefined) {
@@ -234,6 +260,7 @@ struct Index {
     subscribeConnectionNotices(this.connectionNoticeHandler);
     subscribeMessageQueueChanged(this.messageQueueHandler);
     subscribeIncomingShare(this.incomingShareHandler);
+    subscribeQuickAction(this.quickActionHandler);
     subscribeAbilityForeground(this.abilityForegroundHandler);
     subscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     subscribeActionModalPrompt(this.actionModalHandler);
@@ -245,6 +272,10 @@ struct Index {
     if (initialShare !== undefined) {
       this.handleIncomingShare(initialShare);
     }
+    const initialQuickAction = consumePendingQuickAction();
+    if (initialQuickAction !== undefined) {
+      this.handleQuickAction(initialQuickAction);
+    }
   }
 
   onPageShow(): void {
@@ -255,17 +286,20 @@ struct Index {
   onPageHide(): void {
     stopDiscoveryResponder();
     suspendControlForBackground();
+    this.remoteScrollLocked = false;
     this.clearClipboardCountdownTimer();
     this.clearActionModalTimer();
   }
 
   aboutToDisappear(): void {
+    this.remoteScrollLocked = false;
     clearForegroundClipboardTimers();
     unsubscribeControlEvents(this.controlEventHandler);
     ScreenShareSessionManager.shared().removeStateListener(this.screenStateListener);
     unsubscribeConnectionNotices(this.connectionNoticeHandler);
     unsubscribeMessageQueueChanged(this.messageQueueHandler);
     unsubscribeIncomingShare(this.incomingShareHandler);
+    unsubscribeQuickAction(this.quickActionHandler);
     unsubscribeAbilityForeground(this.abilityForegroundHandler);
     unsubscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     unsubscribeActionModalPrompt(this.actionModalHandler);
@@ -363,11 +397,69 @@ struct Index {
     this.refreshSavedPairing();
   }
 
+  /**
+   * 统一三页签切换入口：状态变量驱动内容与图标着色，同时经 TabsController.changeIndex
+   * 显式驱动 API 26 悬浮胶囊底栏的选中滑块，避免 index 单向绑定在 barFloatingStyle 下
+   * 出现「文字已选中但滑块停在旧页签 / 无滑块」的设备差异。
+   */
+  private selectTab(index: number, syncController: boolean = true): void {
+    const target: number = index < 0 ? 0 : (index > 2 ? 2 : index);
+    if (this.currentTab !== target) {
+      this.currentTab = target;
+    }
+    if (syncController) {
+      try {
+        this.tabsController.changeIndex(target);
+      } catch (_) {
+      }
+    }
+    this.refreshSavedPairing();
+  }
+
+  private handleQuickAction(action: string): void {
+    if (action === 'Home') {
+      if (this.navStack.getAllPathName().length > 0) {
+        this.navStack.clear();
+      }
+      this.selectTab(0);
+      return;
+    }
+    if (action === 'CameraSend') {
+      this.handleCameraQuickSend();
+      return;
+    }
+    if (action === 'SendFile' || action === 'ReceiveShare' || action === 'RemoteControl' || action === 'SendConfirm') {
+      this.selectTab(1);
+      this.openRoute(action);
+    }
+  }
+
+  private async handleCameraQuickSend(): Promise<void> {
+    const ctx = this.hostContext();
+    if (ctx === undefined) {
+      return;
+    }
+    const capture = await capturePhotoForUpload(ctx);
+    if (!capture.captured) {
+      if (capture.message !== '已取消拍照。') {
+        this.getUIContext().getPromptAction().showToast({ message: capture.message, duration: 2400 });
+      }
+      return;
+    }
+    await this.handleIncomingShare({
+      payloadType: 'file',
+      title: '拍照直传照片',
+      textContent: '',
+      fileUri: capture.uri,
+      fileUris: [capture.uri]
+    });
+  }
+
   private goManageDevicesTab(): void {
     if (this.navStack.getAllPathName().length > 0) {
       this.navStack.clear();
     }
-    this.currentTab = 0;
+    this.selectTab(0);
     this.refreshSavedPairing();
   }
 
@@ -395,6 +487,15 @@ struct Index {
       const ctx = this.hostContext();
       this.targetComputer = await resolvePrimaryTargetComputer(ctx);
       this.savedPairing = await loadPairingSummary();
+      if (ctx !== undefined) {
+        syncWidgetCards(
+          ctx,
+          this.hasActiveTargetPairing(),
+          this.pairedComputerName(),
+          this.targetComputer.isOnline
+        ).catch(() => {
+        });
+      }
     } catch (_) {
       this.savedPairing = undefined;
     } finally {
@@ -551,6 +652,13 @@ struct Index {
   }
 
   private openRoute(route: string): void {
+    if (route === 'Settings') {
+      if (this.navStack.getAllPathName().length > 0) {
+        this.navStack.clear();
+      }
+      this.selectTab(2);
+      return;
+    }
     if (route === 'ScanConfirm') {
       this.navStack.pushPathByName('QrPair', '');
       return;
@@ -652,96 +760,153 @@ struct Index {
     }
   }
 
-  private async handleIncomingShare(payload: IncomingSharePayload): Promise<void> {
-    if (payload.payloadType === 'text' || payload.payloadType === 'link') {
-      this.draft = {
-        kind: payload.payloadType,
-        title: payload.title.length > 0 ? payload.title :
-          (payload.payloadType === 'link' ? '系统分享链接' : '系统分享文本'),
-        content: payload.textContent,
-        sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
-        sourceLabel: '系统分享',
-        sendStatus: 'ready',
-        statusMessage: '已接收系统分享内容，请核对后点击「发送到电脑」。'
-      };
-      const names = this.navStack.getAllPathName();
-      if (names.length === 0 || names[names.length - 1] !== 'SendConfirm') {
-        this.navStack.pushPathByName('SendConfirm', '');
+  /** 统一取出分享载荷中的全部文件 URI，兼容仅有 fileUri 的旧载荷。 */
+  private shareFileUrisOf(payload: IncomingSharePayload): string[] {
+    const uris: string[] = [];
+    for (let index = 0; index < payload.fileUris.length; index++) {
+      const uri: string = payload.fileUris[index];
+      if (uri.length > 0 && uris.indexOf(uri) < 0) {
+        uris.push(uri);
       }
+    }
+    if (uris.length === 0 && payload.fileUri.length > 0) {
+      uris.push(payload.fileUri);
+    }
+    return uris;
+  }
+
+  /** 确保目标路由位于栈顶；已在栈顶时重建一次，以便上传面板重新同步模块级待发队列。 */
+  private ensureRouteOnTop(route: string): void {
+    const names = this.navStack.getAllPathName();
+    const top = names.length > 0 ? names[names.length - 1] : '';
+    if (top === route) {
+      this.navStack.replacePathByName(route, '', false);
+    } else {
+      this.navStack.pushPathByName(route, '');
+    }
+  }
+
+  private showShareToast(message: string, duration: number = 2800): void {
+    this.getUIContext().getPromptAction().showToast({ message: message, duration: duration });
+  }
+
+  /** 系统分享文本/链接：默认电脑在线时免二次确认直投，离线或失败时载入草稿留待用户重发。 */
+  private async handleIncomingTextShare(payload: IncomingSharePayload): Promise<void> {
+    const shareKind: string = payload.payloadType;
+    const shareTitle: string = payload.title.length > 0 ? payload.title :
+      (payload.payloadType === 'link' ? '系统分享链接' : '系统分享文本');
+    this.draft = {
+      kind: payload.payloadType,
+      title: shareTitle,
+      content: payload.textContent,
+      sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
+      sourceLabel: '系统分享',
+      sendStatus: 'ready',
+      statusMessage: '已接收系统分享内容。'
+    };
+    const context = this.hostContext();
+    const target = context !== undefined ? await resolvePrimaryTargetComputer(context) : this.targetComputer;
+    this.targetComputer = target;
+    const targetDevId = target.deviceId;
+    if (context === undefined || !target.hasPairing || targetDevId.length === 0) {
+      this.draft.statusMessage = '尚未配对电脑，请先完成配对后再发送分享内容。';
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast('请先与电脑完成配对后再发送分享内容');
       return;
     }
-    if (payload.payloadType === 'file' && payload.fileUri.length > 0) {
-      if (this.handlingShareFile) {
-        this.getUIContext().getPromptAction().showToast({
-          message: '正在处理上一份系统分享文件，请稍候…',
-          duration: 2000
-        });
+    const targetName = target.deviceName.length > 0 ? target.deviceName : this.pairedComputerName();
+    if (!target.isOnline) {
+      this.draft.statusMessage = `电脑 ${targetName} 当前离线，内容已载入草稿，稍后可点击「发送到电脑」重发。`;
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast(`电脑 ${targetName} 当前离线，内容已载入草稿`);
+      return;
+    }
+    try {
+      let pairing = await loadStoredPairingByDevice(targetDevId);
+      if (pairing === undefined) {
+        pairing = await loadStoredPairing();
+      }
+      if (pairing === undefined) {
+        this.draft.statusMessage = '配对信息已失效，请前往设备页重新配对后再发送。';
+        this.ensureRouteOnTop('SendConfirm');
         return;
       }
-      this.handlingShareFile = true;
-      try {
-        const context = this.hostContext();
-        const targetSummary = await resolvePrimaryTargetComputer(context);
-        const targetDevId = targetSummary.deviceId;
-        if (context !== undefined && targetSummary.hasPairing && targetDevId.length > 0) {
-          const navigateToUploadPage = (replaceIfPresent: boolean): void => {
-            const names = this.navStack.getAllPathName();
-            const top = names.length > 0 ? names[names.length - 1] : '';
-            if (replaceIfPresent && top === 'SendFile') {
-              this.navStack.replacePathByName('SendFile', '', false);
-            } else if (top !== 'SendFile') {
-              this.navStack.pushPathByName('SendFile', '');
-            }
-          };
-          if (hasActiveUpload(targetDevId)) {
-            navigateToUploadPage(false);
-            this.getUIContext().getPromptAction().showToast({
-              message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
-              duration: 2800
-            });
-            return;
-          }
-          try {
-            try {
-              const prevDraft = await loadUploadDraft(context, targetDevId);
-              if (prevDraft !== undefined && prevDraft.createAttempted && !hasActiveUpload(targetDevId)) {
-                await cancelUpload(prevDraft);
-              }
-            } catch (_) {
-            }
-            const uploadDraft = await prepareUpload(payload.fileUri, targetDevId);
-            if (hasActiveUpload(targetDevId)) {
-              navigateToUploadPage(false);
-              this.getUIContext().getPromptAction().showToast({
-                message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
-                duration: 2800
-              });
-              return;
-            }
-            await saveUploadDraft(context, uploadDraft);
-          } catch (_) {
-            this.getUIContext().getPromptAction().showToast({ message: '无法读取分享的文件，请重试', duration: 2800 });
-            return;
-          }
-          navigateToUploadPage(true);
-          this.getUIContext().getPromptAction().showToast({
-            message: '已载入系统分享文件，请点击「开始发送到电脑」确认发送',
-            duration: 2800
-          });
-        } else {
-          const names = this.navStack.getAllPathName();
-          if (names.length === 0 || names[names.length - 1] !== 'SendFile') {
-            this.navStack.pushPathByName('SendFile', '');
-          }
-          this.getUIContext().getPromptAction().showToast({
-            message: '请先与电脑完成配对后再发送分享文件',
-            duration: 2800
-          });
-        }
-      } finally {
-        this.handlingShareFile = false;
+      const outcome = await sendOrQueueMessage(context, pairing, payload.textContent, shareTitle);
+      this.pendingMessageCount = outcome.queuedCount;
+      this.draft.sendStatus = outcome.status;
+      this.draft.statusMessage = outcome.statusMessage;
+      if (outcome.status === 'sent') {
+        this.draft.content = '';
+        this.refreshMessageState();
+        this.showShareToast(`已直投到 ${targetName}`, 2000);
+      } else if (outcome.status === 'queued') {
+        this.draft.content = '';
+        this.draft.sendStatus = 'queued';
+        this.draft.statusMessage = `电脑暂时不可达，内容已排队，恢复在线后自动重发（${shareKind === 'link' ? '链接' : '文本'}）。`;
+        this.refreshMessageState();
+        this.showShareToast('电脑暂时不可达，分享内容已排队稍后自动重发');
+      } else {
+        this.draft.statusMessage = outcome.statusMessage;
+        this.ensureRouteOnTop('SendConfirm');
+        this.showShareToast('未能直投到电脑，内容已载入草稿，可稍后重试');
       }
+    } catch (_) {
+      this.draft.sendStatus = 'failed';
+      this.draft.statusMessage = '发送分享内容失败，已载入草稿，可稍后重试。';
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast('发送分享内容失败，内容已载入草稿');
     }
+  }
+
+  /** 系统分享文件/多图：已配对默认电脑时直接自动直投（首个立即启动，其余入队），无需二次确认。 */
+  private async handleIncomingFileShare(payload: IncomingSharePayload): Promise<void> {
+    const uris = this.shareFileUrisOf(payload);
+    if (uris.length === 0) {
+      return;
+    }
+    if (this.handlingShareFile) {
+      this.showShareToast('正在处理上一份系统分享文件，请稍候…', 2000);
+      return;
+    }
+    this.handlingShareFile = true;
+    try {
+      const context = this.hostContext();
+      if (context === undefined) {
+        this.showShareToast('应用上下文未就绪，请稍后重试');
+        return;
+      }
+      const target = await resolvePrimaryTargetComputer(context);
+      this.targetComputer = target;
+      if (!target.hasPairing || target.deviceId.length === 0) {
+        this.ensureRouteOnTop('SendFile');
+        this.showShareToast('请先与电脑完成配对后再发送分享文件');
+        return;
+      }
+      const targetName = target.deviceName.length > 0 ? target.deviceName : this.pairedComputerName();
+      const result = await enqueueIncomingUploadUris(context, target.deviceId, uris);
+      this.ensureRouteOnTop('SendFile');
+      if (!result.started && !result.appendedToActive) {
+        this.showShareToast(result.message);
+        return;
+      }
+      if (result.appendedToActive) {
+        this.showShareToast(result.message);
+      } else {
+        this.showShareToast(`正在直投 ${uris.length} 个文件到 ${targetName}`);
+      }
+    } catch (_) {
+      this.showShareToast('无法读取分享的文件，请重试');
+    } finally {
+      this.handlingShareFile = false;
+    }
+  }
+
+  private async handleIncomingShare(payload: IncomingSharePayload): Promise<void> {
+    if (payload.payloadType === 'file') {
+      await this.handleIncomingFileShare(payload);
+      return;
+    }
+    await this.handleIncomingTextShare(payload);
   }
 
   private routeTitle(name: string): string {
@@ -763,24 +928,77 @@ struct Index {
     if (name === 'ScreenShare') {
       return '共享手机屏幕';
     }
-    if (name === 'Settings') {
-      return '设置与隐私';
+    if (name === 'RemoteControl') {
+      return '无线触控与 PPT 遥控';
     }
     return '开发者与实验诊断';
   }
 
   @Builder
-  TabBuilder(title: string, idx: number, testId: string) {
-    Column({ space: 4 }) {
+  FloatingTabItem(title: string, iconName: string, idx: number, testId: string) {
+    Row({ space: 6 }) {
+      HarmonyIcon({
+        name: iconName,
+        iconSize: 19,
+        iconColor: this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'),
+        strokeWidthValue: this.currentTab === idx ? 2.1 : 1.7
+      })
       Text(title)
-        .fontSize(15)
-        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Normal)
+        .fontSize(14)
+        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
+    }
+    .id(testId)
+    .layoutWeight(1)
+    .height(44)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .borderRadius(22)
+    .backgroundColor(this.currentTab === idx ? $r('app.color.brand_soft_bg') : '#00000000')
+    .onClick(() => {
+      if (this.currentTab !== idx) {
+        this.selectTab(idx);
+      }
+    })
+  }
+
+  @Builder
+  CustomNativeTabBar(
+    title: string,
+    symbolRes: Resource,
+    iconSize: number,
+    idx: number,
+    testId: string
+  ) {
+    Row({ space: 6 }) {
+      SymbolGlyph(symbolRes)
+        .fontSize(iconSize)
+        .fontColor([this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary')])
+        .fontWeight(this.currentTab === idx ? FontWeight.Medium : FontWeight.Regular)
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      Text(title)
+        .fontSize(14)
+        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
+        .maxLines(1)
     }
     .id(testId)
     .width('100%')
     .height('100%')
     .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(Color.Transparent)
+    .stateStyles({
+      normal: {
+        .backgroundColor(Color.Transparent)
+      },
+      pressed: {
+        .backgroundColor(Color.Transparent)
+      },
+      focused: {
+        .backgroundColor(Color.Transparent)
+      }
+    })
   }
 
   @Builder
@@ -874,101 +1092,187 @@ struct Index {
                 this.stopScreenShare();
               }
             })
-          } else if (name === 'Settings') {
-            SettingsPrivacyView({
+          } else if (name === 'RemoteControl') {
+            RemoteControlView({
               hasPairing: this.hasActiveTargetPairing(),
               targetComputerName: this.pairedComputerName(),
-              pairedEndpoint: this.pairedEndpoint(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
               pairedDeviceId: this.pairedDeviceId(),
-              onOpenQrPair: () => { this.openRoute('QrPair'); },
-              onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); },
+              onScrollLockChange: (locked: boolean) => { this.remoteScrollLocked = locked; }
             })
           }
         }
         .width('100%')
         .height('100%')
+        .padding({ bottom: 24 + this.bottomSafeInsetVp })
         .align(Alignment.Top)
+        .enableScrollInteraction(name !== 'RemoteControl' || !this.remoteScrollLocked)
       }
     }
     .title(this.routeTitle(name))
-    .backgroundColor($r('app.color.page_bg'))
+    .padding({ top: this.topSafeInsetVp })
+    .linearGradient({
+      angle: 162,
+      colors: [
+        [$r('app.color.page_bg'), 0.0],
+        [$r('app.color.page_glow_mid_top'), 0.30],
+        [$r('app.color.page_glow_mid_bottom'), 0.66],
+        [$r('app.color.page_glow_bottom'), 1.0]
+      ]
+    })
     .onShown(() => { this.refreshSavedPairing(); this.refreshMessageState(); })
+    .onHidden(() => { this.remoteScrollLocked = false; })
+    .onWillDisappear(() => { this.remoteScrollLocked = false; })
   }
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
       Navigation(this.navStack) {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            Image($r('app.media.app_icon'))
-              .width(28)
-              .height(28)
-              .objectFit(ImageFit.Contain)
-              .draggable(false)
-            Text('鸿窗互联')
-              .fontSize(22)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-            Blank()
-            Button('设置')
-              .id('open-settings')
-              .fontSize(12)
-              .height(30)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
-              .fontColor($r('app.color.btn_secondary_text'))
-              .onClick(() => { this.openRoute('Settings'); })
+        Stack({ alignContent: Alignment.Bottom }) {
+          // 全屏连续对角微光背景：窗口已开启 setWindowLayoutFullScreen(true)，零安全区拼缝断层
+          Column()
+            .width('100%')
+            .height('100%')
+            .linearGradient({
+              angle: 162,
+              colors: [
+                [$r('app.color.page_bg'), 0.0],
+                [$r('app.color.page_glow_mid_top'), 0.30],
+                [$r('app.color.page_glow_mid_bottom'), 0.66],
+                [$r('app.color.page_glow_bottom'), 1.0]
+              ]
+            })
+
+          // 内容层 + 顶部悬浮毛玻璃标题栏（滚动内容从状态栏和标题栏下方模糊穿过）
+          Stack({ alignContent: Alignment.Top }) {
+            // 恢复更好看的原版 Tabs.barFloatingStyle（去掉冲突的单向 index 与 barMode，缓存样式与材质单例）
+            Tabs({ barPosition: BarPosition.End, controller: this.tabsController }) {
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    DevicesTabView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      pairedEndpoint: this.pairedEndpoint(),
+                      pairedDeviceId: this.pairedDeviceId(),
+                      onOpenRoute: (r: string) => { this.openRoute(r); },
+                      onRefreshPairing: () => { this.refreshSavedPairing(); }
+                    })
+                  }
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+              .tabBar(this.CustomNativeTabBar('设备', $r('sys.symbol.pc_and_phone_fill'), 21, 0, 'tab-devices'))
+
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    TransfersTabView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      targetComputerName: this.pairedComputerName(),
+                      isTargetOnline: this.targetComputer.isOnline,
+                      needsRepairing: this.targetComputer.needsRepairing,
+                      shareStatus: this.shareStatus,
+                      pendingMessageCount: this.pendingMessageCount,
+                      onOpenRoute: (r: string) => { this.openRoute(r); },
+                      onGoDevicesTab: () => { this.selectTab(0); },
+                      onCameraQuickSend: () => { this.handleCameraQuickSend(); }
+                    })
+                  }
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+              .tabBar(this.CustomNativeTabBar('传输', $r('sys.symbol.arrow_left_arrow_right'), 20, 1, 'tab-transfers'))
+
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    SettingsPrivacyView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      targetComputerName: this.pairedComputerName(),
+                      pairedEndpoint: this.pairedEndpoint(),
+                      pairedDeviceId: this.pairedDeviceId(),
+                      onOpenQrPair: () => { this.openRoute('QrPair'); },
+                      onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
+                    })
+                  }
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+              .tabBar(this.CustomNativeTabBar('设置', $r('sys.symbol.gearshape'), 20, 2, 'tab-settings'))
+            }
+            .width('100%')
+            .height('100%')
+            .vertical(false)
+            .barPosition(BarPosition.End)
+            .scrollable(true)
+            .attributeModifier(this.floatingTabsModifier)
+            .onChange((idx: number) => {
+              this.selectTab(idx, false);
+            })
+
+            // 顶部悬浮毛玻璃标题栏（覆盖状态栏区域，与全屏连续渐变自然融合）
+            Row({ space: 10 }) {
+              Image($r('app.media.app_icon'))
+                .width(30)
+                .height(30)
+                .borderRadius(8)
+                .objectFit(ImageFit.Contain)
+                .draggable(false)
+              Text('鸿窗互联')
+                .fontSize(25)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+            }
+            .width('100%')
+            .height(56 + this.topSafeInsetVp)
+            .padding({ left: 20, right: 20, top: this.topSafeInsetVp })
+            .alignItems(VerticalAlign.Center)
+            .backgroundColor($r('app.color.header_glass_bg'))
+            .backdropBlur(20)
           }
           .width('100%')
-          .padding({ left: 16, right: 16, top: 12 })
+          .height('100%')
 
-          Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
-            TabContent() {
-              Scroll() {
-                DevicesTabView({
-                  hasPairing: this.hasActiveTargetPairing(),
-                  pairedEndpoint: this.pairedEndpoint(),
-                  pairedDeviceId: this.pairedDeviceId(),
-                  onOpenRoute: (r: string) => { this.openRoute(r); },
-                  onRefreshPairing: () => { this.refreshSavedPairing(); }
-                })
-              }
-              .width('100%')
-              .height('100%')
-              .align(Alignment.Top)
+          // 非 API 26 / 不支持沉浸光感材质时降级为自定义毛玻璃悬浮胶囊底栏
+          if (!this.liquidGlassActive) {
+            Row({ space: 12 }) {
+              this.FloatingTabItem('设备', 'devices', 0, 'tab-devices')
+              this.FloatingTabItem('传输', 'transfer', 1, 'tab-transfers')
+              this.FloatingTabItem('设置', 'settings', 2, 'tab-settings')
             }
-            .tabBar(this.TabBuilder('设备', 0, 'tab-devices'))
-
-            TabContent() {
-              Scroll() {
-                TransfersTabView({
-                  hasPairing: this.hasActiveTargetPairing(),
-                  targetComputerName: this.pairedComputerName(),
-                  isTargetOnline: this.targetComputer.isOnline,
-                  needsRepairing: this.targetComputer.needsRepairing,
-                  shareStatus: this.shareStatus,
-                  pendingMessageCount: this.pendingMessageCount,
-                  onOpenRoute: (r: string) => { this.openRoute(r); },
-                  onGoDevicesTab: () => { this.currentTab = 0; }
-                })
-              }
-              .width('100%')
-              .height('100%')
-              .align(Alignment.Top)
-            }
-            .tabBar(this.TabBuilder('传输', 1, 'tab-transfers'))
+            .width('90%')
+            .height(56)
+            .padding(6)
+            .margin({ bottom: 18 + this.bottomSafeInsetVp })
+            .borderRadius(28)
+            .backgroundColor($r('app.color.floating_bar_bg'))
+            .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 22, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 8 })
           }
-          .layoutWeight(1)
-          .onChange((idx: number) => {
-            this.currentTab = idx;
-            this.refreshSavedPairing();
-          })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor($r('app.color.page_bg'))
       }
       .mode(NavigationMode.Stack)
       .hideTitleBar(true)
+      .backgroundColor(Color.Transparent)
       .onNavBarStateChange((isVisible: boolean) => { if (isVisible) { this.refreshSavedPairing(); } })
       .navDestination(this.PageRouter)
 
@@ -978,7 +1282,7 @@ struct Index {
           Column()
             .width('100%')
             .height('100%')
-            .backgroundColor('#66000000')
+            .backgroundColor('#4D000000')
             .onClick(() => {
               this.cancelActionModal();
             })
@@ -1005,23 +1309,23 @@ struct Index {
               }
 
               Row({ space: 12 }) {
-                Button('取消 (' + String(this.actionModalCountdownSec) + 's)')
+                Button('取消 (' + String(this.actionModalCountdownSec) + 's)', { type: ButtonType.Capsule })
                   .id('action-modal-dismiss')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .attributeModifier(pillGlass('secondary'))
                   .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => {
                     this.cancelActionModal();
                   })
 
-                Button(this.actionModal.confirmLabel)
+                Button(this.actionModal.confirmLabel, { type: ButtonType.Capsule })
                   .id('action-modal-confirm')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.brand_primary'))
+                  .attributeModifier(pillGlass('primary'))
                   .fontColor('#FFFFFF')
                   .onClick(() => {
                     this.confirmActionModalJump();
@@ -1030,13 +1334,15 @@ struct Index {
               .width('100%')
             }
             .width('100%')
-            .padding(20)
-            .borderRadius(20)
+            .padding(22)
+            .borderRadius(28)
             .backgroundColor($r('app.color.modal_card_bg'))
-            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, bottom: 24 })
+          .padding({ left: 16, right: 16, bottom: 24 + this.bottomSafeInsetVp })
         }
         .width('100%')
         .height('100%')
@@ -1049,7 +1355,7 @@ struct Index {
           Column()
             .width('100%')
             .height('100%')
-            .backgroundColor('#66000000')
+            .backgroundColor('#4D000000')
             .onClick(() => {
               this.cancelClipboardModal();
             })
@@ -1067,12 +1373,12 @@ struct Index {
                 .width('100%')
 
               Row({ space: 12 }) {
-                Button('取消 (' + String(this.clipboardCountdownSec) + 's)')
+                Button('取消 (' + String(this.clipboardCountdownSec) + 's)', { type: ButtonType.Capsule })
                   .id('foreground-clipboard-dismiss')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .attributeModifier(pillGlass('secondary'))
                   .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => {
                     this.cancelClipboardModal();
@@ -1106,18 +1412,22 @@ struct Index {
               .width('100%')
             }
             .width('100%')
-            .padding(20)
-            .borderRadius(20)
+            .padding(22)
+            .borderRadius(28)
             .backgroundColor($r('app.color.modal_card_bg'))
-            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, bottom: 24 })
+          .padding({ left: 16, right: 16, bottom: 24 + this.bottomSafeInsetVp })
         }
         .width('100%')
         .height('100%')
         .zIndex(100)
       }
     }
+    .width('100%')
+    .height('100%')
   }
 }
