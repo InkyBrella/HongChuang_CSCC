@@ -6,6 +6,7 @@ import { http } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ScreenShareStatus } from '../model/FrontendModels';
 import { TargetComputerHeaderCard } from './TabsAndDetailViews';
+import { pillGlass } from './ImmersiveGlass';
 import { canSavePairing, savePairing, setPairingFilesDir } from '../pairing/PairingAsset';
 import { PairingInvitation, parsePairedDeviceResponse, parsePairingCode } from '../pairing/PairingCode';
 import {
@@ -328,28 +329,30 @@ export struct QrPairView {
           .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
-        Text('在 Windows 电脑端打开鸿窗互联，点击顶部「配对二维码」，使用手机相机扫描并在电脑端点击「允许此设备配对」。')
+        Text('扫描电脑端「配对二维码」并确认允许连接')
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
         if (this.hasPairing && this.currentComputerName.length > 0) {
-          Text(`当前默认电脑：${this.currentComputerName}（扫码新电脑将设为新的默认连接设备）`)
+          Text(`当前默认：${this.currentComputerName}`)
             .fontSize(12)
             .fontColor($r('app.color.text_muted'))
         }
 
-        Button(this.isScanning ? '正在打开相机…' : '打开相机扫描配对码')
+        Button(this.isScanning ? '正在打开相机…' : '打开相机扫描配对码', { type: ButtonType.Capsule })
           .id('qr-pair-scan')
           .width('100%')
-          .height(42)
-          .backgroundColor($r('app.color.brand_primary'))
-          .fontColor('#FFFFFF')
+          .height(44)
+          .attributeModifier(pillGlass((!this.isScanning && !this.isPairing) ? 'primary' : 'disabled'))
+          .fontColor((!this.isScanning && !this.isPairing) ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isScanning && !this.isPairing)
           .onClick(() => { this.scanPairingCode(); })
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       if (this.preview !== undefined) {
@@ -366,18 +369,18 @@ export struct QrPairView {
             .fontColor($r('app.color.status_success_fg'))
 
           Row({ space: 10 }) {
-            Button(this.isPairing ? '正在配对…' : (this.hasPairing ? '确认添加并设为默认' : '确认配对'))
+            Button(this.isPairing ? '正在配对…' : (this.hasPairing ? '确认添加并设为默认' : '确认配对'), { type: ButtonType.Capsule })
               .id('qr-pair-confirm')
               .layoutWeight(1)
-              .height(40)
-              .backgroundColor($r('app.color.brand_primary'))
+              .height(42)
+              .attributeModifier(pillGlass(!this.isPairing ? 'primary' : 'disabled'))
               .fontColor('#FFFFFF')
               .enabled(!this.isPairing)
               .onClick(() => { this.confirmPairing(); })
-            Button('取消')
+            Button('取消', { type: ButtonType.Capsule })
               .layoutWeight(1)
-              .height(40)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .height(42)
+              .attributeModifier(pillGlass(!this.isPairing ? 'secondary' : 'disabled'))
               .fontColor($r('app.color.btn_secondary_text'))
               .enabled(!this.isPairing)
               .onClick(() => { this.preview = undefined; })
@@ -537,12 +540,12 @@ export struct ScreenShareView {
             .fontSize(11)
             .fontColor(this.isSharing() ? $r('app.color.status_success_fg') : $r('app.color.brand_primary'))
             .backgroundColor(this.isSharing() ? $r('app.color.status_success_bg') : $r('app.color.brand_soft_bg'))
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .borderRadius(4)
+            .padding({ left: 10, right: 10, top: 3, bottom: 3 })
+            .borderRadius(999)
         }
         .width('100%')
 
-        Text('单向无声共享：仅在电脑独立投屏窗口呈现手机画面，每次发起均经系统录屏弹窗授权，结束即刻清屏。')
+        Text('单向无声投射，每次由系统弹窗授权，结束即刻清屏')
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
 
@@ -553,28 +556,30 @@ export struct ScreenShareView {
         }
 
         if (this.isSharing()) {
-          Button('停止屏幕共享')
+          Button('停止屏幕共享', { type: ButtonType.Capsule })
             .id('stop-screen-share')
             .width('100%')
-            .height(42)
-            .backgroundColor('#D93026')
+            .height(44)
+            .attributeModifier(pillGlass('dangerSolid'))
             .fontColor('#FFFFFF')
             .onClick(() => this.onStopShare())
         } else {
-          Button('发起屏幕共享')
+          Button('发起屏幕共享', { type: ButtonType.Capsule })
             .id('request-screen-share')
             .width('100%')
-            .height(42)
-            .backgroundColor(this.hasPairing ? $r('app.color.brand_primary') : $r('app.color.btn_disabled_bg'))
+            .height(44)
+            .attributeModifier(pillGlass(this.hasPairing ? 'primary' : 'disabled'))
             .fontColor(this.hasPairing ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(this.hasPairing)
             .onClick(() => this.onRequestShare())
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 12 }) {
@@ -588,7 +593,9 @@ export struct ScreenShareView {
             .layoutWeight(1)
             .fontSize(12)
             .height(38)
-            .backgroundColor(this.resolutionPreset === '720p' ? $r('app.color.brand_primary') : $r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(this.presetSwitchable()
+              ? (this.resolutionPreset === '720p' ? 'primary' : 'secondary')
+              : 'disabled'))
             .fontColor(this.resolutionPreset === '720p' ? '#FFFFFF' : $r('app.color.btn_secondary_text'))
             .enabled(this.presetSwitchable())
             .onClick(() => {
@@ -599,7 +606,9 @@ export struct ScreenShareView {
             .layoutWeight(1)
             .fontSize(12)
             .height(38)
-            .backgroundColor(this.resolutionPreset === '1080p' ? $r('app.color.brand_primary') : $r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(this.presetSwitchable()
+              ? (this.resolutionPreset === '1080p' ? 'primary' : 'secondary')
+              : 'disabled'))
             .fontColor(this.resolutionPreset === '1080p' ? '#FFFFFF' : $r('app.color.btn_secondary_text'))
             .enabled(this.presetSwitchable())
             .onClick(() => {
@@ -620,7 +629,7 @@ export struct ScreenShareView {
             })
         }
         .width('100%')
-        Text('开关供实验 E8 对照验证，调整于下一次会话生效。')
+        Text('开启后可限制在途未确认帧数，降低弱网下的投屏延迟，调整于下一次会话生效。')
           .fontSize(12)
           .fontColor($r('app.color.text_muted'))
         if (!this.presetSwitchable()) {
@@ -630,9 +639,11 @@ export struct ScreenShareView {
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 8 }) {
@@ -665,9 +676,11 @@ export struct ScreenShareView {
           .fontColor($r('app.color.text_secondary'))
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 8 }) {
@@ -693,15 +706,17 @@ export struct ScreenShareView {
             .width('100%')
             .textAlign(TextAlign.Center)
         }
-        Text('无需切去第三方秒表应用：另一台手机 240fps 慢动作同框拍下手机屏与电脑屏，即可完成实验 E6 玻璃到玻璃延迟标定。')
+        Text('无需切去第三方秒表应用，开启后可配合另一台手机慢动作同框拍摄以估算端到端画面延迟。')
           .fontSize(12)
           .fontColor($r('app.color.text_muted'))
       }
       .id('screen-glass-timer')
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
