@@ -1,6 +1,6 @@
 # Windows → HarmonyOS 反向文件与打包分享契约
 
-本规范定义电脑向已配对鸿蒙手机显式分享单个文件（零拷贝直通）或多文件/文件夹（无压缩流式 ZIP 打包）的发现、逐块摘要下发、服务端无锁并发读取、临时包生命周期清理，以及手机端基于鸿蒙公共下载目录直写与同目录原子重命名的零冗余接收流程。实现位于 `windows/HongChuangLink.Host/ShareStore.cs`、`windows/HongChuangLink.Host/SharePackageBuilder.cs` 与 `harmonyos/entry/src/main/ets/download/`。
+本规范定义电脑向已配对鸿蒙手机显式分享单个文件（零拷贝直通）或多文件/文件夹（无压缩流式 ZIP 打包）的发现、逐块摘要下发、队列序号串联接收、服务端无锁并发读取、临时包生命周期清理，以及手机端基于鸿蒙公共下载目录直写与同目录原子重命名的零冗余接收流程。实现位于 `windows/HongChuangLink.Host/ShareStore.cs`、`windows/HongChuangLink.Host/SharePackageBuilder.cs` 与 `harmonyos/entry/src/main/ets/download/`。
 
 ---
 
@@ -28,11 +28,14 @@
     "<块 1 的 64 位小写十六进制 SHA-256>",
     "<块 2 的 64 位小写十六进制 SHA-256>",
     "<块 3 的 64 位小写十六进制 SHA-256>"
-  ]
+  ],
+  "queueIndex": 1,
+  "queueTotal": 3
 }
 ```
 
-当电脑端发布新分享或取消分享时，宿主同时通过控制平面 `/v1/control` 实时广播 `offer_changed` 帧通知在线手机刷新。
+- `queueIndex`（从 `1` 开始）与 `queueTotal` 为可选安全正整数字段（客户端 `validDownloadOffer` 校验其存在时须满足 `Number.isSafeInteger` 且 `>= 1`）：仅在 Windows 端选择多个文件**分别发送**且满足 `queueTotal > 1` 与 `1 <= queueIndex <= queueTotal` 时由 `ShareStore` 填充（单文件与 `PublishOwnedTempFileAsync` 打包临时 ZIP 路径均为 `null`/省略）。
+- 当电脑端发布新分享或取消分享时，宿主同时通过控制平面 `/v1/control` 实时单播 `offer_changed` 帧（同步附带可选 `queueIndex`/`queueTotal`）通知在线手机刷新。HarmonyOS 前台接收页（`DownloadPanel`）若当前正处于下载、校验或断点草稿态，收到新 `offer_changed` 时不打断当前任务，仅置位 `pendingAutoRefresh` 待完成后自动刷新；通过直写路径（`saved_direct`）完成且 `queueIndex < queueTotal` 时置位 `awaitingNextQueueAfterOfferId` 与 `autoStartOnRefresh` 立即拉取下一项并自动衔接下载（若电脑端尚未切换仍返回已完成 `offerId` 则停留在等待态，待后续 `offer_changed` 到达再衔接，避免重复下载）；另存回退路径完成后触发异步刷新而不自动启动下一项；用户取消下载或队列结束时清空等待态。
 
 `chunkSize` 由电脑端按文件大小选择，规则与上传方向一致：`size <= 256 MiB` 为 1 MiB，`size <= 2 GiB` 为 2 MiB，更大为 4 MiB。手机端必须使用详情中的 `chunkSize` 计算分块偏移。
 

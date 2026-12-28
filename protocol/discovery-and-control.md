@@ -131,7 +131,7 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 | 服务端 → 客户端 | `{"type":"pong","ts":1733800000000}` | 心跳回显 |
 | 客户端 → 服务端 | `{"type":"clock.sync","t1":1765623360123456}` | 四时间戳时钟同步探测（`t1` 为客户端发送时刻 Unix 微秒时间戳） |
 | 服务端 → 客户端 | `{"type":"clock.sync.ack","t1":1765623360123456,"t2":1765623362016100,"t3":1765623362016145}` | 时钟同步回显（`t2`、`t3` 分别为服务端收到与回发时刻 Unix 微秒时间戳） |
-| 服务端 → 客户端 | `{"v":1,"seq":5,"id":"...","ts":1765623365000,"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576,"payload":{...}}` | 电脑发布或取消分享文件时写入各已配对设备事件队列并单播推送（顶层保留兼容字段，`payload` 携带标准事件体） |
+| 服务端 → 客户端 | `{"v":1,"seq":5,"id":"...","ts":1765623365000,"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576,"queueIndex":1,"queueTotal":3,"payload":{...}}` | 电脑发布或取消分享文件时写入各已配对设备事件队列并单播推送（顶层保留兼容字段，`payload` 携带标准事件体；多文件分别发送时可选携带 `queueIndex`/`queueTotal`） |
 | 服务端 → 客户端 | `{"v":1,"seq":6,"id":"...","ts":1765623400123,"type":"message.new","payload":{"messageId":"...","kind":"text","title":"...","content":"...","createdAtMs":1765623400123,"senderName":"..."}}` | 电脑向该特定手机发送文本或链接消息（严格单设备入队与单播，详见 [messages.md](messages.md)） |
 | 客户端 → 服务端 | `{"type":"message.ack","messageId":"...","seq":6}` | 手机确认已持久化接收电脑消息，服务端据此标记 `DeliveredToPeer = true` |
 | 服务端 → 客户端 | `{"type":"preferences","autoScanEnabled":true,"autoConnectMode":"defaultOnly"}` | 同步三级自动连接策略（`never` \| `defaultOnly` \| `allPaired`） |
@@ -147,6 +147,10 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 **验签前下行控制帧暂存回放**：
 - 服务端在推送 `hello` 后可能紧随下发 `remote_control_state` 等状态帧。HarmonyOS 端维护每连接有界缓冲队列 `pendingFramesBeforeAuth`（上限 `32` 帧），在 `serverProof` 钉扎验签完成前按序暂存非 `hello` 下行帧，验签通过后再依次回放，避免重连瞬间的状态帧丢失。
 
+**多文件分别发送队列序号与监听管理（`offer_changed`）**：
+- 当 Windows 端选择多个文件**分别发送**（且 `queueTotal > 1`、`1 <= queueIndex <= queueTotal`）时，`offer_changed` 的顶层与 `payload` 均附带可选正整数字段 `queueIndex` 与 `queueTotal`（单文件与临时 ZIP 打包分享置 `null`/省略）；HarmonyOS 端优先读取 `payload` 中的字段，缺失时回退读顶层字段。
+- `ControlChannelManager` 对 `onOfferChanged` 监听器去重注册、派发前复制快照并提供 `offOfferChanged` 解绑；接收页按 `queueIndex`/`queueTotal` 实时刷新并衔接自动连收（详见 [reverse-transfer.md](reverse-transfer.md#11-分享详情-json-结构)）。
+
 **四时间戳微秒级时钟偏移估计（供跨端事件对齐与阶段 P4 媒体分跳延迟标定）**：
 - 客户端在控制通道认证后立即发起一次并以 **5 秒**间隔采样发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（使用单调运行时间计算 RTT，攒满 **8 个有效样本**收敛后自动降频至 **60 秒**低功耗巡检）。
 - 单次往返时延 $\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$，服务端相对客户端的时钟偏移 $\theta = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$。
@@ -156,8 +160,9 @@ $$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \p
 - **空闲检测**：服务端接收循环设 **45 秒空闲超时**，超时未收到任何帧即关闭连接并标记设备离线；HarmonyOS 客户端启用 WebSocket 原生心跳（`pingInterval: 20, pongTimeout: 15`）及 45 秒入站活性检查。
 - **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
 - **顺应后台冻结策略与传输长时任务**：
-  - 当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
-  - 当存在活跃的大文件上传、下载或无声屏幕投屏会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `["dataTransfer"]`、`["audioRecording"]` 或两者并存），采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流推送 `NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW`（`typeCode: 8`、`SlotType.LIVE_VIEW`、`downloadTemplate`）实况窗进度通知（系统环境不支持时平滑回退 `BASIC_TEXT`），并监听 `continuousTaskCancel` 系统取消事件（触发时主动停止投屏采集并安全暂停在途上传/下载且保留已落盘 `.part` 与续传草稿）；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
+  - 默认情况下，当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
+  - **可选「后台保持连接（`multiDeviceConnection`）」待命模式（默认关闭）**：用户显式开启该开关，且仍存在至少一台未失效（`needsRepairing !== true`）的已配对电脑或任一在线连接时，仅允许在前台状态启动 `multiDeviceConnection` 长时任务（系统托管常驻通知；退回后台前已启动时持续保持）并保留 UDP `45876` 发现应答器（电脑断开或闪断后仍可从电脑端发送 `hcl_connect` 重连）；上传/下载任务收尾时同步核查 `!isMultiDeviceKeepAliveRunning()` 以防误挂起控制通道。关闭开关、撤销/删除全部配对或系统触发 `continuousTaskCancel` 时立即释放并回落挂起。后台实时收到电脑文件、文本或撤销授权时，分别经 `LEVEL_HIGH` 槽位（文件/撤销用 `SERVICE_INFORMATION`，消息用 `SOCIAL_COMMUNICATION`）与独立通知 ID（`2101`/`2102`/`2103`，不与长时任务通知 `2026` 冲突）发布 `NOTIFICATION_CONTENT_BASIC_TEXT` 系统顶部横幅通知并携带 `hcl_quick_action` `WantAgent` 直达对应页面（`ReceiveShare` / `SendConfirm` / `Home`）。
+  - 当存在活跃的大文件上传、下载、无声屏幕投屏或已开启的后台待命会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `"dataTransfer"`、`"audioRecording"`、`"multiDeviceConnection"`），活跃传输期间采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流推送 `NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW`（`typeCode: 8`、`SlotType.LIVE_VIEW`、`downloadTemplate`）实况窗进度通知（系统环境不支持时平滑回退 `BASIC_TEXT`），并监听 `continuousTaskCancel` 系统取消事件（触发时主动停止投屏采集/待命应答器并安全暂停在途上传/下载且保留已落盘 `.part` 与续传草稿）；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
 
 ### 3.4 每设备单调序号事件队列、服务端纪元与字节预算分页补拉（`GET /v1/events`）
 
