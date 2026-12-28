@@ -42,12 +42,12 @@
 | HarmonyOS 发送确认页、系统分享桥接及 Windows 双向文本/链接消息页 | **✅ 已清零**：完整支持 `POST /v1/messages` 64 KiB 幂等投递、首选项离线待发队列、电脑→手机离线重挂与 `serverEpoch` 字节分页补拉、系统分享 `ohos.want.action.sendData` | 阶段 P3 & P4.5 |
 | HarmonyOS 共享屏幕页及 Windows 独立实时投屏窗口 | **✅ 已清零**：完整支持 `libhcl_screen.so` 原生无声采集 + 硬件 TSVC H.264 编码、横竖屏自适应与黑边剥离、接收端 `screen.ack` 0–3 级拥塞流控、隐私窗口遮罩、Windows 流式 Media Foundation 解码 + SSE2 SIMD `NV12→BGRA` 呈现与毫秒电子秒表 | 阶段 P4 & P4.5 |
 | 单向无线触控板 / PPT 翻页遥控与手机电量同步 | **✅ 已清零**：复用 `WSS /v1/control` 实现 `batteryInfo` 纯内存电量同步、严格白名单与限流（`left_up` 豁免）、`Win32RemoteInputInjector`（默认关闭、遵守 UIPI、急停与 `ReleaseHeldInputs()`）、柔红玻璃警示条及鸿蒙 `RemoteControlView` 触控板与 3D 滚轮 | V0.2.0 |
-| 多文件/文件夹无压缩打包与跨端系统生态集成 | **✅ 已清零**：`SharePackageBuilder` 无压缩 ZIP 打包与 24h 孤儿包清理、Windows 第 7 工程 `HongChuangLink.ShellExt`（`HKCU` 免管理员右键菜单 + 仅当前用户命名管道）、纯 Win32 托盘与 `--minimized` 自启、HarmonyOS API 26 光感玻璃材质、系统多文件分享（`maxFileSupported: 50`）、`cameraPicker` 免权限拍照直传、4 项桌面快捷方式、2×2 FormKit 万能卡片与 `HapticsService` 触感 | V0.2.0 |
+| 多文件/文件夹无压缩打包与跨端系统生态集成 | **✅ 已清零**：`SharePackageBuilder` 无压缩 ZIP 打包与 24h 孤儿包清理、Windows 第 7 工程 `HongChuangLink.ShellExt`（`HKCU` 免管理员右键菜单 + 仅当前用户命名管道）、纯 Win32 托盘与 `--minimized` 自启、HarmonyOS API 26 光感玻璃材质、系统多文件分享（`maxFileSupported: 50`）、`cameraPicker` 免权限拍照直传、4 枚 App 同款桌面快捷图标、2×2 FormKit 四态万能卡片与 `HapticsService` 独立开关触感；并完成双端 `0.2.0` 版本收口、右键扩展清理前文件锁探测、窄窗 DPI 最小尺寸 `720×540` 与去默认星号、多文件分别发送队列序号与自动连收、可选 `multiDeviceConnection` 后台待命与 `LEVEL_HIGH` 顶部横幅通知 | V0.2.0 |
 
 ## 4. 最终提交前人工核查清单
 
 - [x] `docs/base-version.md`、`docs/ai-usage.md`、`THIRD-PARTY-NOTICES.md`、`README.md` 与 `docs/design-document.md` 中团队实名分工、基础版本归属、应用图标来源（Gemini 生成）及百度网盘视频链接已全部填实，全仓已无残留待填标记。
-- [x] 全套 **102 项**标准 `xUnit` 测试（`dotnet test`；原 29 项 + 电量同步 4 项 + 遥控协议 60 项 + 无压缩打包 9 项）、Windows **7 工程**（含 `HongChuangLink.ShellExt`）Release `-warnaserror` 零警告编译及最新 HarmonyOS API 26 `hvigorw assembleHap` 编译均已通过；除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外，其余全部受控文件无 UTF-8 BOM。
+- [x] 双端源码版本均已统一升至 **`0.2.0`**（HarmonyOS `versionName 0.2.0` / `versionCode 2000000`，Windows `Version 0.2.0`）；全套 **102 项**标准 `xUnit` 测试（`dotnet test`；原 29 项 + 电量同步 4 项 + 遥控协议 60 项 + 无压缩打包 9 项）、Windows **7 工程**（含 `HongChuangLink.ShellExt`）Release `-warnaserror` 零警告编译及最新 HarmonyOS API 26 `hvigorw assembleHap` 编译均已通过；除 Inno Setup 6 脚本 `windows/installer/HongChuangLink.iss` 因工具 Unicode 约定保留 UTF-8 BOM 外，其余全部受控文件无 UTF-8 BOM。
 - [x] 实验 E1、E2、E4、E5、E7、E8、E10、E11 多轮自动化原始 JSON、E3 确定性崩溃快照检验原始 JSON、真机采样 JSON（`p2-*`）与 E9 真机 8 步矩阵实录及 3 份可单机复现的操作系统教学实验指导书（含一键校验脚本 `verify-labs.ps1`）已完整归档；演示视频采用 `1080p · 239.76 fps`（约 `240fps`）录制并上传百度网盘，E6 慢动作双屏秒表抽帧读数已回填至基准报告与设计文档。
 - [x] 已执行 `git push gitlab main`（使用 HTTPS 凭据）推送至希冀官方 GitLab，并已通过无痕窗口确认百度网盘演示视频链接可正常打开；提交平台仅填写纯仓库地址（勿加末尾斜杠或多余字符）。
 

@@ -46,7 +46,7 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 V0.2.0 新增使用的双端操作系统原生接口均由操作系统或官方 SDK 原生提供，不涉及任何外部第三方库：
 - **Windows 原生**：`user32.dll` `SendInput`（受 UIPI 限制的默认关闭单向输入注入）、`Shell_NotifyIconW`（纯 Win32 系统托盘与 `TaskbarCreated` 重建）、`HKCU\Software\Classes` 免管理员 COM 外壳扩展与 `HKCU\...\Run` 开机自启、`PipeOptions.CurrentUserOnly` 当前用户命名管道及 `System.IO.Compression.ZipArchive`（`NoCompression`）。
-- **HarmonyOS NEXT API 26 原生**：`@kit.BasicServicesKit`（`batteryInfo` 电量读取）、`@kit.FormKit`（2×2 桌面万能服务卡片）、`@kit.CameraKit`（`cameraPicker` 免 `CAMERA` 敏感权限系统拍照直传）、`@kit.SensorServiceKit`（`vibrator` 与普通权限 `ohos.permission.VIBRATE` 线性马达触感反馈）、`@kit.ArkUI`（`uiMaterial` / `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质）。
+- **HarmonyOS NEXT API 26 原生**：`@kit.BasicServicesKit`（`batteryInfo` 电量读取）、`@kit.FormKit`（2×2 桌面万能服务卡片）、`@kit.CameraKit`（`cameraPicker` 免 `CAMERA` 敏感权限系统拍照直传）、`@kit.SensorServiceKit`（`vibrator` 与普通权限 `ohos.permission.VIBRATE` 线性马达触感反馈）、`@kit.BackgroundTasksKit`（可选默认关闭的 `multiDeviceConnection` 后台保活长时任务）、`@kit.NotificationKit`（`LEVEL_HIGH` 后台实时提醒横幅通知，独立通知 ID `2101`/`2102`/`2103`）、`@kit.ArkUI`（`uiMaterial` / `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质）。
 
 ## 5. 测试数据
 
@@ -58,7 +58,7 @@ V0.2.0 新增使用的双端操作系统原生接口均由操作系统或官方 
 
 | 资源 | 位置 | 来源与授权 |
 | --- | --- | --- |
-| 应用图标与启动分层图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 使用 Gemini（Google）生成并由参赛团队裁切导出适配双端各分辨率规格；不含第三方版权商标或图库素材 |
+| 应用图标、启动分层图标与 4 枚快捷方式图标（`shortcut_*.png`） | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 使用 Gemini（Google）生成并由参赛团队裁切导出适配双端各分辨率规格（快捷方式图标对齐 App「传输」页风格）；不含第三方版权商标或图库素材 |
 
 ## 7. 复制或改写的外部代码
 

@@ -33,7 +33,7 @@
 | **ToDesk / 向日葵（鸿蒙版）** | 支持 | 支持 | 支持远程桌面 | **否**（依赖账号体系与公网信令/中转服务器） | 是 | 闭源商业远程控制软件 |
 | **LocalSend / KDE Connect** | 主流开源跨平台工具，**尚未官方覆盖 HarmonyOS NEXT 原生端投屏与硬件密钥架构** | 支持基础传输 | LocalSend 不支持投屏 | 是 | 是 | 开源（MIT / GPL），但 2025–2026 年仍暴露多项局域网信任、路径遍历与未认证解绑高危 CVE（见下表） |
 | **基于 `hdc` 的投屏工具** | 支持任意电脑 | 仅调试命令拷文件 | 支持 | 是 | **否（强依赖开发者模式与调试授权，高权限攻击面大）** | 部分开源，无应用层带外配对与设备级鉴权 |
-| **鸿窗互联（本项目）** | 原生支持（HarmonyOS NEXT API 26 ↔ Windows 11，含单向安全触控板/PPT 遥控与跨端系统集成） | **支持（最大 8 GiB，写透屏障 + 崩溃快照检验 0 违例 + 无压缩 ZIP 打包 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
+| **鸿窗互联（本项目）** | 原生支持（HarmonyOS NEXT API 26 与 Windows 11 双向互通，含单向安全触控板/PPT 遥控与跨端系统集成） | **支持（最大 8 GiB，写透屏障 + 崩溃快照检验 0 违例 + 无压缩 ZIP 打包 + 零冗余直写保存）** | **支持（原生 Surface 直通 H.264 TSVC 硬编 + 接收端 ACK 在途窗口流控）** | **是（100% 纯局域网自足，零云端依赖）** | **是（标准用户态应用 API）** | **Apache-2.0 全栈开源 + 6 册自足线级协议 + 真机网络栈缺陷实证 + `.NET` 第二参考客户端 + 3 门配套 OS 教学实验** |
 
 > **说明 — 本项目的核心定位**：2025 年底华为 HarmonyOS 6「鸿蒙星河互联」打通了 iOS/macOS，但面向**非华为品牌 Windows 11 电脑**的官方全功能生态依然封锁（微软 Phone Link 亦不支持纯血鸿蒙）。本项目并非商业软件功能复刻，而是面向操作系统设计赛构建一套**全栈开源、协议自足、安全与持久化不变式可枚举检验、性能与尾延迟可复现度量**的跨异构操作系统协同参考实现，并将研发过程中发现的真实系统网络栈跨 CA 连接复用缺陷（实验 E9）、文件系统持久化屏障崩溃快照检验（实验 E3）与受限带宽排队缓冲膨胀流控（实验 E8）转化为可单机复现的高校操作系统教学实验平台。
 
@@ -69,7 +69,7 @@ HarmonyOS 分布式软总线在**同源操作系统设备**之间提供内核与
 ### 2.2 明确排除的非目标（Non-Goals）
 - **不实现电脑端反向键鼠控制手机（但支持经授权的手机端单向安全遥控电脑）**：HarmonyOS NEXT 出于系统安全隔离，禁止普通第三方应用向其他应用或桌面注入全局触摸/键盘事件；借助 `hdc` 调试通道注入则违背“免开发者调试模式”的安全底线。与之区分的是，本系统支持**手机端单向作为无线触控板与 PPT/媒体翻页遥控器安全操控电脑**（默认关闭、严格白名单与限流、严格遵守 Windows UIPI 不提权，详见 §6.7 与 `protocol/discovery-and-control.md` §3.5）。
 - **不采集与传输投屏音频**：聚焦课堂演示、代码/文档审阅与移动应用展示场景；按鸿蒙 `AVScreenCapture` 与后台录屏保活约束配置音频结构后，麦克风显式关闭（`SetMicrophoneEnabled(false)`），内录音频缓冲在原生回调内直接丢弃释放，绝不编码或发往网络。
-- **不维持无长时任务支撑的后台常驻网络唤醒**：不接入第三方公网推送云，亦不采用违规后台保活黑科技；应用退至后台且无活跃文件传输或投屏时，主动断开控制 WebSocket 让应用自然接受系统挂起。
+- **不维持无长时任务支撑的后台常驻网络唤醒**：不接入第三方公网推送云，亦不采用违规后台保活黑科技。默认情况下，应用退至后台且无活跃文件传输或投屏时，主动断开控制 WebSocket 让应用自然接受系统挂起；`v0.2.0` 新增**默认关闭的用户可选「后台保持连接」待命模式**，仅在用户显式开启且仍存在可用配对电脑时依赖合规 `BackgroundTasksKit` 的 `multiDeviceConnection` 长时任务（系统托管常驻通知）与 UDP 发现应答器待命，并在实时收到文件/文本/撤销时通过 `NotificationKit` `LEVEL_HIGH` 槽位发布顶部横幅通知（关闭开关、撤销全部配对或系统触发 `continuousTaskCancel` 即刻释放回落挂起）。
 
 ---
 
@@ -82,10 +82,10 @@ HarmonyOS 分布式软总线在**同源操作系统设备**之间提供内核与
 ```mermaid
 flowchart TB
     subgraph HMOS["HarmonyOS NEXT 客户端 (ArkTS + C++17 NAPI, API 26)"]
-        UI_H["ArkUI 界面与生态接入层: 光感玻璃底栏 / ScanKit / PasteButton / 多文件分享 / CameraShare / Shortcuts / 2x2 万能卡片 / Haptics"]
+        UI_H["ArkUI 界面与生态接入层: 光感玻璃底栏 / ScanKit / PasteButton / 多文件分享 / CameraShare / 4枚同款Shortcuts / 2x2四态卡片 / 独立开关Haptics"]
         ENG_H["业务与流控引擎层: UploadClient / DownloadTask / MessageClient / RemoteControlView / ScreenShareSession + libhcl_screen.so"]
         SEC_H["信任与会话隔离层: DeviceKeyAuth (HUKS P-256 / AssetStore) + TrustedDeviceSession (四元组隔离 rcp.Session 池)"]
-        LIFE_H["生命周期与发现层: LanDiscoveryManager + ControlChannelManager (batteryInfo / 验签前暂存队列) + BackgroundTransferService"]
+        LIFE_H["生命周期与发现层: LanDiscoveryManager + ControlChannelManager (batteryInfo / 验签前暂存队列) + BackgroundTransferService (含可选multiDeviceConnection待命)"]
         UI_H --> ENG_H --> SEC_H --> LIFE_H
     end
 
@@ -126,7 +126,7 @@ stateDiagram-v2
     连接中 --> 挑战重试: HTTP 409 challenge_expired (时钟跳变/弱网超时，自动重新申请挑战)
     挑战重试 --> 连接中: 立即重发起新挑战
     连接中 --> 需重新配对: HTTP 401 unauthorized (仅标记needsRepairing，绝不清空用户待发消息队列)
-    前台在线 --> 后台挂起: 退至后台且无活跃上传/下载/投屏(主动关闭WSS释放系统资源)
+    前台在线 --> 后台挂起: 默认且未开启后台保持连接、无活跃传输/投屏(主动关闭WSS释放资源)
     后台挂起 --> 连接中: 回到前台自动重连 + 校验serverEpoch分页补拉离线事件
     前台在线 --> 手动已断开: 用户点击断开连接(抑制自动重连与信标唤醒)
     手动已断开 --> 连接中: 用户点击连接
@@ -223,7 +223,7 @@ sequenceDiagram
 
 ### 6.5 生命周期感知控制通道、事件纪元分页与双向无权限消息（G6 / M2）
 
-- **统一多模式长时任务协调与系统实况窗（[`BackgroundTransferService.ets`](../harmonyos/entry/src/main/ets/services/BackgroundTransferService.ets)）**：统一汇总当前活跃的文件传输（需 `dataTransfer`）与屏幕共享（需 `audioRecording`）状态，调用支持 `bgModes: string[]` 数组的 API 12+ 接口动态申请或更新系统长时任务；针对 `dataTransfer` 进度更新优先采用 HarmonyOS 系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `typeCode: 8` + `SlotType.LIVE_VIEW` + `downloadTemplate`，受限环境平滑回退 `BASIC_TEXT`），并订阅 `continuousTaskCancel` 事件——一旦用户在系统通知栏手动终止保活，回调链路立即停止正在进行的屏幕采集，或以保留 `.part` 与续传草稿的方式安全暂停在途上传/下载。
+- **统一多模式长时任务协调、系统实况窗与可选后台待命（[`BackgroundTransferService.ets`](../harmonyos/entry/src/main/ets/services/BackgroundTransferService.ets)）**：统一汇总当前活跃的文件传输（需 `dataTransfer`）、屏幕共享（需 `audioRecording`）与可选后台待命（需 `multiDeviceConnection`，`module.json5` 已声明）状态，调用支持 `bgModes: string[]` 数组的 API 12+ 接口动态申请或更新系统长时任务；活跃传输进度更新优先采用 HarmonyOS 系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `typeCode: 8` + `SlotType.LIVE_VIEW` + `downloadTemplate`，受限环境平滑回退 `BASIC_TEXT`）。「后台保持连接」开关默认关闭，开启且存在可用配对电脑（`needsRepairing !== true`）或在线连接时，仅允许在前台状态启动 `multiDeviceConnection` 长时任务（系统托管常驻通知；退回后台前已启动时持续保持）与 UDP `45876` 发现应答器（`UploadClient`/`DownloadTask` 收尾均检查 `!isMultiDeviceKeepAliveRunning()` 防误挂起）；后台实时收到文件、文本或撤销授权时，分别经 `LEVEL_HIGH` 槽位（`SERVICE_INFORMATION` / `SOCIAL_COMMUNICATION`）与独立通知 ID（`2101`/`2102`/`2103`，不与长时任务通知 `2026` 冲突）发布 `NOTIFICATION_CONTENT_BASIC_TEXT` 系统顶部横幅通知并携带 `hcl_quick_action` `WantAgent` 直达对应页。订阅 `continuousTaskCancel` 事件——一旦系统取消或用户在通知栏终止保活，回调链路立即停止投屏采集与待命应答器、刷新 `2×2` 卡片状态，或以保留 `.part` 与续传草稿的方式安全暂停在途上传/下载。
 - **事件纪元 `serverEpoch`、`128 KiB` UTF-8 字节预算分页与缺口保护（[`EventLogStore.cs`](../windows/HongChuangLink.Host/EventLogStore.cs)、[`MessageStore.cs`](../windows/HongChuangLink.Host/MessageStore.cs)）**：服务端每次启动生成随机 128-bit `serverEpoch`，并调用 `MessageStore.ListUndeliveredOutbound()` 将上次停机前尚未收到手机 `message.ack` 的离线消息自动重挂入新事件队列；手机回前台补拉 `/v1/events?after=<seq>` 时，若发现 `serverEpoch` 变化则自动将本地游标归零重拉，单页响应按累计 `128 KiB` UTF-8 字节预算截断并置 `hasMore = true`（客户端最多连续翻 32 页）；若中途补拉失败，客户端锁定缺口状态禁止后续实时事件越过缺口推进游标，确保跨宿主重启与弱网闪断零消息丢失。
 - **单调时钟同步收敛与网络监听顺序合规**：控制通道严格遵循 HarmonyOS `NetConnection` 先 `on('netAvailable')` 再 `register()` 规范；采用 `systemDateTime.getUptime(STARTUP)` 单调运行时间计算微秒级四时间戳 RTT，彻底免疫系统壁钟 NTP 跳变，攒满 8 个有效样本收敛后自动从 `5s` 降频至 `60s` 低功耗巡检。
 
@@ -242,11 +242,11 @@ sequenceDiagram
    - 鸿蒙端提供 `1:1` 正方形触控板、按住与双击拖拽状态机、左右对称 3D 圆柱透视滚轮与 PPT 翻页遥控面板。
 3. **无压缩多文件/文件夹打包与 Windows 系统集成**：
    - [`SharePackageBuilder.cs`](../windows/HongChuangLink.Host/SharePackageBuilder.cs) 实现单文件零拷贝直通、多文件/文件夹 `CompressionLevel.NoCompression` 流式 ZIP 打包（1 MiB 池化缓冲、跳过 `ReparsePoint`/符号链接、防穿越与 DOS 保留名、重名 `(1)/(2)` 去重、`8 GiB` 上限、引用计数延迟清理与启动时 24 小时孤儿包清理）。
-   - 第 7 个 Windows 工程 `HongChuangLink.ShellExt`（零外部 NuGet 依赖，`EnableComHosting=true`）以免管理员 `HKCU` 注册并复制至 `%LocalAppData%\HongChuangLink\ShellExt\<sha256_16>\` 防 `explorer.exe` 文件锁，提供按系统 DPI 自适应（`16–64 px`，100% DPI 下为 `16×16`）的 PARGB32 透明图标，支持单文件直发、文件夹打包 ZIP 及多纯文件顶层并列「打包为 ZIP 发送」与「分别发送到手机」队列发送；通过仅当前用户命名管道 `HongChuangLink.ShellSend.<CurrentUserSID>`（`PipeOptions.CurrentUserOnly`）或冷启动 `pending-shell-send.json` + `--shell-send` 唤醒主实例。
-   - `SystemTrayService` 提供纯 Win32 `Shell_NotifyIconW` 系统托盘常驻（监听 `TaskbarCreated` 重建），`StartupRegistrationService` 管理 `HKCU\...\Run` 免管理员 `--minimized` 开机自启，`DesktopPreferencesStore` 原子持久化关闭/托盘偏好。
+   - 第 7 个 Windows 工程 `HongChuangLink.ShellExt`（零外部 NuGet 依赖，`EnableComHosting=true`）以免管理员 `HKCU` 注册并复制至 `%LocalAppData%\HongChuangLink\ShellExt\<sha256_16>\` 防 `explorer.exe` 文件锁；`ShellContextMenuService.TryCleanupUnusedDeployments` 在清理旧版扩展目录前先调用 `IsAnyFileLocked`（以 `FileShare.None` 逐文件探测）拦截正在被 `explorer.exe` 占用的目录，杜绝半删运行中版本。扩展提供按系统 DPI 自适应（`16–64 px`，100% DPI 下为 `16×16`）的 PARGB32 透明图标，支持单文件直发、文件夹打包 ZIP 及多纯文件顶层并列「打包为 ZIP 发送」与「分别发送到手机」队列发送（后者在 `ShareStore` / `offer_changed` 中附带可选 `queueIndex`/`queueTotal` 序号，供手机接收页 `DownloadPanel` 实时刷新并在 `saved_direct` 完成后自动衔接下一项）；通过仅当前用户命名管道 `HongChuangLink.ShellSend.<CurrentUserSID>`（`PipeOptions.CurrentUserOnly`）或冷启动 `pending-shell-send.json` + `--shell-send` 唤醒主实例。
+   - `SystemTrayService` 提供纯 Win32 `Shell_NotifyIconW` 系统托盘常驻（监听 `TaskbarCreated` 重建），`StartupRegistrationService` 管理 `HKCU\...\Run` 免管理员 `--minimized` 开机自启，`DesktopPreferencesStore` 原子持久化关闭/托盘偏好。桌面端采用 `PaneDisplayMode="Auto"` 与弹性 `Grid` 消除窄窗口截断挤压，通过 `UpdateMinWindowSizeForCurrentDpi` 按显示器 DPI 动态约束最小逻辑窗口尺寸 `720×540`（并按工作区 `94% × 92%` 封顶），双端均移除默认设备徽章 `★` 星号。
 4. **HarmonyOS NEXT API 26 原生生态与光感玻璃体验**：
    - `build-profile.json5` 升级至 **`targetSdkVersion` / `compatibleSdkVersion` `26.0.0`（API 26）**，启用 `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质与悬浮胶囊底栏。
-   - 系统分享 `skills` 扩展至图片/视频/音频/文件/通用对象 **`maxFileSupported: 50`** 多文件直投与设备级串行接力上传队列；接入系统相机 `cameraPicker` 免申请 `CAMERA` 敏感权限拍照直传；提供 4 项桌面快捷方式（发送文件 / 拍照直传 / PPT 遥控 / 接收分享）；提供 `2*2` 桌面万能服务卡片（FormKit `EntryFormAbility` + `HongChuangCard` + `FormSyncService` 事件驱动更新，零后台轮询）；接入线性马达触感反馈 `HapticsService`（新增普通权限 `ohos.permission.VIBRATE`）。
+   - 系统分享 `skills` 扩展至图片/视频/音频/文件/通用对象 **`maxFileSupported: 50`** 多文件直投与设备级串行接力上传队列；接入系统相机 `cameraPicker` 免申请 `CAMERA` 敏感权限拍照直传；提供 4 项桌面快捷方式（发送文件 / 拍照直传 / PPT 遥控 / 接收分享），`v0.2.0` 配套 4 枚与 App「传输」页风格一致的 `shortcut_*.png` 图标并在 `Index.ets` 的 `openRoute()` / `ensureRouteOnTop()` 中增加栈内去重；提供 `2*2` 桌面万能服务卡片（FormKit `EntryFormAbility` + `HongChuangCard` + `FormSyncService` 事件驱动更新，零后台轮询），`v0.2.0` 改为全宽电脑名称与两行全宽胶囊直达按钮，持久化 `keepAliveEnabled` 与 `needsRepairing` 按状态展示绿灯 `已连接` / 灰灯 `未连接` / 灰灯 `已配对 · 点按连接` / 红灯 `需重新配对`，并修复 `revoked` 帧落盘前触发通知的竞态；接入线性马达触感反馈 `HapticsService`（新增普通权限 `ohos.permission.VIBRATE`），新增 `isSupportEffectSync` 缓存、时长降级与默认开启的独立设置开关（系统「系统触感反馈」关闭返回 `14600101` 时每次启动首次轻提示引导开启）。
 
 ---
 
@@ -348,7 +348,7 @@ sequenceDiagram
 
 1. **反向输入控制与 Windows UIPI 边界**：受 HarmonyOS NEXT 三方应用安全沙箱约束，不支持电脑端键鼠反向操控手机屏幕；手机端单向遥控电脑严格遵守 Windows UIPI，遇管理员/提权窗口时 `SendInput` 会被系统拦截并返回 `uipi_blocked`（绝不提权绕过）。
 2. **Windows 11 经典右键菜单位置**：`HongChuangLink.ShellExt` 采用免管理员 `HKCU` 注册的经典 `IContextMenu` COM 扩展（无需 MSIX 身份包绑定），在 Windows 11 资源管理器中显示于「显示更多选项」（或 `Shift + 右键`）菜单中。
-3. **后台静默唤醒边界**：无活跃长时任务退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐。
+3. **后台静默唤醒边界**：默认未开启「后台保持连接」且无活跃长时任务时，退入后台后主动挂起局域网连接以节省电量，电脑端发来的文本或分享变更在手机切回前台时通过 `serverEpoch` 事件队列自动补齐；用户显式开启「后台保持连接（`multiDeviceConnection`）」待命模式后，退后台可由系统托管常驻通知维持在线/待命并在实时事件到达时弹出顶部横幅通知（若系统因空闲触发 `SYSTEM_CANCEL_NOT_USE_MULTI_DEVICE` 等取消回调，则自动释放应答器、回落挂起并刷新 `2×2` 卡片状态；长周期后台稳定性仍待进一步真机复测）。
 4. **桌面端 GPU 零拷贝渲染演进**：当前 Windows 端采用 Media Foundation 低延迟解码配合 SSE2 SIMD `NV12→BGRA` 转换（1080p30 单帧解码+转换合计约 `7 ms`，CPU 余量充裕）；后续可进一步引入 D3D11VA 硬件纹理解码与 WinUI `SwapChainPanel` HLSL 着色器直渲，彻底消除桌面端 CPU 内存像素搬运。
 5. **面向鸿蒙生态新能力的演进规划**：在保持跨异构纯开放协议栈不变的前提下，后续版本可对接 **HUKS 匿名硬件密钥证明（Key Attestation）** 将 `clientKeyTier` 从“自报标签”升级为服务端可验证的硬件证书链；探索在支持 **星闪（NearLink）** 硬件的设备上提供更低微秒级空口时延的物理承载备选；并在当前已实现的系统实况窗模板（`NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW` + `downloadTemplate`）基础上，上架申请正式能力后进一步适配自定义样式的 **LiveViewKit 实况窗胶囊**。
 6. **开发调试包名说明**：为严格匹配团队本地 HarmonyOS NEXT 实体真机调试 `.p7b` Profile 绑定的固定 `bundleName`（非通配符证书），工程保留 `com.example.hongchuanglink` 包名以保障真机持续编译部署与实验复测；正式上架发行时仅需在 `AppScope/app.json5` 切换为正式域名包名并替换发行证书（`BackgroundTransferService.ets` 已改为运行时动态读取包名；历史过程文档 `docs/benchmarks/p2-e1-e3.md` 中的 `hdc` 示例命令仍保留当时调试包名作归档参考）。
@@ -378,7 +378,7 @@ sequenceDiagram
 ## 12. 开发流程、基础版本与本赛事增量贡献
 
 - **参照基础版本**：本项目代码演进自队长前期个人原型 `File-Transfer`（旧包名 `com.example.HWtransfer`，仅含基础 ArkTS 文件传输入口与早期 Go 接收端，本仓不含任何 Go 代码）及前序开发仓库 `InkyBrella/hongchuang-link`（迁移基线提交 `da4a7b8`，含基础双端骨架），迁入 `HongChuang_CSCC` 后剥离旧过程文档并针对原有配对、上传、下载模块实施深度重写。
-- **分阶段研发与验证流程**：项目按“契约先行 → 隔离实现 → 真机与自动化验证 → 审计加固”推进，依次完成 **P0**（命名清理与合规基线）→ **P1**（真机 TLS/录屏/保活预研与 E9 发现）→ **P2**（硬件信任根、会话池与持久化屏障崩溃快照检验）→ **P3**（生命周期控制通道、事件纪元分页与无权限双向消息）→ **P4/P4.5**（原生无声投屏 TSVC/ACK 流控、跨平面令牌桶与锁序/红队加固）→ **P5**（E1–E11 5 轮自动化基准与 3 门 OS 教学实验）→ **V0.2.0**（内联电量同步、单向安全遥控、多对象无压缩 ZIP 打包、第 7 工程 `HongChuangLink.ShellExt` / 托盘 / 开机自启、HarmonyOS API 26 光感玻璃 / 多文件分享 / 拍照直传 / 快捷方式 / 2×2 万能卡片与线性马达触感）。
+- **分阶段研发与验证流程**：项目按“契约先行 → 隔离实现 → 真机与自动化验证 → 审计加固”推进，依次完成 **P0**（命名清理与合规基线）→ **P1**（真机 TLS/录屏/保活预研与 E9 发现）→ **P2**（硬件信任根、会话池与持久化屏障崩溃快照检验）→ **P3**（生命周期控制通道、事件纪元分页与无权限双向消息）→ **P4/P4.5**（原生无声投屏 TSVC/ACK 流控、跨平面令牌桶与锁序/红队加固）→ **P5**（E1–E11 5 轮自动化基准与 3 门 OS 教学实验）→ **V0.2.0**（双端版本正式收口至 `0.2.0`：内联电量同步、单向安全遥控、多对象无压缩 ZIP 打包、第 7 工程 `HongChuangLink.ShellExt` 及旧版清理文件锁探测 / 托盘 / 开机自启、窄窗 DPI 最小尺寸 `720×540` 与去默认星号、多文件分别发送队列序号与自动连收、可选 `multiDeviceConnection` 后台待命与顶部横幅通知、HarmonyOS API 26 光感玻璃 / 多文件分享 / 拍照直传 / 4 枚同款快捷图标 / 2×2 四态卡片与线性马达触感独立开关）。
 - **核心增量模块汇总**：涵盖持久硬件信任根、免扫码单窗硬上限与全路径熔断、双向非对称挑战、信任域隔离会话池、锁外流式上传与持久化屏障崩溃快照检验器（`CrashStateEnumerator`）、原生无声投屏与 ACK 流控、单向安全遥控与电量同步、多对象无压缩 ZIP 打包与 Windows 右键/托盘系统集成、HarmonyOS API 26 生态能力、`.NET` 虚拟手机参考客户端、102 项 `xUnit` 自动化测试套件（原 29 项 + 电量同步 4 项 + 遥控协议校验/限流 60 项 + 无压缩打包分享 9 项）及 3 门 OS 教学实验，逐项明细见独立披露文档 **[`docs/base-version.md`](base-version.md)**。
 
 ---
